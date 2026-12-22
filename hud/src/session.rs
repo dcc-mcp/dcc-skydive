@@ -133,19 +133,27 @@ pub struct TraceStep {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Capabilities {
-    pub sdk_status: &'static str,
+    pub sdk_status: String,
     pub audio_capture: &'static str,
-    pub model_backend: &'static str,
+    pub model_backend: String,
     pub control_authority: &'static str,
     pub overlay_click_through: bool,
+}
+
+impl Capabilities {
+    pub fn live_call(&mut self, origin: &str) {
+        self.sdk_status = "live_call_connected".to_string();
+        self.audio_capture = "available";
+        self.model_backend = origin.to_string();
+    }
 }
 
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            sdk_status: "not_connected",
+            sdk_status: "not_connected".to_string(),
             audio_capture: "unavailable",
-            model_backend: "not_connected",
+            model_backend: "not_connected".to_string(),
             control_authority: "disabled_without_grant",
             overlay_click_through: cfg!(windows),
         }
@@ -203,6 +211,7 @@ pub struct HudController {
     trace_visible: bool,
     avatar_visible: bool,
     capabilities: Capabilities,
+    audio_level: f32,
     logs: Vec<LogEntry>,
 }
 
@@ -226,6 +235,7 @@ impl Default for HudController {
             trace_visible: false,
             avatar_visible: true,
             capabilities: Capabilities::default(),
+            audio_level: 0.0,
             logs: Vec::new(),
         }
     }
@@ -690,6 +700,14 @@ impl HudController {
         );
     }
 
+    pub fn set_audio_level(&mut self, level: f32) {
+        self.audio_level = level.clamp(0.0, 1.0);
+    }
+
+    pub fn set_live_call_capability(&mut self, origin: &str) {
+        self.capabilities.live_call(origin);
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         SessionSnapshot {
             state: self.state,
@@ -710,8 +728,7 @@ impl HudController {
             last_feedback_ms: self.last_feedback_ms,
             reduced_motion: self.reduced_motion,
             expanded: self.expanded,
-            // No microphone capture connected: always report real zero level.
-            audio_level: 0.0,
+            audio_level: self.audio_level,
             capabilities: self.capabilities.clone(),
             logs: self.logs.clone(),
         }
@@ -740,7 +757,7 @@ mod tests {
         assert_eq!(snap.state, HudState::Idle);
         assert_eq!(snap.gate_mode, "guide");
         assert_eq!(snap.audio_level, 0.0);
-        assert_eq!(snap.capabilities.sdk_status, "not_connected");
+        assert_eq!(snap.capabilities.sdk_status, "not_connected".to_string());
         assert_eq!(snap.capabilities.audio_capture, "unavailable");
         assert_eq!(snap.buddy_asset, "agent-buddy-classic-idle.png");
     }

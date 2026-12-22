@@ -3,620 +3,344 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Skydive HUD</title>
+<title>Skydive Island</title>
 <style>
   :root {
-    --bg: rgba(9, 14, 23, 0.94);
     --border: rgba(125, 211, 252, 0.28);
     --text: #edf4fa;
     --muted: #93a8bc;
     --dim: #64748b;
     --cyan: #65d6ef;
     --state-color: #64748b;
+    --amp: 0;
     --font: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
     --mono: "Cascadia Code", Consolas, "SF Mono", monospace;
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
-
   html, body {
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background: transparent;
-    color: var(--text);
-    font-family: var(--font);
-    -webkit-font-smoothing: antialiased;
+    width: 100%; height: 100%; overflow: hidden; background: transparent;
+    color: var(--text); font-family: var(--font); -webkit-font-smoothing: antialiased;
     user-select: none;
   }
 
   .shell {
-    width: 100%;
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    background: linear-gradient(180deg, rgba(11, 19, 30, 0.97), rgba(7, 12, 20, 0.97));
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    box-shadow: 0 14px 38px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    width: 100%; height: 100%;
+    display: flex; flex-direction: column;
+    background: radial-gradient(circle at 14% 50%, rgba(56,189,248,0.14), transparent 46%),
+                linear-gradient(180deg, rgba(11,19,30,0.96), rgba(7,12,20,0.96));
+    border: 1px solid var(--border); border-radius: 26px;
+    box-shadow: 0 14px 38px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.08);
     overflow: hidden;
   }
 
-  .bar {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 7px 10px;
-    min-height: 54px;
-    background: radial-gradient(circle at 6% 50%, rgba(56, 189, 248, 0.14), transparent 40%);
-    cursor: grab;
+  .island-bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 12px; min-height: 62px; cursor: grab;
   }
-  .bar:active { cursor: grabbing; }
+  .island-bar:active { cursor: grabbing; }
 
   .orb-wrap {
-    position: relative;
-    width: 38px;
-    height: 38px;
-    flex: 0 0 38px;
-    display: grid;
-    place-items: center;
+    position: relative; width: 46px; height: 46px; flex: 0 0 46px;
+    display: grid; place-items: center;
   }
   .orb {
-    width: 30px;
-    height: 30px;
-    border-radius: 50%;
-    background: radial-gradient(circle at 32% 30%, #e0f2fe 0%, var(--state-color) 42%, rgba(8, 13, 22, 0.92) 86%);
-    box-shadow: 0 0 0 1px rgba(186, 230, 253, 0.36), 0 0 16px var(--state-color);
-    transition: transform 160ms ease, box-shadow 160ms ease;
+    width: calc(30px + var(--amp) * 12px);
+    height: calc(30px + var(--amp) * 12px);
+    border-radius: calc(15px + var(--amp) * 8px);
+    background: radial-gradient(circle at 32% 30%, #e0f2fe 0%, var(--state-color) 44%, rgba(8,13,22,0.92) 88%);
+    box-shadow: 0 0 0 1px rgba(186,230,253,0.36), 0 0 calc(12px + var(--amp) * 22px) var(--state-color);
+    transition: width 70ms linear, height 70ms linear, border-radius 70ms linear, box-shadow 70ms linear;
   }
   .orb-ring {
-    position: absolute;
-    inset: 2px;
-    border-radius: 50%;
-    border: 1px dashed color-mix(in srgb, var(--state-color) 55%, transparent);
+    position: absolute; inset: 2px; border-radius: 50%;
+    border: 1px dashed color-mix(in srgb, var(--state-color) 58%, transparent);
+    opacity: calc(0.35 + var(--amp) * 0.65);
+    transform: scale(calc(1 + var(--amp) * 0.25));
     pointer-events: none;
   }
-  body.motion-on[data-state="thinking"] .orb,
-  body.motion-on[data-state="guiding"] .orb,
-  body.motion-on[data-state="working"] .orb { animation: orb-breathe 2.2s ease-in-out infinite; }
-  body.motion-on .orb-ring { animation: orb-spin 9s linear infinite; }
-  @keyframes orb-breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.07); } }
-  @keyframes orb-spin { to { transform: rotate(360deg); } }
+
+  .caption-col { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding-left: 4px; }
+  .state-row { display: flex; align-items: center; gap: 6px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--state-color); box-shadow: 0 0 7px var(--state-color); }
+  .state-label { font-size: 11px; font-weight: 650; white-space: nowrap; }
+  .caption-text {
+    font-size: 10.5px; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .caption-text.warning { color: #fbbf24; }
 
   .icon-btn {
-    width: 32px;
-    height: 32px;
-    flex: 0 0 32px;
-    display: inline-grid;
-    place-items: center;
-    padding: 0;
-    border-radius: 8px;
-    border: 1px solid rgba(148, 163, 184, 0.24);
-    background: rgba(30, 41, 59, 0.7);
-    color: #cbd5e1;
+    width: 32px; height: 32px; flex: 0 0 32px;
+    display: inline-grid; place-items: center; padding: 0;
+    border-radius: 10px; border: 1px solid rgba(148,163,184,0.24);
+    background: rgba(30,41,59,0.72); color: #cbd5e1;
     transition: background 110ms ease, border-color 110ms ease, transform 70ms ease;
   }
   .icon-btn svg { width: 16px; height: 16px; display: block; }
-  .icon-btn:hover:not(:disabled) { background: rgba(51, 65, 85, 0.86); border-color: rgba(125, 211, 252, 0.44); }
+  .icon-btn:hover:not(:disabled) { background: rgba(51,65,85,0.86); border-color: rgba(125,211,252,0.44); }
   .icon-btn:active:not(:disabled) { transform: translateY(1px); }
   .icon-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
-  .icon-btn:disabled { opacity: 0.38; cursor: not-allowed; border-color: rgba(148, 163, 184, 0.15); }
-  .icon-btn[aria-pressed="true"] { background: rgba(14, 165, 233, 0.24); border-color: rgba(56, 189, 248, 0.58); color: #e0f2fe; }
-  .icon-btn.stop {
-    width: 36px;
-    flex-basis: 36px;
-    background: rgba(244, 63, 94, 0.2);
-    border-color: rgba(251, 113, 133, 0.64);
-    color: #ffe4e6;
-  }
-  .icon-btn.stop:hover { background: rgba(244, 63, 94, 0.34); border-color: #fb7185; }
+  .icon-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+  .icon-btn[aria-pressed="true"] { background: rgba(14,165,233,0.26); border-color: rgba(56,189,248,0.62); color: #e0f2fe; }
+  .icon-btn.mic-on { background: rgba(52,211,153,0.25); border-color: rgba(52,211,153,0.66); color: #d1fae5; }
+  .icon-btn.stop { background: rgba(244,63,94,0.2); border-color: rgba(251,113,133,0.64); color: #ffe4e6; }
   .icon-btn.stop svg { width: 13px; height: 13px; }
 
-  .prompt-form {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex: 1 1 auto;
-    min-width: 150px;
-  }
+  /* Voice mode hides the composer; text mode shows it. */
+  .composer { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  body[data-mode="voice"] .composer { display: none; }
   .prompt-input {
-    width: 100%;
-    height: 32px;
-    padding: 0 10px;
-    border-radius: 9px;
-    border: 1px solid rgba(148, 163, 184, 0.26);
-    background: rgba(15, 23, 38, 0.9);
-    color: var(--text);
-    font-family: var(--font);
-    font-size: 12.5px;
-    outline: none;
-    user-select: text;
+    width: 190px; height: 30px; padding: 0 9px; border-radius: 9px;
+    border: 1px solid rgba(148,163,184,0.26);
+    background: rgba(15,23,38,0.9); color: var(--text);
+    font-family: var(--font); font-size: 11.5px; outline: none; user-select: text;
   }
   .prompt-input::placeholder { color: var(--dim); }
-  .prompt-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(101, 214, 239, 0.18); }
+  .prompt-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(101,214,239,0.18); }
 
-  .caption-strip {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 3px 11px 5px;
-    border-top: 1px solid rgba(148, 163, 184, 0.12);
-    background: rgba(6, 10, 18, 0.7);
-    font-size: 10.5px;
-    color: #dce8f2;
+  .expanded-view {
+    display: none; flex-direction: column; gap: 8px;
+    padding: 10px 12px; border-top: 1px solid rgba(125,211,252,0.18);
+    background: rgba(7,12,20,0.96); flex: 1 1 auto; overflow-y: auto;
   }
-  .caption-text {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    flex: 1 1 auto;
+  body.expanded .expanded-view { display: flex; }
+  .section-title {
+    font-family: var(--mono); font-size: 9px; letter-spacing: 0.08em;
+    color: var(--cyan); text-transform: uppercase;
   }
-  .caption-text.warning { color: #fbbf24; }
-  .target-control { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
-  .target-select {
-    max-width: 200px;
-    height: 21px;
-    padding: 0 5px;
-    border-radius: 6px;
-    border: 1px solid rgba(125, 211, 252, 0.26);
-    background: rgba(15, 23, 38, 0.96);
-    color: var(--cyan);
-    font-family: var(--font);
-    font-size: 10px;
-    outline: none;
+  .transcript {
+    display: flex; flex-direction: column; gap: 6px; max-height: 168px; overflow-y: auto;
   }
-  .target-select:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
-  .mini-btn {
-    width: 21px;
-    height: 21px;
-    padding: 0;
-    display: inline-grid;
-    place-items: center;
-    border-radius: 5px;
-    border: 1px solid rgba(148, 163, 184, 0.22);
-    background: rgba(15, 23, 38, 0.9);
-    color: #9fb6c8;
+  .turn {
+    padding: 6px 9px; border-radius: 9px; font-size: 11px; line-height: 1.35;
+    border: 1px solid rgba(148,163,184,0.14); background: rgba(15,23,38,0.76);
   }
-  .mini-btn:hover { color: var(--cyan); border-color: rgba(125, 211, 252, 0.4); }
-  .mini-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
-  .mini-btn svg { width: 12px; height: 12px; }
-
-  .trace-row {
-    display: none;
-    align-items: stretch;
-    gap: 9px;
-    padding: 6px 10px;
-    border-top: 1px solid rgba(101, 214, 239, 0.2);
-    background: rgba(8, 15, 25, 0.96);
-    min-height: 66px;
+  .turn.user { border-left: 2px solid var(--cyan); }
+  .turn.assistant { border-left: 2px solid #34d399; }
+  .turn-meta {
+    font-family: var(--mono); font-size: 8.5px; letter-spacing: 0.05em;
+    color: var(--muted); margin-bottom: 2px;
   }
-  body.trace-on .trace-row { display: flex; }
-  .trace-panel { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .card {
+    padding: 7px 9px; border-radius: 9px;
+    border: 1px solid rgba(148,163,184,0.16); background: rgba(15,23,38,0.72);
+  }
+  .kv { display: flex; justify-content: space-between; font-size: 10px; line-height: 1.5; gap: 8px; }
+  .kv span:first-child { color: var(--muted); }
+  .kv span:last-child { color: var(--text); font-family: var(--mono); font-size: 9.5px; }
   .steps { display: flex; flex-direction: column; gap: 2px; }
   .step {
-    display: grid;
-    grid-template-columns: 22px minmax(80px, 1.2fr) minmax(70px, 1fr) 52px 72px;
-    gap: 6px;
-    align-items: center;
-    min-height: 21px;
-    padding: 2px 5px;
-    border-left: 2px solid transparent;
-    color: #9bb0c2;
-    font-size: 10.5px;
+    display: grid; grid-template-columns: 22px minmax(80px,1.2fr) minmax(70px,1fr) 52px 72px;
+    gap: 6px; align-items: center; padding: 2px 5px; font-size: 10.5px;
+    border-left: 2px solid transparent; color: #9bb0c2;
   }
-  .step.active { background: rgba(24, 50, 63, 0.85); border-left-color: var(--cyan); }
+  .step.active { background: rgba(24,50,63,0.85); border-left-color: var(--cyan); }
   .step.done { border-left-color: #70d7bb; }
   .step.stopped { border-left-color: #f69da5; }
-  .step .num, .step .transport, .step .result { font-family: var(--mono); font-size: 9px; }
-  .step .num { color: #688797; }
-  .step .label { color: #e0edf6; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .step .detail, .step .result { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .step .transport { color: #80becb; }
-  .step .result { text-align: right; }
-  .step.active .result { color: var(--cyan); }
-  .step.done .result { color: #70d7bb; }
-  .step.stopped .result { color: #f69da5; }
-  .trace-foot {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    font-family: var(--mono);
-    font-size: 8.5px;
-    color: #839caf;
-  }
-
-  .buddy-panel {
-    flex: 0 0 148px;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding-left: 7px;
-    border-left: 1px solid rgba(125, 211, 252, 0.16);
-  }
-  body.avatar-off .buddy-panel { display: none; }
-  .buddy-bubble {
-    flex: 1 1 auto;
-    min-width: 0;
-    padding: 4px 6px;
-    border-radius: 8px;
-    background: rgba(12, 22, 35, 0.92);
-    border: 1px solid rgba(67, 101, 116, 0.7);
-  }
-  .buddy-meta { font-family: var(--mono); font-size: 8px; letter-spacing: 0.04em; color: var(--cyan); }
-  .buddy-text {
-    margin-top: 2px;
-    font-size: 9.5px;
-    line-height: 1.25;
-    color: #e2edf6;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-  #buddy-img {
-    width: 36px;
-    height: 36px;
-    object-fit: contain;
-    flex: 0 0 36px;
-    filter: drop-shadow(0 4px 5px rgba(0, 0, 0, 0.6));
-  }
-  body.motion-on #buddy-img { animation: buddy-float 2.8s ease-in-out infinite; }
-  @keyframes buddy-float { 50% { transform: translateY(-2px); } }
-
-  .drawer {
-    display: none;
-    flex-direction: column;
-    gap: 7px;
-    padding: 8px 11px 9px;
-    border-top: 1px solid rgba(125, 211, 252, 0.18);
-    background: rgba(7, 12, 20, 0.97);
-    overflow-y: auto;
-    flex: 1 1 auto;
-  }
-  body.expanded .drawer { display: flex; }
-  .drawer-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .card {
-    padding: 7px 9px;
-    border-radius: 9px;
-    border: 1px solid rgba(148, 163, 184, 0.16);
-    background: rgba(15, 23, 38, 0.72);
-  }
-  .card-title {
-    font-size: 9.5px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--muted);
-    margin-bottom: 4px;
-  }
-  .kv { display: flex; justify-content: space-between; font-size: 10.5px; line-height: 1.45; gap: 8px; }
-  .kv span:first-child { color: var(--muted); }
-  .kv span:last-child { color: var(--text); font-family: var(--mono); font-size: 10px; }
-  .actions-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .pill-btn {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 6px;
-    border: 1px solid rgba(148, 163, 184, 0.24);
-    background: rgba(30, 41, 59, 0.7);
-    color: var(--text);
-    font-size: 10px;
-  }
-  .pill-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
-  .badge {
-    font-family: var(--mono);
-    font-size: 9px;
-    padding: 2px 6px;
-    border-radius: 999px;
-    border: 1px solid rgba(148, 163, 184, 0.26);
-    background: rgba(15, 23, 38, 0.8);
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .log-list {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    max-height: 74px;
-    overflow-y: auto;
-    font-family: var(--mono);
-    font-size: 9.5px;
-    color: #cbd5e1;
-  }
-  .log-item {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 2px 0;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
-  }
-  .log-kind { color: var(--cyan); flex: 0 0 auto; }
-  .log-msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
-  .log-ms { color: #34d399; flex: 0 0 auto; }
+  .step span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .buddy-row { display: flex; align-items: center; gap: 8px; }
+  #buddy-img { width: 36px; height: 36px; object-fit: contain; filter: drop-shadow(0 4px 5px rgba(0,0,0,0.6)); }
+  .buddy-meta { font-family: var(--mono); font-size: 8px; color: var(--cyan); }
+  .buddy-text { font-size: 10px; line-height: 1.3; color: #e2edf6; }
 
   @media (prefers-reduced-motion: reduce) {
     *, *:before, *:after { animation: none !important; transition: none !important; }
   }
 </style>
 </head>
-<body class="motion-on" data-state="idle">
+<body class="motion-on" data-state="idle" data-mode="text">
 <div class="shell">
-  <div class="bar" id="drag-bar">
-    <div class="orb-wrap" title="Session state orb (no microphone attached)">
+  <div class="island-bar" id="drag-bar">
+    <div class="orb-wrap" title="Measured audio amplitude orb">
       <div class="orb-ring"></div>
       <div class="orb"></div>
     </div>
 
-    <form class="prompt-form" id="prompt-form">
-      <input
-        id="prompt-input"
-        class="prompt-input"
-        type="text"
-        placeholder="Ask to highlight target (e.g. shade smooth, key light)..."
-        aria-label="Guidance request"
-        autocomplete="off"
-      />
-      <button type="submit" class="icon-btn" id="send-btn" aria-label="Send guidance request" title="Send guidance request (Enter)">
+    <div class="caption-col">
+      <div class="state-row"><span class="dot"></span><span class="state-label" id="state-label">Quiet</span></div>
+      <span class="caption-text" id="caption-text">Ready</span>
+    </div>
+
+    <form class="composer" id="prompt-form">
+      <input id="prompt-input" class="prompt-input" type="text" placeholder="Ask or guide..." aria-label="Guidance request" autocomplete="off" />
+      <button type="submit" class="icon-btn" id="send-btn" aria-label="Send guidance request" title="Send (Enter)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
       </button>
     </form>
 
-    <button type="button" class="icon-btn" id="mic-btn" disabled aria-label="Microphone unavailable: CueMesh SDK is text-only" title="Microphone unavailable (text-only SDK)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/><path d="m3 3 18 18"/></svg>
+    <button type="button" class="icon-btn" id="mic-btn" aria-label="Start voice call" title="Start voice call (explicit microphone permission)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
     </button>
-    <button type="button" class="icon-btn" id="guide-btn" aria-label="Request control mode" title="Request control mode (approval required)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+    <button type="button" class="icon-btn" id="mute-btn" aria-label="Mute microphone" title="Mute microphone (call stays active)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="m16 9 5 6M21 9l-5 6"/></svg>
     </button>
-    <button type="button" class="icon-btn" id="clear-btn" aria-label="Clear live overlays" title="Clear live overlays (no target action)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/></svg>
+    <button type="button" class="icon-btn" id="hangup-btn" aria-label="End voice call" title="Hang up / switch to text">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L8.1 9.9a16 16 0 0 0 6 6l1.2-1.2a2 2 0 0 1 2.1-.5c.9.3 1.9.6 2.9.7a2 2 0 0 1 1.7 2z"/></svg>
     </button>
-    <button type="button" class="icon-btn" id="pause-btn" aria-label="Pause guidance" title="Pause or resume guidance">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>
-    </button>
-    <button type="button" class="icon-btn stop" id="stop-btn" aria-label="Stop immediately and return control" title="Stop immediately (Esc)">
+    <button type="button" class="icon-btn stop" id="stop-btn" aria-label="Stop task immediately" title="Stop task (Esc)">
       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
     </button>
-    <button type="button" class="icon-btn" id="expand-btn" aria-label="Toggle details panel" title="Toggle details panel" aria-expanded="false">
+    <button type="button" class="icon-btn" id="expand-btn" aria-label="Expand conversation and details" title="Expand / collapse" aria-expanded="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
     </button>
   </div>
 
-  <div class="caption-strip">
-    <span class="caption-text" id="caption-text">Ready</span>
-    <div class="target-control">
-      <select class="target-select" id="target-select" aria-label="Selected target window" title="Selected target window"></select>
-      <button type="button" class="mini-btn" id="refresh-targets" aria-label="Refresh targets" title="Refresh targets">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11A8 8 0 1 0 18 17"/><path d="M20 4v7h-7"/></svg>
-      </button>
-    </div>
-  </div>
-
-  <div class="trace-row">
-    <div class="trace-panel">
-      <div class="steps" id="steps"></div>
-      <div class="trace-foot">
-        <span id="evidence-text"></span>
-        <span id="latency-pill">-- ms</span>
+  <div class="expanded-view">
+    <div class="section-title">Conversation · same session</div>
+    <div class="transcript" id="transcript"></div>
+    <div class="kv-grid">
+      <div class="card">
+        <div class="section-title">Live Call</div>
+        <div class="kv"><span>Phase</span><span id="kv-phase">quiet</span></div>
+        <div class="kv"><span>Mode</span><span id="kv-mode">text</span></div>
+        <div class="kv"><span>Call ID</span><span id="kv-call">none</span></div>
+        <div class="kv"><span>Session</span><span id="kv-session">voice-session-1</span></div>
+        <div class="kv"><span>Mic level</span><span id="kv-mic">0.00</span></div>
+        <div class="kv"><span>Output level</span><span id="kv-playback">0.00</span></div>
+      </div>
+      <div class="card">
+        <div class="section-title">Timing &amp; Gate</div>
+        <div class="kv"><span>First feedback</span><span id="kv-first">--</span></div>
+        <div class="kv"><span>Speech response</span><span id="kv-response">--</span></div>
+        <div class="kv"><span>Stop to silence</span><span id="kv-silence">--</span></div>
+        <div class="kv"><span>Backend cancel</span><span id="kv-cancel">--</span></div>
+        <div class="kv"><span>Target</span><span id="kv-target">none</span></div>
+        <div class="kv"><span>Capability</span><span id="kv-cap">not_connected</span></div>
       </div>
     </div>
-    <div class="buddy-panel">
-      <div class="buddy-bubble">
-        <div class="buddy-meta" id="buddy-meta">AGENT BUDDY / IDLE</div>
-        <p class="buddy-text" id="buddy-text">Ready.</p>
-      </div>
+    <div class="section-title">Task trace &amp; receipts</div>
+    <div class="steps" id="steps"></div>
+    <div class="buddy-row">
       <img id="buddy-img" src="__BUDDY_ICON__" alt="Agent Buddy companion" />
-    </div>
-  </div>
-
-  <div class="drawer">
-    <div class="drawer-grid">
-      <div class="card">
-        <div class="card-title">Session Gate</div>
-        <div class="kv"><span>Mode</span><span id="kv-mode">guide</span></div>
-        <div class="kv"><span>Generation</span><span id="kv-gen">0</span></div>
-        <div class="kv"><span>Target HWND</span><span id="kv-hwnd">none</span></div>
-        <div class="kv"><span>First Feedback</span><span id="kv-latency">--</span></div>
-      </div>
-      <div class="card">
-        <div class="card-title">Capabilities (Truthful)</div>
-        <div class="kv"><span>CueMesh SDK</span><span id="cap-sdk">not_connected</span></div>
-        <div class="kv"><span>Audio Capture</span><span id="cap-audio">unavailable</span></div>
-        <div class="kv"><span>Model Backend</span><span id="cap-model">not_connected</span></div>
-        <div class="kv"><span>Control Grant</span><span id="cap-ctrl">disabled</span></div>
-      </div>
-    </div>
-
-    <div class="actions-row">
-      <button type="button" class="pill-btn" id="avatar-btn">Avatar: On</button>
-      <button type="button" class="pill-btn" id="motion-btn">Motion: On</button>
-      <button type="button" class="pill-btn" id="trace-btn">Trace: Auto</button>
-      <span class="badge" id="callout-count">0 live overlay(s)</span>
-      <span class="badge" id="audio-badge">audio_level: 0.00</span>
-    </div>
-
-    <div class="card">
-      <div class="card-title">Event Log (real local state transitions)</div>
-      <div class="log-list" id="log-list"></div>
+      <div><div class="buddy-meta" id="buddy-meta">AGENT BUDDY / IDLE</div><div class="buddy-text" id="buddy-text">Ready.</div></div>
     </div>
   </div>
 </div>
 
 <script>
   const AVATARS = __AVATAR_MAP__;
-
-  let currentSnapshot = null;
-  let tracePinned = null;
+  const COLORS = {
+    idle: "#64748b", listening: "#38bdf8", thinking: "#7dd3fc", guiding: "#34d399",
+    working: "#22d3ee", awaiting_approval: "#e7c47c", paused: "#f59e0b",
+    stopped: "#fb7185", warning: "#fbbf24", success: "#34d399",
+    dialing: "#38bdf8", speaking: "#34d399", disconnected: "#94a3b8", error: "#fb7185"
+  };
+  let currentVoice = null;
 
   function send(msg) {
     if (window.ipc && typeof window.ipc.postMessage === "function") {
       window.ipc.postMessage(JSON.stringify(msg));
     }
   }
+  const ms = (v) => v === null || v === undefined ? "--" : `${Number(v).toFixed(2)} ms`;
 
-  function renderSteps(snapshot) {
-    const box = document.getElementById("steps");
-    box.innerHTML = "";
+  window.__skydiveUpdate = function(snapshot, targets, voice) {
+    currentVoice = voice;
+    document.body.dataset.mode = voice.mode;
+    document.body.classList.toggle("expanded", Boolean(voice.expanded));
+    const phase = voice.phase;
+    document.body.dataset.state = phase;
+    const amplitude = Math.max(0, Math.min(1, Math.max(voice.mic_amplitude, voice.playback_amplitude)));
+    document.documentElement.style.setProperty("--amp", String(amplitude));
+    document.documentElement.style.setProperty("--state-color", COLORS[phase] || COLORS[snapshot.state] || "#64748b");
+
+    document.getElementById("state-label").textContent = voice.phase_label;
+    const caption = document.getElementById("caption-text");
+    caption.textContent = voice.error || voice.status || snapshot.caption;
+    caption.classList.toggle("warning", Boolean(voice.error) || phase === "error" || phase === "disconnected");
+
+    const inCall = voice.mode === "voice" && Boolean(voice.call_id);
+    const mic = document.getElementById("mic-btn");
+    mic.disabled = !Boolean(window.__liveReady) && !inCall;
+    mic.classList.toggle("mic-on", inCall && !voice.muted);
+    mic.setAttribute("aria-pressed", String(inCall && !voice.muted));
+    mic.setAttribute("aria-label", inCall ? "Voice call active" : "Start voice call");
+    mic.title = inCall ? "Voice call active" : "Start voice call (explicit microphone permission)";
+    document.getElementById("mute-btn").disabled = !inCall;
+    document.getElementById("mute-btn").setAttribute("aria-pressed", String(voice.muted));
+    document.getElementById("mute-btn").setAttribute("aria-label", voice.muted ? "Unmute microphone" : "Mute microphone");
+    document.getElementById("hangup-btn").disabled = !inCall;
+    document.getElementById("stop-btn").setAttribute("aria-label", "Stop task immediately");
+    document.getElementById("expand-btn").setAttribute("aria-expanded", String(Boolean(voice.expanded)));
+
+    const transcript = document.getElementById("transcript");
+    transcript.innerHTML = "";
+    for (const turn of voice.turns || []) {
+      const row = document.createElement("div");
+      row.className = `turn ${turn.role}`;
+      const meta = document.createElement("div");
+      meta.className = "turn-meta";
+      meta.textContent = `${turn.role.toUpperCase()} · ${turn.route}${turn.run_id ? " · " + turn.run_id : ""}${turn.cancelled ? " · CANCELLED" : ""}`;
+      const text = document.createElement("div");
+      text.textContent = turn.text;
+      row.append(meta, text);
+      transcript.appendChild(row);
+    }
+
+    const steps = document.getElementById("steps");
+    steps.innerHTML = "";
     for (const [i, s] of (snapshot.steps || []).entries()) {
       const row = document.createElement("div");
       row.className = `step ${s.status}`;
-      const num = document.createElement("span");
-      num.className = "num";
-      num.textContent = String(i + 1).padStart(2, "0");
-      const label = document.createElement("span");
-      label.className = "label";
-      label.textContent = s.label;
-      const detail = document.createElement("span");
-      detail.className = "detail";
-      detail.textContent = s.detail;
-      const transport = document.createElement("span");
-      transport.className = "transport";
-      transport.textContent = `[${s.route.toUpperCase()}]`;
-      const result = document.createElement("span");
-      result.className = "result";
-      result.textContent = s.receipt;
-      row.append(num, label, detail, transport, result);
-      box.appendChild(row);
+      row.innerHTML = "";
+      for (const val of [String(i + 1).padStart(2, "0"), s.label, s.detail, `[${s.route.toUpperCase()}]`, s.receipt]) {
+        const span = document.createElement("span");
+        span.textContent = val;
+        row.appendChild(span);
+      }
+      steps.appendChild(row);
     }
-  }
 
-  window.__skydiveUpdate = function(snapshot, targets) {
-    currentSnapshot = snapshot;
-
-    const prefersReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const motionOn = !snapshot.reduced_motion && !prefersReduced;
-    document.body.classList.toggle("motion-on", motionOn);
-    document.body.classList.toggle("expanded", Boolean(snapshot.expanded));
-    document.body.classList.toggle("avatar-off", !snapshot.avatar_visible);
-
-    const traceOn = tracePinned !== null ? tracePinned : (snapshot.trace_visible && snapshot.steps.length > 0);
-    document.body.classList.toggle("trace-on", traceOn);
-    document.getElementById("trace-btn").textContent = tracePinned === null
-      ? "Trace: Auto"
-      : (tracePinned ? "Trace: On" : "Trace: Off");
-
-    const caption = document.getElementById("caption-text");
-    caption.textContent = snapshot.caption;
-    caption.classList.toggle("warning", snapshot.state === "warning");
-
+    document.getElementById("kv-phase").textContent = phase;
+    document.getElementById("kv-mode").textContent = voice.mode;
+    document.getElementById("kv-call").textContent = voice.call_id || "none";
+    document.getElementById("kv-session").textContent = voice.session_id;
+    document.getElementById("kv-mic").textContent = voice.mic_amplitude.toFixed(2);
+    document.getElementById("kv-playback").textContent = voice.playback_amplitude.toFixed(2);
+    document.getElementById("kv-first").textContent = ms(voice.first_feedback_ms);
+    document.getElementById("kv-response").textContent = ms(voice.first_response_audio_ms);
+    document.getElementById("kv-silence").textContent = ms(voice.stop_to_local_silence_ms);
+    document.getElementById("kv-cancel").textContent = ms(voice.backend_cancel_ms);
+    document.getElementById("kv-target").textContent = snapshot.target ? `0x${snapshot.target.hwnd.toString(16).toUpperCase()}` : "none";
+    document.getElementById("kv-cap").textContent = snapshot.capabilities.sdk_status;
     document.getElementById("buddy-meta").textContent = `AGENT BUDDY / ${snapshot.state_label.toUpperCase()}`;
     document.getElementById("buddy-text").textContent = snapshot.buddy_caption;
     const avatar = AVATARS[snapshot.buddy_asset];
     if (avatar) document.getElementById("buddy-img").src = avatar;
 
-    const rustMs = snapshot.last_feedback_ms;
-    const showMs = rustMs !== null && rustMs !== undefined ? `${rustMs.toFixed(2)} ms` : "-- ms";
-    document.getElementById("latency-pill").textContent = showMs;
-    document.getElementById("kv-mode").textContent = snapshot.gate_mode;
-    document.getElementById("kv-gen").textContent = String(snapshot.gate_generation);
-    document.getElementById("kv-hwnd").textContent = snapshot.target ? `0x${snapshot.target.hwnd.toString(16).toUpperCase()}` : "none";
-    document.getElementById("kv-latency").textContent = showMs;
-
-    document.getElementById("cap-sdk").textContent = snapshot.capabilities.sdk_status;
-    document.getElementById("cap-audio").textContent = snapshot.capabilities.audio_capture;
-    document.getElementById("cap-model").textContent = snapshot.capabilities.model_backend;
-    document.getElementById("cap-ctrl").textContent = snapshot.capabilities.control_authority;
-
-    document.getElementById("motion-btn").textContent = snapshot.reduced_motion ? "Motion: Off" : "Motion: On";
-    document.getElementById("avatar-btn").textContent = snapshot.avatar_visible ? "Avatar: On" : "Avatar: Off";
-    document.getElementById("expand-btn").setAttribute("aria-expanded", String(Boolean(snapshot.expanded)));
-    document.getElementById("pause-btn").setAttribute("aria-label", snapshot.state === "paused" ? "Resume guidance" : "Pause guidance");
-
-    const mic = document.getElementById("mic-btn");
-    const micAvailable = snapshot.capabilities.audio_capture === "available";
-    mic.disabled = !micAvailable;
-    mic.setAttribute("aria-pressed", String(snapshot.state === "listening"));
-    mic.setAttribute(
-      "aria-label",
-      micAvailable ? "Microphone capture" : "Microphone unavailable: CueMesh SDK is text-only"
-    );
-    mic.title = micAvailable ? "Microphone capture" : "Microphone unavailable (text-only SDK)";
-
-    document.getElementById("callout-count").textContent = `${snapshot.callouts.length} live overlay(s)`;
-    document.getElementById("audio-badge").textContent = `audio_level: ${snapshot.audio_level.toFixed(2)}`;
-    document.getElementById("evidence-text").textContent = snapshot.evidence;
-    renderSteps(snapshot);
-
-    if (Array.isArray(targets)) {
-      const sel = document.getElementById("target-select");
-      const currentHwnd = snapshot.target ? String(snapshot.target.hwnd) : "";
-      sel.innerHTML = "";
-      if (targets.length === 0) {
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.textContent = "No target windows";
-        sel.appendChild(opt);
-      } else {
-        for (const t of targets) {
-          const opt = document.createElement("option");
-          opt.value = String(t.hwnd);
-          const prefix = t.disposable ? "★ " : "";
-          opt.textContent = `${prefix}${t.title} (${t.pid})`;
-          if (String(t.hwnd) === currentHwnd) opt.selected = true;
-          sel.appendChild(opt);
-        }
-      }
-    }
-
-    const logList = document.getElementById("log-list");
-    logList.innerHTML = "";
-    for (const entry of [...(snapshot.logs || [])].reverse().slice(0, 12)) {
-      const row = document.createElement("div");
-      row.className = "log-item";
-      const k = document.createElement("span");
-      k.className = "log-kind";
-      k.textContent = entry.kind;
-      const m = document.createElement("span");
-      m.className = "log-msg";
-      m.textContent = entry.message;
-      const ms = document.createElement("span");
-      ms.className = "log-ms";
-      ms.textContent = entry.feedback_ms !== null && entry.feedback_ms !== undefined ? `${entry.feedback_ms.toFixed(2)}ms` : "";
-      row.append(k, m, ms);
-      logList.appendChild(row);
+    if (voice.interrupt_receipt) {
+      document.getElementById("kv-cancel").title = `interrupt accepted=${voice.interrupt_receipt.accepted}, transport=${voice.interrupt_receipt.transport || "n/a"}`;
     }
   };
 
   document.getElementById("drag-bar").addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button, input, select, form")) return;
+    if (e.target.closest("button, input, form")) return;
     send({ type: "drag_window" });
   });
-
   document.getElementById("prompt-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const input = document.getElementById("prompt-input");
-    send({ type: "submit_prompt", prompt: input.value.trim() });
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    send({ type: "voice_utterance", text });
   });
-
-  document.getElementById("mic-btn").addEventListener("click", () => send({ type: "request_listening" }));
-  document.getElementById("guide-btn").addEventListener("click", () => send({ type: "request_control_mode" }));
-  document.getElementById("clear-btn").addEventListener("click", () => send({ type: "clear_overlays" }));
-  document.getElementById("pause-btn").addEventListener("click", () => {
-    if (currentSnapshot && currentSnapshot.state === "paused") {
-      send({ type: "resume_guidance" });
-    } else {
-      send({ type: "pause" });
+  document.getElementById("mic-btn").addEventListener("click", () => send({ type: "start_voice_call" }));
+  document.getElementById("mute-btn").addEventListener("click", () => send({ type: "toggle_mute" }));
+  document.getElementById("hangup-btn").addEventListener("click", () => send({ type: "hangup" }));
+  document.getElementById("stop-btn").addEventListener("click", () => {
+    if (currentVoice && currentVoice.mode === "voice") send({ type: "interrupt_voice" });
+    send({ type: "stop" });
+  });
+  document.getElementById("expand-btn").addEventListener("click", () => send({ type: "toggle_voice_expanded" }));
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      send({ type: "interrupt_voice" });
+      send({ type: "stop" });
     }
   });
-  document.getElementById("stop-btn").addEventListener("click", () => send({ type: "stop" }));
-  document.getElementById("expand-btn").addEventListener("click", () => send({ type: "toggle_expanded" }));
-  document.getElementById("trace-btn").addEventListener("click", () => {
-    tracePinned = tracePinned === null ? true : (tracePinned ? false : null);
-    send({ type: "toggle_trace" });
-  });
-  document.getElementById("avatar-btn").addEventListener("click", () => send({ type: "toggle_avatar" }));
-  document.getElementById("motion-btn").addEventListener("click", () => send({ type: "toggle_reduced_motion" }));
-  document.getElementById("refresh-targets").addEventListener("click", () => send({ type: "refresh_targets" }));
-
-  document.getElementById("target-select").addEventListener("change", (e) => {
-    const val = Number(e.target.value);
-    if (val > 0) send({ type: "select_target", hwnd: val });
-  });
-
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") send({ type: "stop" });
-  });
-
   send({ type: "ready" });
 </script>
 </body>

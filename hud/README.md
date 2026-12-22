@@ -1,26 +1,26 @@
-# dcc-skydive HUD Shell (`hud/`)
+# dcc-skydive HUD (`hud/`)
 
-Standalone Windows compact floating HUD, scoped visual guidance overlay, and disposable sandbox viewport built on `dcc-skydive::SessionGate`.
+Original Windows voice-first adaptive island and scoped visual guidance shell built on `dcc-skydive::SessionGate`.
 
 ## Scope
 
-- Reuses `dcc-skydive::SessionGate` without modifying the root crate or duplicating SDK/backend bootstrap.
-- Original compact dark translucent floating command strip with restrained cyan/ice-blue accents, a single luminous state orb, accessible icon-only vector controls (`aria-label`, tooltip, focus/pressed states), typed prompt input, explicit target selection, persistent **Stop**, and reduced-motion support. Empty task trace panels and redundant status rows are hidden until real activity; an optional details drawer expands on demand.
-- Microphone is disabled by default: without an authorized live capture path (CueMesh SDK #6 is text-only), the control cannot enter `Listening`, `audio_level` stays `0.0`, and no waveform or latency is synthesized.
-- Activity-driven task step strip showing the current step, target, real route (`local`, `mcp`, `cua`, `agent`) and verified receipt, plus a small official Agent Buddy companion anchored beside the viewport and driven by the same session events. Trace and avatar can be hidden without losing the conversation.
-- Click-through, non-activating Win32 target-scope overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`) distinguishing dashed planned hints, solid observed input trails, and semantic target highlights. Live overlays clear on Stop, Pause, Clear, target change or target invalidation while verified receipts remain.
-- Built-in disposable sandbox viewport (`--with-demo-target`) for safe verification without touching unrelated windows. Only the current process's disposable target is auto-selected.
-- Truthful capability status: CueMesh SDK backend and live microphone capture are explicitly reported as `not_connected` / `unavailable`; no fake audio waveforms or simulated SDK replies are generated.
+- Compact luminous island with an amplitude-driven orb: deformation follows measured local PCM16 microphone RMS while the user speaks and measured output RMS while the assistant speaks. Quiet, thinking, disconnected and stopped states never synthesize motion.
+- CueMesh Live Call control plane (`docs/live-calls.md`, `docs/buddy-voice.md`): real WebRTC SDP offer/answer with the `oai-events` channel, `/api/v1/live/dcc-sessions` for target-bound calls with fail-closed target verification, sequenced SSE replay via `after`, final-only utterances, and separate `POST .../interrupt` vs `DELETE ...` hangup.
+- Voice mode hides the persistent composer and shows icon-only controls (start call, mute, hangup, stop, expand). Expanding reveals the same session's chronological transcript, timing receipts, task trace and small official Agent Buddy companion; collapsing never creates a new session.
+- Mute, hangup and task Stop are distinct semantics: mute keeps the call and capture device active with zero input amplitude; hangup releases capture/playback and returns to streaming text; Stop interrupts local playback and requests backend cancellation with a separate receipt.
+- Click-through target-scope overlay distinguishes dashed planned hints, semantic highlights and observed input trails, clearing live overlays on Stop, Pause, Clear, target change or invalidation while retaining verified receipts.
 
 ## Run
 
 ```powershell
-# Launch the floating HUD alongside the disposable sandbox viewport target
-cargo run --manifest-path hud/Cargo.toml -- --with-demo-target
+# Local CueMesh service owns provider credentials; HUD accepts only a loopback origin.
+cargo run --manifest-path hud/Cargo.toml -- --with-demo-target --live-origin http://127.0.0.1:7474
 
-# Optionally append real local interaction & feedback timing events as JSONL
-cargo run --manifest-path hud/Cargo.toml -- --with-demo-target --telemetry telemetry.jsonl
+# Controlled local reproduction without opening a real microphone or speaker:
+cargo run --manifest-path hud/Cargo.toml -- --with-demo-target --test-audio --live-origin http://127.0.0.1:7474 --telemetry telemetry.jsonl
 ```
+
+Raw microphone capture/playback stays local except for the negotiated WebRTC media path; credentials are never copied into the WebView, SDP, or telemetry.
 
 ## Verification
 
