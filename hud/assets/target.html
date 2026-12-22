@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Skydive Disposable Target</title>
+<style>
+  :root {
+    --bg: #0f141d;
+    --panel: #151c28;
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --font: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    --mono: "Cascadia Code", Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    overflow: hidden;
+  }
+
+  .app {
+    display: grid;
+    grid-template-rows: 38px 1fr;
+    width: 100%;
+    height: 100%;
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    background: #111824;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+  }
+
+  .header-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+  }
+
+  .tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #7dd3fc;
+  }
+
+  .workspace {
+    display: grid;
+    grid-template-columns: 1fr 270px;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .viewport {
+    position: relative;
+    background:
+      radial-gradient(circle at 50% 44%, rgba(56, 189, 248, 0.08), transparent 55%),
+      linear-gradient(rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+      #0c1119;
+    background-size: auto, 32px 32px, 32px 32px, auto;
+    display: grid;
+    place-items: center;
+  }
+
+  .viewport-meta {
+    position: absolute;
+    left: 14px;
+    top: 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    background: rgba(15, 20, 29, 0.78);
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+
+  .status-readback {
+    position: absolute;
+    left: 14px;
+    bottom: 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--emerald);
+    background: rgba(15, 20, 29, 0.85);
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid rgba(52, 211, 153, 0.28);
+  }
+
+  .inspector {
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .section-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .ctrl-card {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: rgba(9, 14, 22, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .ctrl-btn {
+    width: 100%;
+    height: 36px;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: #1d2738;
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+  }
+
+  .ctrl-btn:hover { border-color: var(--cyan); background: #233046; }
+  .ctrl-btn.active { border-color: var(--emerald); background: rgba(52, 211, 153, 0.16); color: #d1fae5; }
+
+  .slider-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+  }
+
+  .slider-track {
+    position: relative;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    touch-action: none;
+  }
+
+  .slider-track input[type="range"] {
+    width: 100%;
+    appearance: none;
+    height: 6px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--cyan) var(--fill, 45%), #263247 var(--fill, 45%));
+    outline: none;
+  }
+
+  .slider-track input[type="range"]::-webkit-slider-thumb {
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #e0f2fe;
+    border: 2px solid var(--cyan);
+    cursor: pointer;
+  }
+
+  .reset-btn {
+    margin-top: auto;
+    height: 32px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .reset-btn:hover { color: var(--text); border-color: rgba(148, 163, 184, 0.45); }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="header">
+    <div class="header-left">
+      <span>Skydive Disposable Target</span>
+      <span class="tag">Sandbox Viewport</span>
+    </div>
+    <span style="color:var(--muted);font-family:var(--mono);font-size:10.5px;">No external DCC modified</span>
+  </div>
+  <div class="workspace">
+    <div class="viewport">
+      <div class="viewport-meta" id="mesh-meta">Object: icosphere_prop · Subdiv: 1 · Shading: Flat</div>
+      <canvas id="scene" width="560" height="400"></canvas>
+      <div class="status-readback" id="readback" style="bottom:auto;top:44px;left:14px;">State: ready · Actions applied: 0</div>
+    </div>
+    <div class="inspector">
+      <div class="section-title">Geometry Controls</div>
+      <div class="ctrl-card">
+        <button class="ctrl-btn" id="btn-subdivide" type="button">
+          <span>Subdivide Mesh</span>
+          <span id="val-subdiv" style="font-family:var(--mono);color:var(--muted);">1</span>
+        </button>
+      </div>
+      <div class="ctrl-card">
+        <button class="ctrl-btn" id="btn-smooth" type="button">
+          <span>Shade Smooth</span>
+          <span id="val-smooth" style="font-family:var(--mono);color:var(--muted);">OFF</span>
+        </button>
+      </div>
+      <div class="section-title">Lighting</div>
+      <div class="ctrl-card">
+        <div class="slider-row">
+          <span>Key Light Angle</span>
+          <span id="val-light" style="font-family:var(--mono);color:#7dd3fc;">45°</span>
+        </div>
+        <div class="slider-track" id="light-track">
+          <input id="light-slider" type="range" min="0" max="180" value="45" step="1" />
+        </div>
+      </div>
+      <button class="reset-btn" id="btn-reset" type="button">Reset Sandbox State</button>
+    </div>
+  </div>
+</div>
+<script>
+  let subdiv = 1;
+  let smooth = false;
+  let lightAngle = 45;
+  let actions = 0;
+
+  const canvas = document.getElementById("scene");
+  const ctx = canvas.getContext("2d");
+
+  function render() {
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = w / 2;
+    const cy = h / 2 + 6;
+    const r = 112;
+    const rad = (lightAngle * Math.PI) / 180;
+    const lx = Math.cos(rad);
+    const ly = -Math.sin(rad);
+
+    const grad = ctx.createRadialGradient(
+      cx + lx * 48,
+      cy + ly * 48,
+      12,
+      cx,
+      cy,
+      r * 1.15
+    );
+    if (smooth) {
+      grad.addColorStop(0, "rgba(186, 230, 253, 0.92)");
+      grad.addColorStop(0.45, "rgba(56, 189, 248, 0.56)");
+      grad.addColorStop(1, "rgba(15, 23, 42, 0.92)");
+    } else {
+      grad.addColorStop(0, "rgba(125, 211, 252, 0.78)");
+      grad.addColorStop(0.5, "rgba(30, 64, 110, 0.62)");
+      grad.addColorStop(1, "rgba(15, 23, 42, 0.95)");
+    }
+
+    ctx.beginPath();
+    const sides = 6 + subdiv * 4;
+    for (let i = 0; i <= sides; i++) {
+      const a = (i / sides) * Math.PI * 2;
+      const x = cx + Math.cos(a) * r;
+      const y = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.strokeStyle = smooth ? "rgba(186, 230, 253, 0.42)" : "rgba(125, 211, 252, 0.65)";
+    ctx.lineWidth = smooth ? 1.5 : 1.25;
+    ctx.stroke();
+
+    if (!smooth) {
+      const rings = Math.min(4, subdiv);
+      ctx.strokeStyle = "rgba(125, 211, 252, 0.25)";
+      for (let i = 0; i < sides; i += 2) {
+        const a = (i / sides) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+        ctx.stroke();
+      }
+      for (let k = 1; k <= rings; k++) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, (r * k) / (rings + 1), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // Light direction marker
+    const mx = cx + lx * (r + 36);
+    const my = cy + ly * (r + 36);
+    ctx.beginPath();
+    ctx.arc(mx, my, 6, 0, Math.PI * 2);
+    ctx.fillStyle = "#fde68a";
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(mx, my);
+    ctx.lineTo(cx + lx * (r + 12), cy + ly * (r + 12));
+    ctx.strokeStyle = "rgba(253, 230, 138, 0.55)";
+    ctx.stroke();
+
+    document.getElementById("val-subdiv").textContent = String(subdiv);
+    document.getElementById("val-smooth").textContent = smooth ? "ON" : "OFF";
+    document.getElementById("btn-smooth").classList.toggle("active", smooth);
+    document.getElementById("val-light").textContent = `${lightAngle}°`;
+    const slider = document.getElementById("light-slider");
+    slider.value = String(lightAngle);
+    slider.style.setProperty("--fill", `${((lightAngle / 180) * 100).toFixed(1)}%`);
+
+    document.getElementById("mesh-meta").textContent =
+      `Object: icosphere_prop · Subdiv: ${subdiv} · Shading: ${smooth ? "Smooth" : "Flat"} · Light: ${lightAngle}°`;
+    document.getElementById("readback").textContent =
+      `State: ready · Actions applied: ${actions}`;
+  }
+
+  function setLightFromClientX(clientX) {
+    const slider = document.getElementById("light-slider");
+    const rect = slider.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const next = Math.round(ratio * 180);
+    if (next !== lightAngle) {
+      lightAngle = next;
+      actions += 1;
+      render();
+    }
+  }
+
+  document.getElementById("btn-subdivide").addEventListener("click", () => {
+    subdiv = subdiv >= 4 ? 1 : subdiv + 1;
+    actions += 1;
+    render();
+  });
+
+  document.getElementById("btn-smooth").addEventListener("click", () => {
+    smooth = !smooth;
+    actions += 1;
+    render();
+  });
+
+  const lightSlider = document.getElementById("light-slider");
+  const handleSliderInput = (e) => {
+    const parsed = Number.parseInt(String(e.target.value), 10);
+    if (Number.isFinite(parsed)) {
+      lightAngle = Math.max(0, Math.min(180, parsed));
+      actions += 1;
+      render();
+    }
+  };
+  lightSlider.addEventListener("input", handleSliderInput);
+  lightSlider.addEventListener("change", handleSliderInput);
+
+  let dragging = false;
+  const track = document.getElementById("light-track");
+  track.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    setLightFromClientX(e.clientX);
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (dragging && (e.buttons & 1) === 1) {
+      setLightFromClientX(e.clientX);
+    }
+  });
+  window.addEventListener("pointerup", () => { dragging = false; });
+
+  document.getElementById("btn-reset").addEventListener("click", () => {
+    subdiv = 1;
+    smooth = false;
+    lightAngle = 45;
+    actions = 0;
+    render();
+  });
+
+  render();
+</script>
+</body>
+</html>

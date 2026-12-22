@@ -1,0 +1,32 @@
+[package]
+name = "dcc-skydive-hud"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Standalone compact HUD and scoped visual guidance shell for dcc-skydive"
+
+[dependencies]
+dcc-skydive = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+tao = "0.37"
+wry = "0.57"
+reqwest = { version = "0.13", features = ["blocking", "json"] }
+webrtc = "0.21.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+async-trait = "0.1"
+rtc = "0.21.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

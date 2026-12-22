@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Skydive Island</title>
+<style>
+  :root {
+    --border: rgba(125, 211, 252, 0.28);
+    --text: #edf4fa;
+    --muted: #93a8bc;
+    --dim: #64748b;
+    --cyan: #65d6ef;
+    --state-color: #64748b;
+    --amp: 0;
+    --font: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    --mono: "Cascadia Code", Consolas, "SF Mono", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden; background: transparent;
+    color: var(--text); font-family: var(--font); -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  .shell {
+    width: 100%; height: 100%;
+    display: flex; flex-direction: column;
+    background: radial-gradient(circle at 14% 50%, rgba(56,189,248,0.14), transparent 46%),
+                linear-gradient(180deg, rgba(11,19,30,0.96), rgba(7,12,20,0.96));
+    border: 1px solid var(--border); border-radius: 26px;
+    box-shadow: 0 14px 38px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.08);
+    overflow: hidden;
+  }
+
+  .island-bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 12px; min-height: 62px; cursor: grab;
+  }
+  .island-bar:active { cursor: grabbing; }
+
+  .orb-wrap {
+    position: relative; width: 46px; height: 46px; flex: 0 0 46px;
+    display: grid; place-items: center;
+  }
+  .orb {
+    width: calc(30px + var(--amp) * 12px);
+    height: calc(30px + var(--amp) * 12px);
+    border-radius: calc(15px + var(--amp) * 8px);
+    background: radial-gradient(circle at 32% 30%, #e0f2fe 0%, var(--state-color) 44%, rgba(8,13,22,0.92) 88%);
+    box-shadow: 0 0 0 1px rgba(186,230,253,0.36), 0 0 calc(12px + var(--amp) * 22px) var(--state-color);
+    transition: width 70ms linear, height 70ms linear, border-radius 70ms linear, box-shadow 70ms linear;
+  }
+  .orb-ring {
+    position: absolute; inset: 2px; border-radius: 50%;
+    border: 1px dashed color-mix(in srgb, var(--state-color) 58%, transparent);
+    opacity: calc(0.35 + var(--amp) * 0.65);
+    transform: scale(calc(1 + var(--amp) * 0.25));
+    pointer-events: none;
+  }
+
+  .caption-col { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding-left: 4px; }
+  .state-row { display: flex; align-items: center; gap: 6px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--state-color); box-shadow: 0 0 7px var(--state-color); }
+  .state-label { font-size: 11px; font-weight: 650; white-space: nowrap; }
+  .caption-text {
+    font-size: 10.5px; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .caption-text.warning { color: #fbbf24; }
+
+  .icon-btn {
+    width: 32px; height: 32px; flex: 0 0 32px;
+    display: inline-grid; place-items: center; padding: 0;
+    border-radius: 10px; border: 1px solid rgba(148,163,184,0.24);
+    background: rgba(30,41,59,0.72); color: #cbd5e1;
+    transition: background 110ms ease, border-color 110ms ease, transform 70ms ease;
+  }
+  .icon-btn svg { width: 16px; height: 16px; display: block; }
+  .icon-btn:hover:not(:disabled) { background: rgba(51,65,85,0.86); border-color: rgba(125,211,252,0.44); }
+  .icon-btn:active:not(:disabled) { transform: translateY(1px); }
+  .icon-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .icon-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+  .icon-btn[aria-pressed="true"] { background: rgba(14,165,233,0.26); border-color: rgba(56,189,248,0.62); color: #e0f2fe; }
+  .icon-btn.mic-on { background: rgba(52,211,153,0.25); border-color: rgba(52,211,153,0.66); color: #d1fae5; }
+  .icon-btn.stop { background: rgba(244,63,94,0.2); border-color: rgba(251,113,133,0.64); color: #ffe4e6; }
+  .icon-btn.stop svg { width: 13px; height: 13px; }
+
+  /* Voice mode hides the composer; text mode shows it. */
+  .composer { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  body[data-mode="voice"] .composer { display: none; }
+  .prompt-input {
+    width: 190px; height: 30px; padding: 0 9px; border-radius: 9px;
+    border: 1px solid rgba(148,163,184,0.26);
+    background: rgba(15,23,38,0.9); color: var(--text);
+    font-family: var(--font); font-size: 11.5px; outline: none; user-select: text;
+  }
+  .prompt-input::placeholder { color: var(--dim); }
+  .prompt-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(101,214,239,0.18); }
+
+  .expanded-view {
+    display: none; flex-direction: column; gap: 8px;
+    padding: 10px 12px; border-top: 1px solid rgba(125,211,252,0.18);
+    background: rgba(7,12,20,0.96); flex: 1 1 auto; overflow-y: auto;
+  }
+  body.expanded .expanded-view { display: flex; }
+  .section-title {
+    font-family: var(--mono); font-size: 9px; letter-spacing: 0.08em;
+    color: var(--cyan); text-transform: uppercase;
+  }
+  .transcript {
+    display: flex; flex-direction: column; gap: 6px; max-height: 168px; overflow-y: auto;
+  }
+  .turn {
+    padding: 6px 9px; border-radius: 9px; font-size: 11px; line-height: 1.35;
+    border: 1px solid rgba(148,163,184,0.14); background: rgba(15,23,38,0.76);
+  }
+  .turn.user { border-left: 2px solid var(--cyan); }
+  .turn.assistant { border-left: 2px solid #34d399; }
+  .turn-meta {
+    font-family: var(--mono); font-size: 8.5px; letter-spacing: 0.05em;
+    color: var(--muted); margin-bottom: 2px;
+  }
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .card {
+    padding: 7px 9px; border-radius: 9px;
+    border: 1px solid rgba(148,163,184,0.16); background: rgba(15,23,38,0.72);
+  }
+  .kv { display: flex; justify-content: space-between; font-size: 10px; line-height: 1.5; gap: 8px; }
+  .kv span:first-child { color: var(--muted); }
+  .kv span:last-child { color: var(--text); font-family: var(--mono); font-size: 9.5px; }
+  .steps { display: flex; flex-direction: column; gap: 2px; }
+  .step {
+    display: grid; grid-template-columns: 22px minmax(80px,1.2fr) minmax(70px,1fr) 52px 72px;
+    gap: 6px; align-items: center; padding: 2px 5px; font-size: 10.5px;
+    border-left: 2px solid transparent; color: #9bb0c2;
+  }
+  .step.active { background: rgba(24,50,63,0.85); border-left-color: var(--cyan); }
+  .step.done { border-left-color: #70d7bb; }
+  .step.stopped { border-left-color: #f69da5; }
+  .step span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .buddy-row { display: flex; align-items: center; gap: 8px; }
+  #buddy-img { width: 36px; height: 36px; object-fit: contain; filter: drop-shadow(0 4px 5px rgba(0,0,0,0.6)); }
+  .buddy-meta { font-family: var(--mono); font-size: 8px; color: var(--cyan); }
+  .buddy-text { font-size: 10px; line-height: 1.3; color: #e2edf6; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *:before, *:after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body class="motion-on" data-state="idle" data-mode="text">
+<div class="shell">
+  <div class="island-bar" id="drag-bar">
+    <div class="orb-wrap" title="Measured audio amplitude orb">
+      <div class="orb-ring"></div>
+      <div class="orb"></div>
+    </div>
+
+    <div class="caption-col">
+      <div class="state-row"><span class="dot"></span><span class="state-label" id="state-label">Quiet</span></div>
+      <span class="caption-text" id="caption-text">Ready</span>
+    </div>
+
+    <form class="composer" id="prompt-form">
+      <input id="prompt-input" class="prompt-input" type="text" placeholder="Ask or guide..." aria-label="Guidance request" autocomplete="off" />
+      <button type="submit" class="icon-btn" id="send-btn" aria-label="Send guidance request" title="Send (Enter)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+      </button>
+    </form>
+
+    <button type="button" class="icon-btn" id="mic-btn" aria-label="Start voice call" title="Start voice call (explicit microphone permission)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
+    </button>
+    <button type="button" class="icon-btn" id="mute-btn" aria-label="Mute microphone" title="Mute microphone (call stays active)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="m16 9 5 6M21 9l-5 6"/></svg>
+    </button>
+    <button type="button" class="icon-btn" id="hangup-btn" aria-label="End voice call" title="Hang up / switch to text">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L8.1 9.9a16 16 0 0 0 6 6l1.2-1.2a2 2 0 0 1 2.1-.5c.9.3 1.9.6 2.9.7a2 2 0 0 1 1.7 2z"/></svg>
+    </button>
+    <button type="button" class="icon-btn stop" id="stop-btn" aria-label="Stop task immediately" title="Stop task (Esc)">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+    </button>
+    <button type="button" class="icon-btn" id="expand-btn" aria-label="Expand conversation and details" title="Expand / collapse" aria-expanded="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+  </div>
+
+  <div class="expanded-view">
+    <div class="section-title">Conversation · same session</div>
+    <div class="transcript" id="transcript"></div>
+    <div class="kv-grid">
+      <div class="card">
+        <div class="section-title">Live Call</div>
+        <div class="kv"><span>Phase</span><span id="kv-phase">quiet</span></div>
+        <div class="kv"><span>Mode</span><span id="kv-mode">text</span></div>
+        <div class="kv"><span>Call ID</span><span id="kv-call">none</span></div>
+        <div class="kv"><span>Session</span><span id="kv-session">voice-session-1</span></div>
+        <div class="kv"><span>Mic level</span><span id="kv-mic">0.00</span></div>
+        <div class="kv"><span>Output level</span><span id="kv-playback">0.00</span></div>
+      </div>
+      <div class="card">
+        <div class="section-title">Timing &amp; Gate</div>
+        <div class="kv"><span>First feedback</span><span id="kv-first">--</span></div>
+        <div class="kv"><span>Speech response</span><span id="kv-response">--</span></div>
+        <div class="kv"><span>Stop to silence</span><span id="kv-silence">--</span></div>
+        <div class="kv"><span>Backend cancel</span><span id="kv-cancel">--</span></div>
+        <div class="kv"><span>Target</span><span id="kv-target">none</span></div>
+        <div class="kv"><span>Capability</span><span id="kv-cap">not_connected</span></div>
+      </div>
+    </div>
+    <div class="section-title">Task trace &amp; receipts</div>
+    <div class="steps" id="steps"></div>
+    <div class="buddy-row">
+      <img id="buddy-img" src="__BUDDY_ICON__" alt="Agent Buddy companion" />
+      <div><div class="buddy-meta" id="buddy-meta">AGENT BUDDY / IDLE</div><div class="buddy-text" id="buddy-text">Ready.</div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  const AVATARS = __AVATAR_MAP__;
+  const COLORS = {
+    idle: "#64748b", listening: "#38bdf8", thinking: "#7dd3fc", guiding: "#34d399",
+    working: "#22d3ee", awaiting_approval: "#e7c47c", paused: "#f59e0b",
+    stopped: "#fb7185", warning: "#fbbf24", success: "#34d399",
+    dialing: "#38bdf8", speaking: "#34d399", disconnected: "#94a3b8", error: "#fb7185"
+  };
+  let currentVoice = null;
+
+  function send(msg) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+  const ms = (v) => v === null || v === undefined ? "--" : `${Number(v).toFixed(2)} ms`;
+
+  window.__skydiveUpdate = function(snapshot, targets, voice) {
+    currentVoice = voice;
+    document.body.dataset.mode = voice.mode;
+    document.body.classList.toggle("expanded", Boolean(voice.expanded));
+    const phase = voice.phase;
+    document.body.dataset.state = phase;
+    const amplitude = Math.max(0, Math.min(1, Math.max(voice.mic_amplitude, voice.playback_amplitude)));
+    document.documentElement.style.setProperty("--amp", String(amplitude));
+    document.documentElement.style.setProperty("--state-color", COLORS[phase] || COLORS[snapshot.state] || "#64748b");
+
+    document.getElementById("state-label").textContent = voice.phase_label;
+    const caption = document.getElementById("caption-text");
+    caption.textContent = voice.error || voice.status || snapshot.caption;
+    caption.classList.toggle("warning", Boolean(voice.error) || phase === "error" || phase === "disconnected");
+
+    const inCall = voice.mode === "voice" && Boolean(voice.call_id);
+    const mic = document.getElementById("mic-btn");
+    mic.disabled = !Boolean(window.__liveReady) && !inCall;
+    mic.classList.toggle("mic-on", inCall && !voice.muted);
+    mic.setAttribute("aria-pressed", String(inCall && !voice.muted));
+    mic.setAttribute("aria-label", inCall ? "Voice call active" : "Start voice call");
+    mic.title = inCall ? "Voice call active" : "Start voice call (explicit microphone permission)";
+    document.getElementById("mute-btn").disabled = !inCall;
+    document.getElementById("mute-btn").setAttribute("aria-pressed", String(voice.muted));
+    document.getElementById("mute-btn").setAttribute("aria-label", voice.muted ? "Unmute microphone" : "Mute microphone");
+    document.getElementById("hangup-btn").disabled = !inCall;
+    document.getElementById("stop-btn").setAttribute("aria-label", "Stop task immediately");
+    document.getElementById("expand-btn").setAttribute("aria-expanded", String(Boolean(voice.expanded)));
+
+    const transcript = document.getElementById("transcript");
+    transcript.innerHTML = "";
+    for (const turn of voice.turns || []) {
+      const row = document.createElement("div");
+      row.className = `turn ${turn.role}`;
+      const meta = document.createElement("div");
+      meta.className = "turn-meta";
+      meta.textContent = `${turn.role.toUpperCase()} · ${turn.route}${turn.run_id ? " · " + turn.run_id : ""}${turn.cancelled ? " · CANCELLED" : ""}`;
+      const text = document.createElement("div");
+      text.textContent = turn.text;
+      row.append(meta, text);
+      transcript.appendChild(row);
+    }
+
+    const steps = document.getElementById("steps");
+    steps.innerHTML = "";
+    for (const [i, s] of (snapshot.steps || []).entries()) {
+      const row = document.createElement("div");
+      row.className = `step ${s.status}`;
+      row.innerHTML = "";
+      for (const val of [String(i + 1).padStart(2, "0"), s.label, s.detail, `[${s.route.toUpperCase()}]`, s.receipt]) {
+        const span = document.createElement("span");
+        span.textContent = val;
+        row.appendChild(span);
+      }
+      steps.appendChild(row);
+    }
+
+    document.getElementById("kv-phase").textContent = phase;
+    document.getElementById("kv-mode").textContent = voice.mode;
+    document.getElementById("kv-call").textContent = voice.call_id || "none";
+    document.getElementById("kv-session").textContent = voice.session_id;
+    document.getElementById("kv-mic").textContent = voice.mic_amplitude.toFixed(2);
+    document.getElementById("kv-playback").textContent = voice.playback_amplitude.toFixed(2);
+    document.getElementById("kv-first").textContent = ms(voice.first_feedback_ms);
+    document.getElementById("kv-response").textContent = ms(voice.first_response_audio_ms);
+    document.getElementById("kv-silence").textContent = ms(voice.stop_to_local_silence_ms);
+    document.getElementById("kv-cancel").textContent = ms(voice.backend_cancel_ms);
+    document.getElementById("kv-target").textContent = snapshot.target ? `0x${snapshot.target.hwnd.toString(16).toUpperCase()}` : "none";
+    document.getElementById("kv-cap").textContent = snapshot.capabilities.sdk_status;
+    document.getElementById("buddy-meta").textContent = `AGENT BUDDY / ${snapshot.state_label.toUpperCase()}`;
+    document.getElementById("buddy-text").textContent = snapshot.buddy_caption;
+    const avatar = AVATARS[snapshot.buddy_asset];
+    if (avatar) document.getElementById("buddy-img").src = avatar;
+
+    if (voice.interrupt_receipt) {
+      document.getElementById("kv-cancel").title = `interrupt accepted=${voice.interrupt_receipt.accepted}, transport=${voice.interrupt_receipt.transport || "n/a"}`;
+    }
+  };
+
+  document.getElementById("drag-bar").addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button, input, form")) return;
+    send({ type: "drag_window" });
+  });
+  document.getElementById("prompt-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = document.getElementById("prompt-input");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    send({ type: "voice_utterance", text });
+  });
+  document.getElementById("mic-btn").addEventListener("click", () => send({ type: "start_voice_call" }));
+  document.getElementById("mute-btn").addEventListener("click", () => send({ type: "toggle_mute" }));
+  document.getElementById("hangup-btn").addEventListener("click", () => send({ type: "hangup" }));
+  document.getElementById("stop-btn").addEventListener("click", () => {
+    if (currentVoice && currentVoice.mode === "voice") send({ type: "interrupt_voice" });
+    send({ type: "stop" });
+  });
+  document.getElementById("expand-btn").addEventListener("click", () => send({ type: "toggle_voice_expanded" }));
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      send({ type: "interrupt_voice" });
+      send({ type: "stop" });
+    }
+  });
+  send({ type: "ready" });
+</script>
+</body>
+</html>
