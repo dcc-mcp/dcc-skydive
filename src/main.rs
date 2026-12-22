@@ -230,7 +230,11 @@ fn default_agent(handshake: &Handshake) -> &str {
 }
 
 fn require_session(session: Option<&str>) -> Result<&str, Box<dyn std::error::Error>> {
-    session.ok_or_else(|| "no session id: pass --session <id>".into())
+    let id = session.ok_or("no session id: pass --session <id>")?;
+    if id.trim().is_empty() {
+        return Err("session id must not be blank".into());
+    }
+    Ok(id)
 }
 
 fn read_one_line() -> Result<String, Box<dyn std::error::Error>> {
@@ -243,15 +247,6 @@ fn read_one_line() -> Result<String, Box<dyn std::error::Error>> {
     Ok(text)
 }
 
-/// Yield trimmed, non-empty lines from a line-oriented source.
-fn interactive_lines<R: BufRead>(reader: R) -> impl Iterator<Item = String> {
-    reader
-        .lines()
-        .map_while(Result::ok)
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
-}
-
 async fn run_interactive_session(
     client: &Client,
     handshake: &Handshake,
@@ -259,7 +254,11 @@ async fn run_interactive_session(
     input: impl BufRead,
 ) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
     let mut receipts = Vec::new();
-    for text in interactive_lines(input) {
+    for line in input.lines() {
+        let text = line?.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
         if matches!(text.as_str(), "/quit" | "/exit" | "/stop") {
             println!("hang up: conversation {} preserved in CueMesh", session.id);
             break;
@@ -366,8 +365,65 @@ mod tests {
 
     #[test]
     fn help_hides_owner_token_from_env() {
-        let mut cmd = Cli::command();
-        let help = cmd.render_help().to_string();
+        // SAFETY: this test runs in its own process binary; no other test reads CUEMESH_TOKEN.
+        unsafe { std::env::set_var("CUEMESH_TOKEN", "help-leak-canary-token") };
+        let cli = Cli::try_parse_from(["dcc-skydive", "--url", "http://127.0.0.1:7474", "status"])
+            .unwrap();
+        assert_eq!(cli.token.as_deref(), Some("help-leak-canary-token"));
+        let help = Cli::command().render_help().to_string();
+        assert!(!help.contains("help-leak-canary-token"));
         assert!(!help.contains("CUEMESH_TOKEN="));
+        unsafe { std::env::remove_var("CUEMESH_TOKEN") };
+    }
+
+    #[test]
+    fn blank_session_is_rejected() {
+        assert!(require_session(Some("   ")).is_err());
+        assert_eq!(require_session(Some("session-1")).unwrap(), "session-1");
+    }
+
+    #[tokio::test]
+    async fn interactive_input_errors_are_not_swallowed() {
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt stdin"))
+            }
+        }
+        let handshake = Handshake {
+            runtime: serde_json::from_value(json!({
+                "product": "CueMesh",
+                "version": "0.14.1",
+                "api_version": "v1",
+                "mode": "standalone",
+                "bind": "127.0.0.1:7474",
+                "instance_id": "instance-1",
+                "database": "cuemesh",
+                "profile": "default"
+            }))
+            .unwrap(),
+            account: serde_json::from_value(json!({
+                "account_id": "account-1",
+                "subject_id": "subject-1",
+                "auth_method": "token"
+            }))
+            .unwrap(),
+            providers: vec![],
+        };
+        let client = Client::new("http://127.0.0.1:7474", "token").unwrap();
+        let session = dcc_skydive::cuemesh::SessionSummary {
+            id: "session-a".into(),
+            agent_id: "agent-a".into(),
+            title: None,
+        };
+        let err = run_interactive_session(
+            &client,
+            &handshake,
+            &session,
+            io::BufReader::new(FailingReader),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("corrupt stdin"));
     }
 }

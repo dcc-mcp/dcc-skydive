@@ -29,10 +29,12 @@ pub enum Error {
     },
     #[error("unexpected CueMesh product {0}; expected CueMesh")]
     UnexpectedProduct(String),
-    #[error("insecure CueMesh URL {0}; use HTTPS or a loopback address for plaintext HTTP")]
+    #[error("insecure CueMesh endpoint {0}; use HTTPS or a loopback address for plaintext HTTP")]
     InsecureEndpoint(String),
     #[error("invalid CueMesh URL: {0}")]
     InvalidEndpoint(String),
+    #[error("CueMesh request path must be a root-relative path on the configured origin")]
+    CrossOriginPath,
     #[error("CueMesh request {method} {path} failed: {detail}")]
     Request {
         method: &'static str,
@@ -45,7 +47,8 @@ pub enum Error {
 
 #[derive(Clone)]
 pub struct Client {
-    base_url: String,
+    base: reqwest::Url,
+    origin: url::Origin,
     token: String,
     http: reqwest::Client,
 }
@@ -53,7 +56,7 @@ pub struct Client {
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("base_url", &self.base_url)
+            .field("base", &self.base.as_str())
             .field("token", &"[REDACTED]")
             .finish()
     }
@@ -117,7 +120,8 @@ impl Client {
         if token.trim().is_empty() {
             return Err(Error::MissingToken);
         }
-        let base_url = normalize_endpoint(&base_url.into())?;
+        let base = normalize_endpoint(&base_url.into())?;
+        let origin = base.origin();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .redirect(redirect::Policy::none())
@@ -128,7 +132,8 @@ impl Client {
                 detail: err.to_string(),
             })?;
         Ok(Self {
-            base_url,
+            base,
+            origin,
             token,
             http,
         })
@@ -202,8 +207,9 @@ impl Client {
         session_id: Option<&str>,
         agent_id: &str,
     ) -> Result<SessionSummary, Error> {
-        if let Some(id) = session_id.filter(|id| !id.trim().is_empty()) {
-            let path = format!("/api/v1/sessions/{id}");
+        if let Some(id) = session_id {
+            let id = require_selector(id)?;
+            let path = session_path(id, "");
             return self.get(&path).await;
         }
         let path = "/api/v1/sessions";
@@ -218,7 +224,8 @@ impl Client {
 
     /// Append one user message to the shared conversation and return its receipt.
     pub async fn post_message(&self, session_id: &str, text: &str) -> Result<Value, Error> {
-        let path = format!("/api/v1/sessions/{session_id}/messages");
+        let session_id = require_selector(session_id)?;
+        let path = session_path(session_id, "/messages");
         self.request(
             "POST",
             &path,
@@ -228,20 +235,25 @@ impl Client {
     }
 
     pub async fn messages(&self, session_id: &str) -> Result<Value, Error> {
-        let path = format!("/api/v1/sessions/{session_id}/messages");
+        let session_id = require_selector(session_id)?;
+        let path = session_path(session_id, "/messages");
         self.get(&path).await
     }
 
     /// Enqueue a supported text turn through the CueMesh run API.
     pub async fn create_run(&self, session_id: &str, text: &str) -> Result<Value, Error> {
-        let path = format!("/api/v1/sessions/{session_id}/runs");
+        let session_id = require_selector(session_id)?;
+        let path = session_path(session_id, "/runs");
         self.request("POST", &path, Some(json!({ "content": text })))
             .await
     }
 
     pub async fn cancel_run(&self, run_id: &str) -> Result<Value, Error> {
-        let path = format!("/api/v1/runs/{run_id}/cancel");
-        self.request("POST", &path, None).await
+        let run_id = require_selector(run_id)?;
+        let mut encoded = String::from("/api/v1/runs/");
+        append_segment(&mut encoded, run_id);
+        encoded.push_str("/cancel");
+        self.request("POST", &encoded, None).await
     }
 
     pub async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
@@ -258,7 +270,16 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        let url = format!("{}{}", self.base_url, path);
+        if !path.starts_with('/') || path.starts_with("//") || path.starts_with("/\\") {
+            return Err(Error::CrossOriginPath);
+        }
+        let url = self
+            .base
+            .join(path)
+            .map_err(|err| Error::InvalidEndpoint(err.to_string()))?;
+        if !url.origin().is_tuple() || url.origin() != self.origin {
+            return Err(Error::CrossOriginPath);
+        }
         let mut req = match method {
             "GET" => self.http.get(url),
             "POST" => self.http.post(url),
@@ -299,8 +320,9 @@ impl Client {
 
 /// Normalize the configured endpoint and refuse plaintext bearer-token
 /// transmission to non-loopback hosts.
-fn normalize_endpoint(raw: &str) -> Result<String, Error> {
-    let url = reqwest::Url::parse(raw).map_err(|err| Error::InvalidEndpoint(err.to_string()))?;
+fn normalize_endpoint(raw: &str) -> Result<reqwest::Url, Error> {
+    let mut url =
+        reqwest::Url::parse(raw).map_err(|err| Error::InvalidEndpoint(err.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
         return Err(Error::InvalidEndpoint(
             "expected http(s):// URL with host".into(),
@@ -311,8 +333,12 @@ fn normalize_endpoint(raw: &str) -> Result<String, Error> {
             "URL credentials are not allowed".into(),
         ));
     }
+    url.set_query(None);
+    url.set_fragment(None);
+    let trimmed = url.path().trim_end_matches('/').to_string();
+    url.set_path(&trimmed);
     if url.scheme() == "https" {
-        return Ok(normalized_url(url));
+        return Ok(url);
     }
 
     // `Url` normalizes numeric IPv4 hosts (including decimal/hex/octal forms)
@@ -333,17 +359,37 @@ fn normalize_endpoint(raw: &str) -> Result<String, Error> {
         }
     });
     if !loopback {
-        return Err(Error::InsecureEndpoint(raw.to_string()));
+        return Err(Error::InsecureEndpoint(url.origin().ascii_serialization()));
     }
-    Ok(normalized_url(url))
+    Ok(url)
 }
 
-fn normalized_url(mut url: reqwest::Url) -> String {
-    let trimmed = url.path().trim_end_matches('/').to_string();
-    url.set_path(&trimmed);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.as_str().trim_end_matches('/').to_string()
+fn require_selector(value: &str) -> Result<&str, Error> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidEndpoint(
+            "session or run selector must not be blank".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn session_path(session_id: &str, suffix: &str) -> String {
+    let mut path = String::from("/api/v1/sessions/");
+    append_segment(&mut path, session_id);
+    path.push_str(suffix);
+    path
+}
+
+/// Percent-encode one dynamic path segment so it cannot introduce separators,
+/// query delimiters or a new authority.
+fn append_segment(path: &mut String, segment: &str) {
+    let mut encoded = reqwest::Url::parse("http://localhost/").expect("static base URL is valid");
+    encoded
+        .path_segments_mut()
+        .expect("static base URL supports path segments")
+        .push(segment);
+    path.push_str(encoded.path().trim_start_matches('/'));
 }
 
 /// Accept released 0.14.x and newer 0.x CueMesh services; reject unknown
@@ -456,5 +502,68 @@ mod tests {
         let debug = format!("{client:?}");
         assert!(debug.contains("127.0.0.1:7474"));
         assert!(!debug.contains("super-secret-owner-token"));
+    }
+
+    #[test]
+    fn insecure_endpoint_error_omits_query_and_fragment() {
+        let err = Client::new(
+            "http://remote.example:7474/api?token=secret-value#frag",
+            "owner-token",
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("remote.example:7474"));
+        assert!(!message.contains("secret-value"));
+        assert!(!message.contains("frag"));
+    }
+
+    #[test]
+    fn root_relative_path_joins_on_configured_origin() {
+        let client = Client::new("https://cuemesh.example:7474/api/v1/", "token").unwrap();
+        let url = client.base.join("/runtime").unwrap();
+        assert_eq!(url.as_str(), "https://cuemesh.example:7474/runtime");
+    }
+
+    #[tokio::test]
+    async fn request_rejects_cross_origin_and_unsafe_paths() {
+        let client = Client::new("https://cuemesh.example:7474", "owner-token").unwrap();
+        for path in [
+            "@evil.example/steal",
+            "//evil.example/steal",
+            "/\\evil.example/steal",
+            "http://evil.example/steal",
+            "https://cuemesh.example:8443/api/v1/runtime",
+            "http://cuemesh.example:7474/api/v1/runtime",
+        ] {
+            assert!(
+                matches!(client.get::<Value>(path).await, Err(Error::CrossOriginPath)),
+                "expected {path} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_selectors_are_encoded_and_blank_rejected() {
+        let client = Client::new("http://127.0.0.1:7474", "token").unwrap();
+        assert!(matches!(
+            client.open_session(Some("   "), "agent").await,
+            Err(Error::InvalidEndpoint(_))
+        ));
+        assert!(matches!(
+            client.messages("  ").await,
+            Err(Error::InvalidEndpoint(_))
+        ));
+        assert!(matches!(
+            client.cancel_run("").await,
+            Err(Error::InvalidEndpoint(_))
+        ));
+        assert_eq!(
+            session_path("@evil.example/steal?x=1", "/messages"),
+            "/api/v1/sessions/@evil.example%2Fsteal%3Fx=1/messages"
+        );
+        assert_eq!(
+            session_path("s/../runs", "/messages"),
+            "/api/v1/sessions/s%2F..%2Fruns/messages"
+        );
     }
 }
