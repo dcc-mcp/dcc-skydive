@@ -1,0 +1,10 @@
+[package]
+name = "dcc-skydive"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Standalone creative assistant coordination core"
+
+[lib]
+path = "src/lib.rs"
