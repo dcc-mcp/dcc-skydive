@@ -233,13 +233,14 @@ impl LocalAudio {
     }
 
     pub fn start_capture(&mut self) -> Result<(), String> {
+        #[cfg(windows)]
+        if !self.test_audio && self.input.is_none() {
+            let device = WaveInDevice::open()?;
+            self.input = Some(device);
+        }
         let mut levels = self.levels.lock().map_err(|e| e.to_string())?;
         levels.capture_active = true;
         levels.error = None;
-        #[cfg(windows)]
-        if !self.test_audio && self.input.is_none() {
-            self.input = Some(WaveInDevice::open()?);
-        }
         Ok(())
     }
 
@@ -254,13 +255,14 @@ impl LocalAudio {
     }
 
     pub fn start_playback(&mut self) -> Result<(), String> {
+        #[cfg(windows)]
+        if !self.test_audio && self.output.is_none() {
+            let device = WaveOutDevice::open()?;
+            self.output = Some(device);
+        }
         let mut levels = self.levels.lock().map_err(|e| e.to_string())?;
         levels.playback_active = true;
         levels.error = None;
-        #[cfg(windows)]
-        if !self.test_audio && self.output.is_none() {
-            self.output = Some(WaveOutDevice::open()?);
-        }
         Ok(())
     }
 
@@ -271,6 +273,22 @@ impl LocalAudio {
         }
         if let Ok(mut levels) = self.levels.lock() {
             levels.playback_active = false;
+        }
+    }
+
+    /// Play decoded remote PCM16 samples from the WebRTC receive track.
+    /// No synthetic tone is produced when the queue is empty.
+    pub fn play_decoded(&mut self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        if !self.test_audio
+            && let Some(output) = self.output.as_ref()
+            && let Err(err) = output.write(samples)
+            && let Ok(mut levels) = self.levels.lock()
+        {
+            levels.error = Some(err);
         }
     }
 

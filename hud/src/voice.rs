@@ -85,6 +85,7 @@ pub struct VoiceSnapshot {
     pub backend_cancel_ms: Option<f64>,
     pub status: String,
     pub error: Option<String>,
+    pub transport_error: Option<String>,
     pub test_audio: bool,
 }
 
@@ -115,6 +116,7 @@ pub struct VoiceController {
     started_at: Option<Instant>,
     status: String,
     error: Option<String>,
+    transport_error: Option<String>,
     test_audio: bool,
 }
 
@@ -147,6 +149,7 @@ impl Default for VoiceController {
             started_at: None,
             status: "CueMesh Live Call not connected".to_string(),
             error: None,
+            transport_error: None,
             test_audio: false,
         }
     }
@@ -241,46 +244,83 @@ impl VoiceController {
             backend_cancel_ms: self.backend_cancel_ms,
             status: self.status.clone(),
             error: self.error.clone(),
+            transport_error: self.transport_error.clone(),
             test_audio: self.test_audio,
         }
     }
 
+    /// The only trusted failure reason, combining control-plane and WebRTC errors.
+    pub fn failure_reason(&self) -> Option<&str> {
+        self.transport_error
+            .as_deref()
+            .or(self.error.as_deref())
+            .filter(|reason| !reason.trim().is_empty())
+    }
+
     /// Explicit user opt-in starts the WebRTC negotiation. A target-bound
     /// selection uses `/live/dcc-sessions` and fails closed on any mismatch.
+    /// This only registers the control-plane receipt; `Listening` is admitted
+    /// later by `mark_transport_ready` once the answer and audio path succeed.
     pub fn start_voice_call(&mut self, offer_sdp: &str) -> Result<Value, LiveError> {
         let Some(client) = self.client.clone() else {
-            self.phase = VoicePhase::Disconnected;
-            self.error = Some("CueMesh Live Call service is not connected".to_string());
+            self.fail_call("CueMesh Live Call service is not connected");
             return Err(LiveError::Http(
                 "CueMesh Live Call service is not connected".to_string(),
             ));
         };
         self.phase = VoicePhase::Dialing;
         self.error = None;
+        self.transport_error = None;
         self.hangup_receipt = false;
         let started = Instant::now();
-        let negotiated = client.negotiate(
-            offer_sdp,
-            Some(&self.session_id),
-            self.target.as_ref(),
-        );
+        let negotiated = client.negotiate(offer_sdp, None, self.target.as_ref());
         let call = match negotiated {
             Ok(call) => call,
             Err(err) => {
-                self.phase = VoicePhase::Disconnected;
-                self.error = Some(err.to_string());
-                self.status = "Live Call negotiation failed".to_string();
+                self.fail_call(&err.to_string());
                 return Err(err);
             }
         };
-        self.first_feedback_ms = Some((started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
+        self.first_feedback_ms =
+            Some((started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
         self.call_id = Some(call.call_id.clone());
         self.session_id = call.session_id.clone();
         self.events_url = Some(call.events_url.clone());
         self.mode = VoiceMode::Voice;
-        self.phase = VoicePhase::Listening;
-        self.status = "Live Call connected; waiting for measured audio".to_string();
+        self.phase = VoicePhase::Dialing;
+        self.status = "Negotiated; waiting for WebRTC media".to_string();
         Ok(serde_json::to_value(call).unwrap_or(Value::Null))
+    }
+
+    /// Only admit `Listening` once the remote SDP answer and local capture/playback
+    /// transport are live. On failure, keep text fallback usable in the same session.
+    pub fn mark_transport_ready(&mut self, test_audio: bool) {
+        if self.call_id.is_none() || self.phase != VoicePhase::Dialing {
+            return;
+        }
+        self.phase = VoicePhase::Listening;
+        self.transport_error = None;
+        self.error = None;
+        self.status = if test_audio {
+            "Listening · controlled audio".to_string()
+        } else {
+            "Listening · WebRTC audio connected".to_string()
+        };
+    }
+
+    pub fn fail_call(&mut self, reason: &str) {
+        let reason = reason.trim();
+        let reason = if reason.is_empty() {
+            "Live Call connection failed"
+        } else {
+            reason
+        };
+        self.phase = VoicePhase::Error;
+        self.mode = VoiceMode::Text;
+        self.transport_error = Some(reason.to_string());
+        self.status = "Live Call failed; text fallback ready".to_string();
+        self.playback_envelope.reset();
+        self.mic_envelope.reset();
     }
 
     /// Microphone mute: audio capture stays alive, call is not ended.
@@ -338,30 +378,33 @@ impl VoiceController {
     }
 
     /// Submit only a final transcript or typed text. Partials never reach here.
-    pub fn submit_final_utterance(&mut self, text: &str) -> Result<Value, LiveError> {
+    /// Text typed while a call is active uses the same call and session; after a
+    /// failed dial it falls back to the host's local text path.
+    pub fn submit_final_utterance(&mut self, text: &str) -> Result<Option<Value>, LiveError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(LiveError::InvalidResponse(
                 "empty transcript is ignored".to_string(),
             ));
         }
+        let Some(client) = self.client.clone() else {
+            return Ok(None);
+        };
+        let Some(call_id) = self.call_id.clone() else {
+            return Ok(None);
+        };
+        if self.phase == VoicePhase::Error || self.phase == VoicePhase::Disconnected {
+            return Ok(None);
+        }
         self.push_turn("user", text, if self.mode == VoiceMode::Voice { "voice" } else { "text" });
         self.utterance_started_at = Some(Instant::now());
         self.phase = VoicePhase::Thinking;
-        let Some(client) = self.client.clone() else {
-            self.error = Some("CueMesh Live Call service is not connected".to_string());
-            return Err(LiveError::Http(
-                "CueMesh Live Call service is not connected".to_string(),
-            ));
-        };
-        let Some(call_id) = self.call_id.clone() else {
-            return Err(LiveError::InvalidResponse(
-                "no active live call for voice utterance".to_string(),
-            ));
-        };
+        self.error = None;
         let utterance_id = format!("utt-{}", self.next_utterance_id);
         self.next_utterance_id += 1;
-        client.submit_utterance(&call_id, &utterance_id, text, true)
+        client
+            .submit_utterance(&call_id, &utterance_id, text, true)
+            .map(Some)
     }
 
     /// Consume sequenced SSE events, deduplicating by `seq` and attaching
@@ -465,12 +508,86 @@ impl VoiceController {
                 self.phase = VoicePhase::Disconnected;
                 self.status = "Call closed; conversation preserved".to_string();
             }
-            "live.session.warning" => {
-                self.error = Some(event.data.to_string());
+            "live.session.warning" | "live.transcript.rejected" => {
+                let reason = event
+                    .data
+                    .get("reason")
+                    .or_else(|| event.data.get("message"))
+                    .or_else(|| event.data.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("CueMesh reported a voice session warning");
+                self.error = Some(reason.to_string());
+                if self.phase != VoicePhase::Speaking {
+                    self.phase = VoicePhase::Error;
+                    self.mode = VoiceMode::Text;
+                }
             }
             _ => {}
         }
         true
+    }
+
+    /// Handle one JSON frame received on the `oai-events` data channel.
+    /// Matches the CueMesh/Codex realtime event names used by the Desktop
+    /// live-call peer; unknown frames are ignored without changing call state.
+    pub fn apply_realtime_event(&mut self, event: &Value) -> bool {
+        let Some(kind) = event.get("type").and_then(Value::as_str) else {
+            return false;
+        };
+        let text = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| event.get(k).and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+        };
+        match kind {
+            "session.input_transcript.delta" => {
+                if text(&["delta"]).is_some() {
+                    self.status = "Recognizing speech (partial)".to_string();
+                    return true;
+                }
+            }
+            "session.input_transcript.done"
+            | "conversation.item.input_audio_transcription.completed" => {
+                if let Some(final_text) = text(&["text", "transcript"])
+                    && !self.turns.iter().any(|t| t.role == "user" && t.text == final_text)
+                {
+                    self.push_turn("user", final_text, "voice");
+                    self.utterance_started_at = Some(Instant::now());
+                    self.phase = VoicePhase::Thinking;
+                    return true;
+                }
+            }
+            "session.output_transcript.delta" | "response.audio_transcript.delta" => {
+                if text(&["delta"]).is_some() {
+                    self.phase = VoicePhase::Speaking;
+                    return true;
+                }
+            }
+            "session.closed" => {
+                self.call_id = None;
+                self.events_url = None;
+                self.mode = VoiceMode::Text;
+                self.phase = VoicePhase::Disconnected;
+                self.status = "Call closed; conversation preserved".to_string();
+                return true;
+            }
+            "error" => {
+                let reason = text(&["message"])
+                    .or_else(|| {
+                        event
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("Realtime data channel error");
+                self.error = Some(reason.to_string());
+                self.phase = VoicePhase::Error;
+                self.mode = VoiceMode::Text;
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 
     /// Interrupt: stop local playback immediately and request backend
@@ -516,8 +633,10 @@ impl VoiceController {
         self.mode = VoiceMode::Text;
         self.phase = VoicePhase::Idle;
         self.muted = false;
+        self.error = None;
+        self.transport_error = None;
         self.hangup_receipt = closed;
-        self.status = "Handset off; text mode, same conversation".to_string();
+        self.status = "Text mode · same conversation".to_string();
         Ok(closed)
     }
 
@@ -614,6 +733,8 @@ mod tests {
 
         voice.start_voice_call(OFFER).expect("negotiate");
         let session = voice.session_id().to_string();
+        assert_eq!(voice.phase(), VoicePhase::Dialing);
+        voice.mark_transport_ready(false);
         assert_eq!(voice.phase(), VoicePhase::Listening);
 
         // Real amplitude only follows measured samples.
@@ -665,8 +786,23 @@ mod tests {
         let client = LiveCallClient::new(Arc::new(LoopbackTransport { base: url }));
         let mut voice = VoiceController::default().with_client(client, Some(wrong));
         assert!(voice.start_voice_call(OFFER).is_err());
-        assert_ne!(voice.phase(), VoicePhase::Listening);
+        assert_eq!(voice.phase(), VoicePhase::Error);
         assert_eq!(voice.mode(), VoiceMode::Text);
+        assert!(voice.failure_reason().is_some());
+    }
+
+    #[test]
+    fn failed_dial_exposes_reason_and_keeps_text_fallback() {
+        let (url, _handle) = FakeCueMesh::new(None, false).spawn();
+        let client = LiveCallClient::new(Arc::new(LoopbackTransport { base: url }));
+        let mut voice = VoiceController::default().with_client(client, None);
+        // A target-bound HUD dialing a generic server fails with a concrete reason.
+        assert!(voice.start_voice_call(OFFER).is_ok());
+        voice.fail_call("WebRTC answer rejected by peer");
+        assert_eq!(voice.phase(), VoicePhase::Error);
+        assert_eq!(voice.mode(), VoiceMode::Text);
+        assert_eq!(voice.failure_reason(), Some("WebRTC answer rejected by peer"));
+        assert!(voice.submit_final_utterance("hello").unwrap().is_none());
     }
 
     #[test]

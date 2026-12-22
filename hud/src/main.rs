@@ -16,7 +16,8 @@ use base64::Engine;
 use live_call::{DccTarget, HttpLiveTransport, LiveCallClient};
 use serde::Deserialize;
 use session::{HudController, TargetWindow};
-use voice::{VoiceController, VoiceMode, VoicePhase, VoiceSnapshot};
+use voice::{VoiceController, VoicePhase, VoiceSnapshot};
+use webrtc_peer::{IceBindOverride, PeerSession, PeerState};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -177,6 +178,13 @@ fn window_hwnd(window: &Window) -> u64 {
     }
 }
 
+fn append_line(path: &Option<PathBuf>, line: serde_json::Value) {
+    let Some(path) = path else { return };
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 fn append_telemetry(path: &Option<PathBuf>, controller: &HudController, event: &str) {
     let Some(path) = path else { return };
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
@@ -306,6 +314,8 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
+    let mut peer_state = PeerState::default();
+    let mut peer_session: Option<PeerSession> = None;
 
     let mut voice = VoiceController::default();
     let dcc_target = cached_targets.iter().find(|t| t.disposable).map(|disposable| DccTarget {
@@ -317,10 +327,20 @@ fn main() {
         && let Ok(transport) = HttpLiveTransport::new(origin.to_string(), args.live_token.clone())
     {
         let client = LiveCallClient::new(Arc::new(transport));
-        voice = VoiceController::default()
-            .with_client(client, dcc_target)
-            .with_test_audio(args.test_audio);
-        controller.set_live_call_capability(origin);
+        // Fail closed if the CueMesh Live Call service is not actually reachable.
+        match client.config() {
+            Ok(_) => {
+                voice = VoiceController::default()
+                    .with_client(client, dcc_target)
+                    .with_test_audio(args.test_audio);
+                controller.set_live_call_capability(origin);
+            }
+            Err(err) => {
+                voice = VoiceController::default();
+                voice.fail_call(&format!("CueMesh Live Call unreachable: {err}"));
+                controller.set_live_call_unavailable();
+            }
+        }
     }
     let live_ready = voice.client().is_some();
     let telemetry_path = args.telemetry_path.clone();
@@ -346,6 +366,7 @@ fn main() {
             "backend_cancel_ms": snap.backend_cancel_ms,
             "status": snap.status,
             "error": snap.error,
+            "transport_error": snap.transport_error,
             "test_audio": snap.test_audio,
         });
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
@@ -500,18 +521,20 @@ fn main() {
                         event_name = "observed_input";
                     }
                     IpcMessage::StartVoiceCall => {
-                        let (pc, offer_sdp) = match rt.block_on(webrtc_peer::create_offer(
-                            Duration::from_millis(800),
-                        )) {
+                        audio.stop_capture();
+                        audio.stop_playback();
+                        peer_state = PeerState::default();
+                        let (session, offer_sdp) =
+                            match rt.block_on(webrtc_peer::create_offer(
+                                Duration::from_millis(800),
+                                peer_state.clone(),
+                                IceBindOverride::Default,
+                            )) {
                             Ok(negotiated) => negotiated,
                             Err(err) => {
-                                voice.apply_event(&live_call::LiveEvent {
-                                    seq: u64::MAX,
-                                    event: "live.session.warning".to_string(),
-                                    data: serde_json::json!({"error": err.to_string()}),
-                                });
+                                voice.fail_call(&format!("WebRTC offer failed: {err}"));
                                 append_voice_telemetry(&telemetry_path, "webrtc_offer_failed", &voice);
-                                event_name = "voice_offer_failed";
+                                event_name = "webrtc_offer_failed";
                                 append_telemetry(&telemetry_path, &controller, event_name);
                                 push_state(
                                     &controller,
@@ -526,32 +549,89 @@ fn main() {
                                 return;
                             }
                         };
-                        match voice.start_voice_call(&offer_sdp) {
+                        peer_session = Some(session);
+                        let call_result = voice.start_voice_call(&offer_sdp);
+                        let setup_result = match call_result {
                             Ok(call_value) => {
-                                if let Some(answer) = call_value.get("sdp").and_then(serde_json::Value::as_str) {
-                                    let _ = rt.block_on(webrtc_peer::apply_answer(&pc, answer));
+                                let answer = call_value
+                                    .get("sdp")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                let apply = match peer_session.as_ref() {
+                                    Some(session) => rt.block_on(webrtc_peer::apply_answer(session, answer)),
+                                    None => Err(webrtc_peer::PeerError("missing peer session".to_string())),
+                                };
+                                match apply {
+                                    Ok(()) => audio
+                                        .start_capture()
+                                        .and_then(|()| audio.start_playback())
+                                        .map_err(|err| format!("Audio device unavailable: {err}")),
+                                    Err(err) => Err(format!("WebRTC answer rejected: {err}")),
                                 }
-                                if let Err(err) = audio.start_capture() {
-                                    voice.set_muted(true);
-                                    voice.apply_event(&live_call::LiveEvent {
-                                        seq: u64::MAX,
-                                        event: "live.session.warning".to_string(),
-                                        data: serde_json::json!({"error": err}),
-                                    });
-                                } else {
-                                    let _ = audio.start_playback();
-                                }
-                                controller.set_audio_level(0.0);
                             }
-                            Err(err) => {
-                                let _ = rt.block_on(async { pc.close().await });
-                                voice.apply_event(&live_call::LiveEvent {
-                                    seq: u64::MAX,
-                                    event: "live.session.warning".to_string(),
-                                    data: serde_json::json!({"error": err.to_string()}),
-                                });
+                            Err(err) => Err(err.to_string()),
+                        };
+                        if let Err(reason) = setup_result {
+                            let call_id = voice.call_id().map(str::to_string);
+                            if let Some(session) = peer_session.take() {
+                                rt.block_on(session.close());
+                            }
+                            audio.stop_capture();
+                            audio.stop_playback();
+                            if let Some(call_id) = call_id {
+                                let _ = voice.hangup();
+                                let _ = voice.client().map(|c| c.hangup(&call_id));
+                            }
+                            voice.fail_call(&reason);
+                            append_voice_telemetry(&telemetry_path, "voice_setup_failed", &voice);
+                        } else {
+                            // Only verified ICE/DTLS `Connected` admits Listening.
+                            match rt.block_on(webrtc_peer::wait_connected(
+                                &peer_state,
+                                Duration::from_millis(2500),
+                            )) {
+                                Ok(()) => {
+                                    if let Some(session) = peer_session.as_ref() {
+                                        rt.block_on(session.refresh_telemetry());
+                                    }
+                                    let t = peer_state.telemetry();
+                                    append_line(
+                                        &telemetry_path,
+                                        serde_json::json!({
+                                            "event": "webrtc_media_connected",
+                                            "transport_type": t.transport_type,
+                                            "selected_candidate_class": t.selected_candidate_class,
+                                            "local_candidate_class": t.local_candidate_class,
+                                            "opus_frames_encoded": t.media.opus_frames_encoded,
+                                            "opus_packets_decoded": t.media.opus_packets_decoded,
+                                            "rtp_packets_sent": t.media.rtp_packets_sent,
+                                            "rtp_packets_received": t.media.rtp_packets_received,
+                                            "pcm16_samples_decoded": t.media.pcm16_samples_decoded,
+                                            "data_channel_messages": t.media.data_channel_messages,
+                                        }),
+                                    );
+                                    voice.mark_transport_ready(args.test_audio);
+                                }
+                                Err(err) => {
+                                    if let Some(session) = peer_session.take() {
+                                        rt.block_on(session.close());
+                                    }
+                                    audio.stop_capture();
+                                    audio.stop_playback();
+                                    if let Some(call_id) = voice.call_id().map(str::to_string) {
+                                        let _ = voice.hangup();
+                                        let _ = voice.client().map(|c| c.hangup(&call_id));
+                                    }
+                                    voice.fail_call(&format!("WebRTC media not connected: {err}"));
+                                    append_voice_telemetry(
+                                        &telemetry_path,
+                                        "webrtc_media_failed",
+                                        &voice,
+                                    );
+                                }
                             }
                         }
+                        controller.set_audio_level(0.0);
                         event_name = "start_voice_call";
                     }
                     IpcMessage::ToggleMute => {
@@ -572,6 +652,10 @@ fn main() {
                     IpcMessage::Hangup => {
                         audio.stop_capture();
                         audio.stop_playback();
+                        if let Some(session) = peer_session.take() {
+                            rt.block_on(session.close());
+                        }
+                        peer_state = PeerState::default();
                         if let Err(err) = voice.hangup() {
                             voice.apply_event(&live_call::LiveEvent {
                                 seq: u64::MAX,
@@ -595,21 +679,28 @@ fn main() {
                         event_name = "interrupt_voice";
                     }
                     IpcMessage::VoiceUtterance { text } => {
-                        if voice.mode() == VoiceMode::Voice {
-                            if let Err(err) = voice.submit_final_utterance(&text) {
-                                voice.apply_event(&live_call::LiveEvent {
-                                    seq: u64::MAX,
-                                    event: "live.session.warning".to_string(),
-                                    data: serde_json::json!({"error": err.to_string()}),
-                                });
+                        let via_call = voice.submit_final_utterance(&text);
+                        match via_call {
+                            Ok(Some(_)) => {
+                                event_name = "voice_utterance";
                             }
-                            event_name = "voice_utterance";
-                        } else {
-                            controller.submit_prompt(&text);
-                            if controller.state() == session::HudState::Thinking {
-                                pending_guide_at = Some(Instant::now() + Duration::from_millis(260));
+                            Ok(None) => {
+                                controller.submit_prompt(&text);
+                                if controller.state() == session::HudState::Thinking {
+                                    pending_guide_at =
+                                        Some(Instant::now() + Duration::from_millis(260));
+                                }
+                                event_name = "submit_prompt";
                             }
-                            event_name = "submit_prompt";
+                            Err(err) => {
+                                voice.fail_call(&err.to_string());
+                                controller.submit_prompt(&text);
+                                if controller.state() == session::HudState::Thinking {
+                                    pending_guide_at =
+                                        Some(Instant::now() + Duration::from_millis(260));
+                                }
+                                event_name = "submit_prompt_fallback";
+                            }
                         }
                     }
                     IpcMessage::ToggleVoiceExpanded => {
@@ -649,10 +740,33 @@ fn main() {
                         audio.capture_frame()
                     };
                     let mic_level = voice.capture_pcm16(&samples, 0.1);
-                    let out_samples = audio.playback_frame();
+                    if let Some(session) = peer_session.as_mut()
+                        && !samples.is_empty()
+                        && !voice.muted()
+                    {
+                        let _ = rt.block_on(session.outbound().send_pcm16(&samples, &peer_state));
+                    }
+                    let remote_pcm = peer_session
+                        .as_ref()
+                        .map(|s| s.take_remote_pcm16(1600))
+                        .unwrap_or_default();
+                    let has_remote_pcm = !remote_pcm.is_empty();
+                    let out_samples = if remote_pcm.is_empty() {
+                        audio.playback_frame()
+                    } else {
+                        audio.play_decoded(&remote_pcm);
+                        remote_pcm
+                    };
                     let playback_level = voice.playback_pcm16(&out_samples, 0.1);
-                    if !out_samples.is_empty() && voice.phase() == VoicePhase::Thinking {
+                    if has_remote_pcm && voice.phase() == VoicePhase::Thinking {
                         voice.note_response_audio_started();
+                    }
+                    if let Some(session) = peer_session.as_ref() {
+                        for raw in session.take_remote_events() {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                voice.apply_realtime_event(&value);
+                            }
+                        }
                     }
                     controller.set_audio_level(mic_level.max(playback_level));
                     if mic_level > 0.001 || playback_level > 0.001 {
@@ -665,17 +779,12 @@ fn main() {
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            voice.apply_event(&live_call::LiveEvent {
-                                seq: u64::MAX,
-                                event: "live.session.warning".to_string(),
-                                data: serde_json::json!({"error": err.to_string()}),
-                            });
+                            voice.fail_call(&format!("Live Call event stream failed: {err}"));
+                            audio.stop_capture();
+                            audio.stop_playback();
                             append_voice_telemetry(&telemetry_path, "voice_sse_error", &voice);
                             state_changed = true;
                         }
-                    }
-                    if voice.phase() == VoicePhase::Listening && out_samples.is_empty() {
-                        // Keep raw capture active only while the microphone is unmuted.
                     }
                 } else {
                     controller.set_audio_level(0.0);
@@ -700,6 +809,11 @@ fn main() {
                             }
                         }
                     }
+                }
+
+                if voice.phase() == VoicePhase::Error && peer_state.failure_reason().is_some() {
+                    // Connection failure becomes visible immediately in the expanded panel.
+                    state_changed = true;
                 }
 
                 if state_changed {

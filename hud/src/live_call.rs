@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 
 pub const LIVE_SESSIONS_PATH: &str = "/api/v1/live/sessions";
 pub const LIVE_DCC_SESSIONS_PATH: &str = "/api/v1/live/dcc-sessions";
+pub const LIVE_CONFIG_PATH: &str = "/api/v1/live/config";
+/// Read-only turn: CueMesh must answer without dispatching DCC input.
+pub const READ_ONLY_PERMISSION_MODE: &str = "read-only";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,16 +119,28 @@ impl LiveCallClient {
                 "offer SDP must start with v=".to_string(),
             ));
         }
-        let (path, mut payload) = match dcc_target {
+        let (path, payload) = match dcc_target {
             Some(target) => (
                 LIVE_DCC_SESSIONS_PATH,
-                json!({ "sdp": sdp, "dccTarget": target }),
+                json!({
+                    "sdp": sdp,
+                    "dccTarget": target,
+                    "permissionMode": READ_ONLY_PERMISSION_MODE,
+                    "replaceExisting": true,
+                }),
             ),
-            None => (LIVE_SESSIONS_PATH, json!({ "sdp": sdp })),
+            None => (
+                LIVE_SESSIONS_PATH,
+                json!({
+                    "sdp": sdp,
+                    "permissionMode": READ_ONLY_PERMISSION_MODE,
+                    "replaceExisting": true,
+                }),
+            ),
         };
-        if let Some(id) = session_id {
-            payload["sessionId"] = json!(id);
-        }
+        // Omit sessionId so CueMesh creates a fresh dedicated voice conversation
+        // instead of reusing an unrelated default session.
+        let _ = session_id;
         let value = self.transport.request("POST", path, Some(payload))?;
         let call: NegotiatedCall = serde_json::from_value(value)
             .map_err(|e| LiveError::InvalidResponse(format!("invalid call receipt: {e}")))?;
@@ -160,6 +175,10 @@ impl LiveCallClient {
         Ok(call)
     }
 
+    pub fn config(&self) -> Result<Value, LiveError> {
+        self.transport.request("GET", LIVE_CONFIG_PATH, None)
+    }
+
     pub fn submit_utterance(
         &self,
         call_id: &str,
@@ -180,6 +199,7 @@ impl LiveCallClient {
                 "text": text,
                 "utteranceId": utterance_id,
                 "final": final_transcript,
+                "permissionMode": READ_ONLY_PERMISSION_MODE,
             })),
         )
     }
@@ -713,9 +733,9 @@ mod tests {
         ));
 
         let call = client
-            .negotiate(VALID_OFFER, Some("session-1"), Some(&target))
+            .negotiate(VALID_OFFER, None, Some(&target))
             .expect("negotiate target-bound call");
-        assert_eq!(call.session_id, "session-1");
+        assert_eq!(call.session_id, "session-test-1");
         assert_eq!(call.dcc_target.as_ref().and_then(|v| v.get("app")).and_then(Value::as_str), Some("blender"));
 
         let cursor = EventCursor::default();

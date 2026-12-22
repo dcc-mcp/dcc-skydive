@@ -35,11 +35,10 @@
   }
 
   .island-bar {
-    display: flex; align-items: center; gap: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 8px 12px; min-height: 62px; cursor: grab;
   }
   .island-bar:active { cursor: grabbing; }
-
   .orb-wrap {
     position: relative; width: 46px; height: 46px; flex: 0 0 46px;
     display: grid; place-items: center;
@@ -60,16 +59,7 @@
     pointer-events: none;
   }
 
-  .caption-col { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding-left: 4px; }
-  .state-row { display: flex; align-items: center; gap: 6px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--state-color); box-shadow: 0 0 7px var(--state-color); }
-  .state-label { font-size: 11px; font-weight: 650; white-space: nowrap; }
-  .caption-text {
-    font-size: 10.5px; color: var(--muted);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .caption-text.warning { color: #fbbf24; }
-
+  .icon-group { display: flex; align-items: center; gap: 6px; }
   .icon-btn {
     width: 32px; height: 32px; flex: 0 0 32px;
     display: inline-grid; place-items: center; padding: 0;
@@ -86,19 +76,10 @@
   .icon-btn.mic-on { background: rgba(52,211,153,0.25); border-color: rgba(52,211,153,0.66); color: #d1fae5; }
   .icon-btn.stop { background: rgba(244,63,94,0.2); border-color: rgba(251,113,133,0.64); color: #ffe4e6; }
   .icon-btn.stop svg { width: 13px; height: 13px; }
+  #expand-btn svg { transition: transform 120ms ease; }
+  body.expanded #expand-btn svg { transform: rotate(180deg); }
 
-  /* Voice mode hides the composer; text mode shows it. */
-  .composer { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-  body[data-mode="voice"] .composer { display: none; }
-  .prompt-input {
-    width: 190px; height: 30px; padding: 0 9px; border-radius: 9px;
-    border: 1px solid rgba(148,163,184,0.26);
-    background: rgba(15,23,38,0.9); color: var(--text);
-    font-family: var(--font); font-size: 11.5px; outline: none; user-select: text;
-  }
-  .prompt-input::placeholder { color: var(--dim); }
-  .prompt-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(101,214,239,0.18); }
-
+  /* Collapsed island shows only the orb and vector controls. No text or debug labels. */
   .expanded-view {
     display: none; flex-direction: column; gap: 8px;
     padding: 10px 12px; border-top: 1px solid rgba(125,211,252,0.18);
@@ -109,8 +90,32 @@
     font-family: var(--mono); font-size: 9px; letter-spacing: 0.08em;
     color: var(--cyan); text-transform: uppercase;
   }
+
+  .composer {
+    display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  }
+  .prompt-input {
+    flex: 1 1 auto; min-width: 0; height: 32px; padding: 0 10px; border-radius: 9px;
+    border: 1px solid rgba(148,163,184,0.28);
+    background: rgba(15,23,38,0.92); color: var(--text);
+    font-family: var(--font); font-size: 12px; outline: none; user-select: text;
+  }
+  .prompt-input::placeholder { color: var(--dim); }
+  .prompt-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(101,214,239,0.18); }
+
+  .status-line {
+    display: flex; align-items: center; gap: 7px; font-size: 10.5px; color: var(--muted);
+  }
+  .status-line.warning { color: #fbbf24; }
+  .retry-btn {
+    margin-left: auto; padding: 3px 9px; border-radius: 7px; font-size: 10px;
+    border: 1px solid rgba(251,191,36,0.55); background: rgba(120,53,15,0.4);
+    color: #fde68a; cursor: pointer;
+  }
+  .retry-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
   .transcript {
-    display: flex; flex-direction: column; gap: 6px; max-height: 168px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 6px; max-height: 172px; overflow-y: auto;
   }
   .turn {
     padding: 6px 9px; border-radius: 9px; font-size: 11px; line-height: 1.35;
@@ -158,36 +163,36 @@
       <div class="orb"></div>
     </div>
 
-    <div class="caption-col">
-      <div class="state-row"><span class="dot"></span><span class="state-label" id="state-label">Quiet</span></div>
-      <span class="caption-text" id="caption-text">Ready</span>
-    </div>
-
-    <form class="composer" id="prompt-form">
-      <input id="prompt-input" class="prompt-input" type="text" placeholder="Ask or guide..." aria-label="Guidance request" autocomplete="off" />
-      <button type="submit" class="icon-btn" id="send-btn" aria-label="Send guidance request" title="Send (Enter)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+    <div class="icon-group">
+      <button type="button" class="icon-btn" id="mic-btn" aria-label="Start voice call" title="Start voice call (explicit microphone permission)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
       </button>
-    </form>
-
-    <button type="button" class="icon-btn" id="mic-btn" aria-label="Start voice call" title="Start voice call (explicit microphone permission)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
-    </button>
-    <button type="button" class="icon-btn" id="mute-btn" aria-label="Mute microphone" title="Mute microphone (call stays active)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="m16 9 5 6M21 9l-5 6"/></svg>
-    </button>
-    <button type="button" class="icon-btn" id="hangup-btn" aria-label="End voice call" title="Hang up / switch to text">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L8.1 9.9a16 16 0 0 0 6 6l1.2-1.2a2 2 0 0 1 2.1-.5c.9.3 1.9.6 2.9.7a2 2 0 0 1 1.7 2z"/></svg>
-    </button>
-    <button type="button" class="icon-btn stop" id="stop-btn" aria-label="Stop task immediately" title="Stop task (Esc)">
-      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
-    </button>
-    <button type="button" class="icon-btn" id="expand-btn" aria-label="Expand conversation and details" title="Expand / collapse" aria-expanded="false">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-    </button>
+      <button type="button" class="icon-btn" id="mute-btn" aria-label="Mute microphone" title="Mute microphone (call stays active)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="m16 9 5 6M21 9l-5 6"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="hangup-btn" aria-label="End voice call" title="Hang up / switch to text">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L8.1 9.9a16 16 0 0 0 6 6l1.2-1.2a2 2 0 0 1 2.1-.5c.9.3 1.9.6 2.9.7a2 2 0 0 1 1.7 2z"/></svg>
+      </button>
+      <button type="button" class="icon-btn stop" id="stop-btn" aria-label="Stop task immediately" title="Stop task (Esc)">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="expand-btn" aria-label="Expand conversation and details" title="Expand / collapse" aria-expanded="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+    </div>
   </div>
 
   <div class="expanded-view">
+    <form class="composer" id="prompt-form">
+      <input id="prompt-input" class="prompt-input" type="text" placeholder="Type in this conversation..." aria-label="Message in current conversation" autocomplete="off" />
+      <button type="submit" class="icon-btn" id="send-btn" aria-label="Send message" title="Send (Enter)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+      </button>
+    </form>
+    <div class="status-line" id="status-line">
+      <span id="status-text">Ready</span>
+      <button type="button" class="retry-btn" id="retry-btn" hidden>Retry</button>
+    </div>
     <div class="section-title">Conversation · same session</div>
     <div class="transcript" id="transcript"></div>
     <div class="kv-grid">
@@ -196,7 +201,7 @@
         <div class="kv"><span>Phase</span><span id="kv-phase">quiet</span></div>
         <div class="kv"><span>Mode</span><span id="kv-mode">text</span></div>
         <div class="kv"><span>Call ID</span><span id="kv-call">none</span></div>
-        <div class="kv"><span>Session</span><span id="kv-session">voice-session-1</span></div>
+        <div class="kv"><span>Session</span><span id="kv-session">--</span></div>
         <div class="kv"><span>Mic level</span><span id="kv-mic">0.00</span></div>
         <div class="kv"><span>Output level</span><span id="kv-playback">0.00</span></div>
       </div>
@@ -246,24 +251,29 @@
     document.documentElement.style.setProperty("--amp", String(amplitude));
     document.documentElement.style.setProperty("--state-color", COLORS[phase] || COLORS[snapshot.state] || "#64748b");
 
-    document.getElementById("state-label").textContent = voice.phase_label;
-    const caption = document.getElementById("caption-text");
-    caption.textContent = voice.error || voice.status || snapshot.caption;
-    caption.classList.toggle("warning", Boolean(voice.error) || phase === "error" || phase === "disconnected");
-
-    const inCall = voice.mode === "voice" && Boolean(voice.call_id);
+    const inCall = voice.mode === "voice" && Boolean(voice.call_id) && phase !== "error";
+    const failed = phase === "error" || Boolean(voice.transport_error) || Boolean(voice.error);
     const mic = document.getElementById("mic-btn");
-    mic.disabled = !Boolean(window.__liveReady) && !inCall;
+    mic.disabled = !Boolean(window.__liveReady) || inCall;
     mic.classList.toggle("mic-on", inCall && !voice.muted);
     mic.setAttribute("aria-pressed", String(inCall && !voice.muted));
-    mic.setAttribute("aria-label", inCall ? "Voice call active" : "Start voice call");
-    mic.title = inCall ? "Voice call active" : "Start voice call (explicit microphone permission)";
+    mic.setAttribute("aria-label", inCall ? "Voice call active" : (failed ? "Retry voice call" : "Start voice call"));
+    mic.title = inCall ? "Voice call active" : (failed ? "Retry voice call" : "Start voice call (explicit microphone permission)");
     document.getElementById("mute-btn").disabled = !inCall;
     document.getElementById("mute-btn").setAttribute("aria-pressed", String(voice.muted));
     document.getElementById("mute-btn").setAttribute("aria-label", voice.muted ? "Unmute microphone" : "Mute microphone");
     document.getElementById("hangup-btn").disabled = !inCall;
     document.getElementById("stop-btn").setAttribute("aria-label", "Stop task immediately");
     document.getElementById("expand-btn").setAttribute("aria-expanded", String(Boolean(voice.expanded)));
+
+    const statusLine = document.getElementById("status-line");
+    const statusText = document.getElementById("status-text");
+    const retryBtn = document.getElementById("retry-btn");
+    const reason = voice.transport_error || voice.error;
+    statusText.textContent = reason || voice.status || snapshot.caption;
+    statusLine.classList.toggle("warning", failed);
+    retryBtn.hidden = !failed || !Boolean(window.__liveReady);
+    if (reason) statusText.title = reason;
 
     const transcript = document.getElementById("transcript");
     transcript.innerHTML = "";
@@ -284,7 +294,6 @@
     for (const [i, s] of (snapshot.steps || []).entries()) {
       const row = document.createElement("div");
       row.className = `step ${s.status}`;
-      row.innerHTML = "";
       for (const val of [String(i + 1).padStart(2, "0"), s.label, s.detail, `[${s.route.toUpperCase()}]`, s.receipt]) {
         const span = document.createElement("span");
         span.textContent = val;
@@ -296,7 +305,7 @@
     document.getElementById("kv-phase").textContent = phase;
     document.getElementById("kv-mode").textContent = voice.mode;
     document.getElementById("kv-call").textContent = voice.call_id || "none";
-    document.getElementById("kv-session").textContent = voice.session_id;
+    document.getElementById("kv-session").textContent = voice.session_id || "--";
     document.getElementById("kv-mic").textContent = voice.mic_amplitude.toFixed(2);
     document.getElementById("kv-playback").textContent = voice.playback_amplitude.toFixed(2);
     document.getElementById("kv-first").textContent = ms(voice.first_feedback_ms);
@@ -328,6 +337,7 @@
     send({ type: "voice_utterance", text });
   });
   document.getElementById("mic-btn").addEventListener("click", () => send({ type: "start_voice_call" }));
+  document.getElementById("retry-btn").addEventListener("click", () => send({ type: "start_voice_call" }));
   document.getElementById("mute-btn").addEventListener("click", () => send({ type: "toggle_mute" }));
   document.getElementById("hangup-btn").addEventListener("click", () => send({ type: "hangup" }));
   document.getElementById("stop-btn").addEventListener("click", () => {

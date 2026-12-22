@@ -708,6 +708,12 @@ impl HudController {
         self.capabilities.live_call(origin);
     }
 
+    pub fn set_live_call_unavailable(&mut self) {
+        self.capabilities.sdk_status = "live_call_unavailable".to_string();
+        self.capabilities.audio_capture = "unavailable";
+        self.capabilities.model_backend = "not_connected".to_string();
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         SessionSnapshot {
             state: self.state,
