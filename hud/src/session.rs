@@ -49,8 +49,8 @@ impl HudState {
 
     pub fn buddy_caption(self) -> &'static str {
         match self {
-            Self::Idle => "Ready. Select a target, then ask a question.",
-            Self::Listening => "Microphone capture is unavailable; type your request.",
+            Self::Idle => "Ready. Type a request or choose a target.",
+            Self::Listening => "Capturing microphone; release to stop.",
             Self::Thinking => "Reading the local request; no input sent.",
             Self::Guiding => "Marked the target scope for you to review.",
             Self::Working => "Authorized operation in progress.",
@@ -218,13 +218,12 @@ impl Default for HudController {
             next_callout_id: 1,
             next_step_id: 1,
             next_sequence: 1,
-            caption: "Select a target window and ask a question. CueMesh SDK is not connected yet."
-                .to_string(),
+            caption: "Ready".to_string(),
             last_prompt: None,
             last_feedback_ms: None,
             reduced_motion: false,
             expanded: false,
-            trace_visible: true,
+            trace_visible: false,
             avatar_visible: true,
             capabilities: Capabilities::default(),
             logs: Vec::new(),
@@ -306,7 +305,7 @@ impl HudController {
         let title = target.title.clone();
         let hwnd = target.hwnd;
         self.target = Some(target);
-        self.caption = format!("Target locked: {title} (HWND 0x{hwnd:X}). Guidance mode active.");
+        self.caption = format!("Target: {title}");
         self.finish_timing(started, "target", format!("Locked target 0x{hwnd:X}"));
     }
 
@@ -375,8 +374,8 @@ impl HudController {
 
         self.last_prompt = Some(prompt.to_string());
         self.state = HudState::Thinking;
-        self.caption =
-            format!("Local guidance request processed (SDK not connected): \"{prompt}\"");
+        self.trace_visible = true;
+        self.caption = format!("Local guidance: \"{prompt}\"");
         self.steps.clear();
         self.steps.push(TraceStep {
             id: self.next_step_id,
@@ -478,6 +477,7 @@ impl HudController {
             step.receipt = "planned".to_string();
         }
         self.state = HudState::Guiding;
+        self.trace_visible = true;
         self.caption = format!("Guiding: {label} (planned hint only — no input dispatched).");
         self.finish_timing(
             started,
@@ -541,6 +541,7 @@ impl HudController {
             HudState::Guiding | HudState::Thinking | HudState::Working
         ) {
             self.state = HudState::Idle;
+            self.trace_visible = false;
         }
         self.caption = format!("Cleared {count} live overlay(s). No action performed on target.");
         self.finish_timing(started, "clear", format!("Cleared {count} live callout(s)"));
@@ -548,16 +549,23 @@ impl HudController {
 
     pub fn request_listening(&mut self) {
         let started = Instant::now();
-        // Truthful capability report: never simulate microphone capture or fake audio waveforms.
+        // Hard capability gate: never enter Listening when there is no authorized capture path.
+        // CueMesh SDK #6 is text-only (voice unavailable), so this build cannot capture audio.
+        if self.capabilities.audio_capture != "available" {
+            self.state = HudState::Warning;
+            self.caption =
+                "Microphone unavailable (text-only SDK). Use typed guidance."
+                    .to_string();
+            self.finish_timing(
+                started,
+                "voice_unavailable",
+                "Rejected Listening: no mic capture backend connected".to_string(),
+            );
+            return;
+        }
         self.state = HudState::Listening;
-        self.caption =
-            "Listening state requested — microphone capture is unavailable in this standalone build (no fake audio)."
-                .to_string();
-        self.finish_timing(
-            started,
-            "voice_unavailable",
-            "No mic capture backend connected; audio level stays 0.0".to_string(),
-        );
+        self.caption = "Microphone capture active".to_string();
+        self.finish_timing(started, "voice_started", "Microphone capture started".to_string());
     }
 
     pub fn request_control_mode(&mut self) {
@@ -633,6 +641,9 @@ impl HudController {
         self.gate.interrupt();
         self.clear_live_annotations();
         self.state = HudState::Stopped;
+        if self.steps.is_empty() {
+            self.trace_visible = false;
+        }
         self.caption =
             "Stopped. Live overlays cleared, verified receipts retained, control returned to you."
                 .to_string();
@@ -754,6 +765,31 @@ mod tests {
         controller.clear_overlays();
         assert!(controller.callouts().is_empty());
         assert_eq!(controller.state(), HudState::Idle);
+    }
+
+    #[test]
+    fn unavailable_microphone_never_enters_listening() {
+        let mut controller = HudController::default();
+        controller.request_listening();
+        assert_ne!(controller.state(), HudState::Listening);
+        assert_eq!(controller.state(), HudState::Warning);
+        assert_eq!(controller.snapshot().audio_level, 0.0);
+        assert_eq!(controller.snapshot().capabilities.audio_capture, "unavailable");
+        assert!(controller.caption.contains("unavailable"));
+    }
+
+    #[test]
+    fn idle_hides_trace_and_real_prompt_expands_it() {
+        let mut controller = HudController::default();
+        assert!(!controller.snapshot().trace_visible);
+        controller.select_target(sample_target(0x7070));
+        assert!(!controller.snapshot().trace_visible);
+        controller.submit_prompt("Shade smooth");
+        assert!(controller.snapshot().trace_visible);
+        controller.show_guidance_for_prompt();
+        assert!(controller.snapshot().trace_visible);
+        controller.clear_overlays();
+        assert!(!controller.snapshot().trace_visible);
     }
 
     #[test]

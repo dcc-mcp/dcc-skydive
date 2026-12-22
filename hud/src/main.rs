@@ -49,8 +49,9 @@ const AVATARS: &[(&str, &[u8])] = &[
     ),
 ];
 
-const HUD_WIDTH: f64 = 1000.0;
-const HUD_HEIGHT_COLLAPSED: f64 = 194.0;
+const HUD_WIDTH: f64 = 720.0;
+const HUD_HEIGHT_COLLAPSED: f64 = 88.0;
+const HUD_HEIGHT_TRACE: f64 = 156.0;
 const HUD_HEIGHT_EXPANDED: f64 = 446.0;
 
 fn hud_html_with_avatars() -> String {
@@ -282,9 +283,12 @@ fn main() {
         );
         let _ = hud_wv.evaluate_script(&js);
 
-        // Fixed window size: avoids client-area changes during live capture.
+        // Discrete mode heights avoid client-area churn during live capture while
+        // keeping idle compact and hiding the empty trace panel.
         let height = if snap.expanded {
             HUD_HEIGHT_EXPANDED
+        } else if snap.trace_visible && !snap.steps.is_empty() {
+            HUD_HEIGHT_TRACE
         } else {
             HUD_HEIGHT_COLLAPSED
         };
