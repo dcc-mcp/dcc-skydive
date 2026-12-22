@@ -4,8 +4,11 @@
 //! URL with an explicit owner token. It never reads credentials from another
 //! product's configuration and never starts capture.
 
+use std::fmt;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
+use reqwest::redirect;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -26,6 +29,10 @@ pub enum Error {
     },
     #[error("unexpected CueMesh product {0}; expected CueMesh")]
     UnexpectedProduct(String),
+    #[error("insecure CueMesh URL {0}; use HTTPS or a loopback address for plaintext HTTP")]
+    InsecureEndpoint(String),
+    #[error("invalid CueMesh URL: {0}")]
+    InvalidEndpoint(String),
     #[error("CueMesh request {method} {path} failed: {detail}")]
     Request {
         method: &'static str,
@@ -36,11 +43,20 @@ pub enum Error {
     InvalidResponse { path: String, detail: String },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Client {
     base_url: String,
     token: String,
     http: reqwest::Client,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("base_url", &self.base_url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -101,12 +117,10 @@ impl Client {
         if token.trim().is_empty() {
             return Err(Error::MissingToken);
         }
-        let mut base_url = base_url.into();
-        while base_url.ends_with('/') {
-            base_url.pop();
-        }
+        let base_url = normalize_endpoint(&base_url.into())?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(redirect::Policy::none())
             .build()
             .map_err(|err| Error::Request {
                 method: "BUILD",
@@ -283,6 +297,55 @@ impl Client {
     }
 }
 
+/// Normalize the configured endpoint and refuse plaintext bearer-token
+/// transmission to non-loopback hosts.
+fn normalize_endpoint(raw: &str) -> Result<String, Error> {
+    let url = reqwest::Url::parse(raw).map_err(|err| Error::InvalidEndpoint(err.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(Error::InvalidEndpoint(
+            "expected http(s):// URL with host".into(),
+        ));
+    }
+    if url.username() != "" || url.password().is_some() {
+        return Err(Error::InvalidEndpoint(
+            "URL credentials are not allowed".into(),
+        ));
+    }
+    if url.scheme() == "https" {
+        return Ok(normalized_url(url));
+    }
+
+    // `Url` normalizes numeric IPv4 hosts (including decimal/hex/octal forms)
+    // to canonical dotted-quad; `[::1]` and IPv4-mapped loopback are also
+    // recognized here. A DNS name that resolves to loopback is intentionally
+    // not trusted, because DNS answers are not bound at configuration time.
+    let host = url.host_str().unwrap_or_default();
+    let ip = host.parse::<IpAddr>().ok().or_else(|| {
+        host.strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+            .map(IpAddr::V6)
+    });
+    let loopback = ip.is_some_and(|addr| match addr {
+        IpAddr::V4(v4) => v4.octets()[0] == 127,
+        IpAddr::V6(v6) => {
+            v6 == Ipv6Addr::LOCALHOST || v6.to_ipv4_mapped().is_some_and(|v4| v4.octets()[0] == 127)
+        }
+    });
+    if !loopback {
+        return Err(Error::InsecureEndpoint(raw.to_string()));
+    }
+    Ok(normalized_url(url))
+}
+
+fn normalized_url(mut url: reqwest::Url) -> String {
+    let trimmed = url.path().trim_end_matches('/').to_string();
+    url.set_path(&trimmed);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.as_str().trim_end_matches('/').to_string()
+}
+
 /// Accept released 0.14.x and newer 0.x CueMesh services; reject unknown
 /// products and future 1.x breaking series.
 pub fn check_version(version: &str) -> Result<(), Error> {
@@ -344,5 +407,54 @@ mod tests {
             Err(Error::MissingToken)
         ));
         assert!(Client::new("http://127.0.0.1:7474/", "token").is_ok());
+    }
+
+    #[test]
+    fn loopback_http_and_https_endpoints_are_allowed() {
+        for url in [
+            "http://127.0.0.1:7474",
+            "http://127.0.0.2:7474/",
+            "http://[::1]:7474",
+            "http://[::ffff:127.0.0.1]:7474",
+            "http://2130706433:7474",
+            "https://cuemesh.example.com:7474/",
+        ] {
+            assert!(
+                Client::new(url, "token").is_ok(),
+                "expected {url} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_plaintext_http_is_rejected_before_requests() {
+        for url in [
+            "http://cuemesh.example.com:7474",
+            "http://192.168.1.10:7474",
+            "http://10.0.0.5:7474",
+            "http://localhost:7474",
+            "http://example.com:7474/api/v1",
+        ] {
+            assert!(
+                matches!(Client::new(url, "token"), Err(Error::InsecureEndpoint(_))),
+                "expected {url} to be rejected"
+            );
+        }
+        assert!(matches!(
+            Client::new("file:///etc/passwd", "token"),
+            Err(Error::InvalidEndpoint(_))
+        ));
+        assert!(matches!(
+            Client::new("https://user:pass@example.com", "token"),
+            Err(Error::InvalidEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn debug_output_hides_token() {
+        let client = Client::new("http://127.0.0.1:7474", "super-secret-owner-token").unwrap();
+        let debug = format!("{client:?}");
+        assert!(debug.contains("127.0.0.1:7474"));
+        assert!(!debug.contains("super-secret-owner-token"));
     }
 }

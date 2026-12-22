@@ -9,15 +9,15 @@ A standalone, voice-first creative desktop assistant. Work with a selected DCC a
 Requirements: a CueMesh `0.14.x` (or compatible `0.x`) local service and an explicit owner token. Desktop is not required.
 
 ```sh
-cargo build --release --locked
-dcc-skydive --url http://127.0.0.1:7474 --token "$CUEMESH_TOKEN" status
-dcc-skydive --url http://127.0.0.1:7474 --token "$CUEMESH_TOKEN" connect
-dcc-skydive --url http://127.0.0.1:7474 --token "$CUEMESH_TOKEN" --session "$SESSION_ID" prompt --text "hello"
-dcc-skydive --url http://127.0.0.1:7474 --token "$CUEMESH_TOKEN" --session "$SESSION_ID" history
-dcc-skydive --url http://127.0.0.1:7474 --token "$CUEMESH_TOKEN" cancel --run-id "$RUN_ID"
+export CUEMESH_TOKEN="<owner-token>"
+cargo run --release --locked -- status
+cargo run --release --locked -- connect
+cargo run --release --locked -- --session "$SESSION_ID" prompt --text "hello"
+cargo run --release --locked -- --session "$SESSION_ID" history
+cargo run --release --locked -- cancel --run-id "$RUN_ID"
 ```
 
-`status` is read-only and reports client version, CueMesh version/health, readiness and capability gaps. `connect` verifies product identity, exact compatible version, API version and the authenticated account/workspace. `session` runs an interactive text loop; `/stop` or `/quit` hangs up while preserving the conversation in CueMesh. `--session <id>` reopens the same conversation. `--token` / `CUEMESH_TOKEN` is required; credentials from other products are never read or copied.
+`status` is read-only and reports client version, CueMesh version/health, readiness and capability gaps. `connect` verifies product identity, exact compatible version, API version and the authenticated account/workspace. `session` runs an interactive text loop; `/stop` or `/quit` hangs up while preserving the conversation in CueMesh. `--session <id>` reopens the same conversation. `--token` / `CUEMESH_TOKEN` is required; credentials from other products are never read or copied. Plaintext HTTP is accepted only for loopback endpoints; remote endpoints must use HTTPS, and redirects are not followed with the owner token attached.
 
 No microphone, screen capture, automatic upload or native input injection occurs at startup. Voice WebRTC, DCC-CUA/DCC MCP action lanes and an installer are separate later milestones.
 

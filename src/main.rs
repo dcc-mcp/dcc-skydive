@@ -21,7 +21,7 @@ struct Cli {
     url: String,
 
     /// Explicit CueMesh owner token supplied by the user; never read from other products.
-    #[arg(long, env = "CUEMESH_TOKEN")]
+    #[arg(long, env = "CUEMESH_TOKEN", hide_env_values = true)]
     token: Option<String>,
 
     /// Exact existing CueMesh conversation id to reopen.
@@ -165,7 +165,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(text) => text.clone(),
                 None => read_one_line()?,
             };
-            let outcome = send_turn(&client, &cli, &handshake, &text).await?;
+            let agent = default_agent(&handshake);
+            let session = client.open_session(cli.session.as_deref(), agent).await?;
+            let outcome = send_turn(&client, &handshake, &text, &session).await?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Command::Session => {
@@ -175,19 +177,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("connected session {}", session.id);
             println!("text-only mode: no capture or microphone active; /quit or /stop to hang up");
             let stdin = io::stdin();
-            for line in stdin.lock().lines() {
-                let line = line?;
-                let text = line.trim();
-                if text.is_empty() {
-                    continue;
-                }
-                if matches!(text, "/quit" | "/exit" | "/stop") {
-                    println!("hang up: conversation {} preserved in CueMesh", session.id);
-                    break;
-                }
-                let outcome = send_turn(&client, &cli, &handshake, text).await?;
-                println!("{}", serde_json::to_string_pretty(&outcome)?);
-            }
+            run_interactive_session(&client, &handshake, &session, stdin.lock()).await?;
         }
         Command::Cancel { run_id } => {
             let _ = client.handshake().await?;
@@ -198,22 +188,35 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn send_turn(
-    client: &Client,
-    cli: &Cli,
+fn receipt(
     handshake: &Handshake,
     text: &str,
-) -> Result<Value, Box<dyn std::error::Error>> {
-    let agent = default_agent(handshake);
-    let session = client.open_session(cli.session.as_deref(), agent).await?;
-    let run = client.create_run(&session.id, text).await?;
-    Ok(json!({
+    session: &dcc_skydive::cuemesh::SessionSummary,
+    run: Value,
+) -> Value {
+    let agent_id = if session.agent_id.is_empty() {
+        default_agent(handshake).to_string()
+    } else {
+        session.agent_id.clone()
+    };
+    json!({
         "session_id": session.id,
-        "agent_id": agent,
+        "agent_id": agent_id,
+        "text": text,
         "run": run,
         "voice": "unavailable",
         "capture": "disabled",
-    }))
+    })
+}
+
+async fn send_turn(
+    client: &Client,
+    handshake: &Handshake,
+    text: &str,
+    session: &dcc_skydive::cuemesh::SessionSummary,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let run = client.create_run(&session.id, text).await?;
+    Ok(receipt(handshake, text, session, run))
 }
 
 fn default_agent(handshake: &Handshake) -> &str {
@@ -238,4 +241,133 @@ fn read_one_line() -> Result<String, Box<dyn std::error::Error>> {
         return Err("prompt text must not be empty".into());
     }
     Ok(text)
+}
+
+/// Yield trimmed, non-empty lines from a line-oriented source.
+fn interactive_lines<R: BufRead>(reader: R) -> impl Iterator<Item = String> {
+    reader
+        .lines()
+        .map_while(Result::ok)
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+}
+
+async fn run_interactive_session(
+    client: &Client,
+    handshake: &Handshake,
+    session: &dcc_skydive::cuemesh::SessionSummary,
+    input: impl BufRead,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut receipts = Vec::new();
+    for text in interactive_lines(input) {
+        if matches!(text.as_str(), "/quit" | "/exit" | "/stop") {
+            println!("hang up: conversation {} preserved in CueMesh", session.id);
+            break;
+        }
+        let outcome = send_turn(client, handshake, &text, session).await?;
+        receipts.push(outcome.clone());
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    }
+    Ok(receipts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn interactive_loop_reuses_one_session_across_turns() {
+        let runtime = serde_json::from_value(json!({
+            "product": "CueMesh",
+            "version": "0.14.1",
+            "api_version": "v1",
+            "mode": "standalone",
+            "bind": "127.0.0.1:7474",
+            "instance_id": "instance-1",
+            "database": "cuemesh",
+            "profile": "default"
+        }))
+        .unwrap();
+        let account = serde_json::from_value(json!({
+            "account_id": "account-1",
+            "subject_id": "subject-1",
+            "auth_method": "token"
+        }))
+        .unwrap();
+        let handshake = Handshake {
+            runtime,
+            account,
+            providers: vec![],
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut paths = Vec::new();
+            let mut turns = 0;
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let read = stream.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                assert_eq!(
+                    first_line, "POST /api/v1/sessions/session-a/runs HTTP/1.1",
+                    "every turn must target the already-open session"
+                );
+                paths.push(first_line);
+                turns += 1;
+                let body = json!({ "run_id": format!("run-{turns}") }).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            (paths, turns)
+        });
+
+        let client = Client::new(format!("http://{addr}"), "token").unwrap();
+        let session = dcc_skydive::cuemesh::SessionSummary {
+            id: "session-a".into(),
+            agent_id: "agent-from-session".into(),
+            title: None,
+        };
+        let receipts = run_interactive_session(
+            &client,
+            &handshake,
+            &session,
+            Cursor::new("first turn\n\nsecond turn\n/quit\nignored\n"),
+        )
+        .await
+        .unwrap();
+        let (paths, turns) = server.await.unwrap();
+        assert_eq!(turns, 2);
+        assert_eq!(receipts.len(), 2);
+        assert!(
+            receipts
+                .iter()
+                .all(|r| r["session_id"] == "session-a" && r["agent_id"] == "agent-from-session")
+        );
+        assert_eq!(receipts[0]["text"], "first turn");
+        assert_eq!(receipts[1]["text"], "second turn");
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.starts_with("POST /api/v1/sessions/"))
+                .count(),
+            2,
+            "each turn should create exactly one run, never a new session"
+        );
+        assert!(!paths.iter().any(|p| p.contains("/quit")));
+    }
+
+    #[test]
+    fn help_hides_owner_token_from_env() {
+        let mut cmd = Cli::command();
+        let help = cmd.render_help().to_string();
+        assert!(!help.contains("CUEMESH_TOKEN="));
+    }
 }
