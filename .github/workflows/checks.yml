@@ -72,6 +72,12 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dcc-mcp/cuemesh
+          ref: fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+          path: .work/cuemesh-source
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: voice-hud
@@ -94,6 +100,9 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           ./scripts/dependencies.ps1
           "SHERPA_ONNX_LIB_DIR=$env:SHERPA_ONNX_LIB_DIR" >> $env:GITHUB_ENV
+          ./scripts/build-cuemesh.ps1
+          if ($LASTEXITCODE) { exit 1 }
+          "DCC_BUDDY_CUEMESH_SHA256=$env:DCC_BUDDY_CUEMESH_SHA256" >> $env:GITHUB_ENV
           ./scripts/build-office.ps1 ./target/release
           ./scripts/voice-fixtures.ps1 .work/voice
       - run: cargo +stable fmt --manifest-path hud/Cargo.toml -- --check
@@ -143,6 +152,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dcc-mcp/cuemesh
+          ref: fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+          path: .work/cuemesh-source
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: voice-arm64
@@ -189,4 +204,4 @@ jobs:
           sha256sum -c SHA256SUMS
           flags=()
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" --title "DCC Buddy Voice $TAG" --notes "Windows x64 and Apple Silicon preview. Local speech recognition, reviewed control actions, and optional text planning through CueMesh. Native Codex audio is experimental. End-to-end media connectivity remains unverified. Windows packages are unsigned. The Mac app is ad hoc signed and has not been notarized or interactively validated. See README for limits." ./*.msi ./*.zip SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" --title "DCC Buddy Voice $TAG" --notes "Preview for Windows x64 and Apple Silicon. Includes opt-in single-window Computer Use, Desktop WebRTC via CueMesh, separate voice and decision models, and button sounds. Local recognition is the default. Test in disposable windows. Visual actions are experimental and can be slow. Windows builds are unsigned. The Mac app is ad hoc signed and has not been notarized or interactively validated. See README for limits." ./*.msi ./*.zip SHA256SUMS

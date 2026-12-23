@@ -2,8 +2,9 @@ param(
     [Parameter(Mandatory)][string]$Bin,
     [string]$Directory = "$PSScriptRoot/../.work/vendor",
     [string]$Output = "$PSScriptRoot/../dist",
-    [string]$Version = '0.1.0',
-    [string]$Cua
+    [string]$Version = '0.1.1',
+    [string]$Cua,
+    [string]$CueMesh
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected an MSI version' }
@@ -15,9 +16,17 @@ try {
     foreach ($sub in @('model','cua','notices')) { New-Item -ItemType Directory (Join-Path $files $sub) | Out-Null }
     Copy-Item -LiteralPath "$Bin/dcc-buddy-voice.exe","$Bin/dcc-buddy-powerpoint.exe","$Bin/dcc-buddy-cli.exe" -Destination $files
     Copy-Item -LiteralPath "$Bin/onnxruntime.dll","$Bin/onnxruntime_providers_shared.dll","$Bin/sherpa-onnx-c-api.dll" -Destination $files
-    Copy-Item -LiteralPath "$vendor/tools/cuemesh.exe","$vendor/tools/dccmcp.exe" -Destination $files
+    if (!$CueMesh) { $CueMesh = "$vendor/tools/cuemesh.exe" }
+    if (!$env:DCC_BUDDY_CUEMESH_SHA256 -or (Get-FileHash -LiteralPath $CueMesh).Hash -ne $env:DCC_BUDDY_CUEMESH_SHA256) {
+        throw 'CueMesh is missing or differs from the pinned client build. Run scripts/build-cuemesh.ps1 first.'
+    }
+    Copy-Item -LiteralPath $CueMesh -Destination "$files/cuemesh.exe"
+    Copy-Item -LiteralPath "$vendor/tools/dccmcp.exe" -Destination $files
     Copy-Item -LiteralPath "$vendor/cua/dcc-cua-uia.exe","$vendor/cua/dcc_cua_sdk.dll" -Destination "$files/cua"
     if (!$Cua) { $Cua = "$vendor/cua/dcc-cua.exe" }
+    if (!$env:DCC_BUDDY_CUA_SHA256 -or (Get-FileHash -LiteralPath $Cua).Hash -ne $env:DCC_BUDDY_CUA_SHA256) {
+        throw 'DCC-CUA is missing or differs from the pinned client build.'
+    }
     Copy-Item -LiteralPath $Cua -Destination "$files/cua/dcc-cua.exe"
     $model = "$vendor/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05"
     Copy-Item -LiteralPath "$model/tokens.txt","$model/encoder.int8.onnx","$model/decoder.onnx","$model/joiner.int8.onnx" -Destination "$files/model"

@@ -20,6 +20,9 @@ pub fn overlay(window: &Window, rect: Option<[i32; 4]>) {
 pub fn show_without_activation(window: &Window) {
     window.set_visible(true);
 }
+pub fn yield_pointer(window: &Window, active: bool) {
+    window.set_always_on_top(!active);
+}
 pub fn shape(window: &Window, rects: &[[f64; 5]]) {
     // Keep the lower center fixed when a sheet expands above the launcher.
     // The WebView always measures its contents in logical pixels.

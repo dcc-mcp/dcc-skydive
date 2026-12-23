@@ -33,6 +33,26 @@ pub fn show_without_activation(win: &Window) {
     }
 }
 
+/// Keep capture and hotkeys alive while giving the authorized app a clear
+/// physical input path. Only move our own panel, never the target window.
+pub fn yield_pointer(win: &Window, active: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BOTTOM, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    };
+    // SAFETY: the event loop owns the live panel and uses no external HWND.
+    unsafe {
+        SetWindowPos(
+            win.hwnd() as _,
+            if active { HWND_BOTTOM } else { HWND_TOPMOST },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
 /// Keep one stable, recordable native window. Exclude the empty space above
 /// the cat from OS hit testing, not merely from DOM pointer events.
 pub fn shape(win: &Window, rects: &[[f64; 5]]) {

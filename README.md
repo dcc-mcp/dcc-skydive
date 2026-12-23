@@ -1,6 +1,6 @@
 # DCC Buddy Voice
 
-A Windows voice and text surface for DCC Buddy. Speak a goal, check the detected app and proposed change, then say **确认** or **confirm**. Say **停止** or **stop** to end local control. The client resolves targets from the request, foreground window and available DCC registrations. It asks for clarification when the target is ambiguous.
+Speak a complete goal or type it in DCC Buddy. The client resolves the app, checks its window and asks when the target is ambiguous. Say **停止** or **stop** to stop further actions. The optional [Computer Use mode](docs/computer-use.md) uses the active window image, keyboard and mouse. It requires no application plugin.
 
 **Windows x64 · Apple Silicon preview** · [Releases](https://github.com/dcc-mcp/dcc-skydive/releases) · [Build and verification](docs/release.md) · [Reference research](docs/skydive-research.md)
 
@@ -9,7 +9,10 @@ A Windows voice and text surface for DCC Buddy. Speak a goal, check the detected
 1. Download the MSI or extract the entire ZIP. Verify SHA-256 using `SHA256SUMS`. This preview is unsigned. The MSI installs in the current user's profile, with a Start menu entry. The portable client is `dcc-buddy-voice.exe`. Keep the model, DLLs and tools together.
 2. Windows requires WebView2 and .NET Framework 4.8. Standalone startup leaves the microphone off. The three controls below 小模 open a new chat, start local voice, and show recent messages. Right-click the cat or use the chat settings to select an input device, model or shortcuts.
 3. Local X-ASR works offline. When the client needs a planner it shows the unexecuted request. **仅发送本次文字** sends that text once to the selected runtime. Discarding, stopping, switching conversations or changing targets invalidates the request. It also expires after 90 seconds. Set `DCC_BUDDY_LOCAL_ONLY=1` to disable remote planning and live calls entirely.
-4. Check the application and proposed changes, then confirm. **Ctrl+Alt+Esc** stops further steps and **Ctrl+Alt+Space** opens the chat when those shortcuts are available. Settings supports per-action shortcuts, including push-to-talk and a hardware preset using F13–F24. A stop preserves the conversation. Check any in-flight edit before retrying.
+4. To use Computer Use, open **语音与执行** from the chat, select the voice source and decision model, enable **电脑操作** and save. This grants the selected runtime access to your request and images of the target window. The agent can make ordinary changes directly. Use disposable documents and keep the target visible. The first unhandled local request also offers a one-time grant when direct execution is enabled.
+5. **Ctrl+Alt+Esc** stops further steps and **Ctrl+Alt+Space** opens the chat when those shortcuts are available. Settings supports per-action shortcuts, including push-to-talk and a hardware preset using F13–F24. A stop preserves the conversation. Check any in-flight edit before retrying.
+
+With Computer Use off, the client supports the following shortcuts and adapters. Direct execution defaults to on for supported field edits, explicit checkbox states and validated document operations. Other mutations show a review first. Switch to **逐条确认** to review every change.
 
 | Say or type | Behavior |
 | --- | --- |
@@ -31,7 +34,9 @@ Use the [Blender adapter](https://github.com/dcc-mcp/dcc-mcp-blender) with the `
 
 ## Models and conversations
 
-The bundled CueMesh 0.14.1 service starts on demand on a private loopback port. It needs a signed-in runtime for planning and a configured realtime provider for WebRTC. Runtime, model, reasoning effort and speed choices come from the service. A runtime without a published model list exposes its default. The execution model and audio provider are separate.
+The bundled CueMesh service builds from [the realtime capability fix](https://github.com/dcc-mcp/cuemesh/pull/177) and starts on demand on a private loopback port. It still reports 0.14.1. Runtime, model, reasoning effort and speed choices come from the service. A runtime without a published model list exposes its default. The execution model and audio provider are separate.
+
+**本机识别** uses local X-ASR. **Codex 通话** uses the signed-in Codex voice provider through CueMesh, with Desktop WebRTC as the default media engine. Its final transcript goes to the selected agent. **Helium 原声** sends a completed WAV utterance via the local Antigravity ACP runtime. This option requires a signed-in `agy` CLI and registers a dedicated planner with the local CueMesh service on first use. It cannot provide a continuous two-way call. The client never sends a second copy of a live utterance to the WAV route.
 
 To use a compatible local service, set `CUEMESH_API_URL` and `CUEMESH_TOKEN`. Optional `DCC_BUDDY_AGENT`, `DCC_BUDDY_SESSION`, `DCC_BUDDY_MODEL`, `DCC_BUDDY_EFFORT` and `DCC_BUDDY_TIER` select initial settings. Use `dcc-buddy-cli.exe` for text diagnostics.
 
@@ -47,7 +52,7 @@ The Windows matrix tests 134 base keys across 192 modifier selections. OS-reserv
 
 ## Limits
 
-The preview has a bounded action set. It cannot guarantee every desktop action or arbitrary workflow. Passwords, privileged surfaces, system-wide shortcuts, unregistered DCC instances and ambiguous windows can be refused. Speech recognition may mishear names. Use text for precise punctuation. No automatic screenshot uploads or silent replay after failure.
+The preview has a bounded action set. Passwords, privileged surfaces, system-wide shortcuts and ambiguous windows can be refused. Speech recognition may mishear names. Use text for precise punctuation. Computer Use sends images only after permission. A failed physical input is never automatically replayed. A visual assessment can miss details even when the input receipt is valid.
 
 To limit observation and operations to an existing instance, launch with `--target PID WINDOW_ID` or choose **只操作当前目标** in settings after locating a document. A host-bound instance cannot switch to another app through a voice request.
 

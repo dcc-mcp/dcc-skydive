@@ -2,6 +2,7 @@
   "studio": "0.2.0-rc.1",
   "artwork": "https://github.com/dcc-mcp/artwork/tree/29a830a3b32e3745afbcadd706adbb9e85d6ba18",
   "desktop": "https://github.com/dcc-mcp/dcc-mcp-desktop/tree/6eaa964f116f6b78cff8fd34d247925c251afacd",
+  "desktopVoice": "https://github.com/dcc-mcp/dcc-mcp-desktop/tree/72e7c1375d5248afd868dfc94d4a6d7b72e5fd18",
   "designReferences": {
     "README.md": "8eccf122f4645cc92f6100d7028b0c6386e68a5e1eead85608a1ebe7831e2480",
     "studio/system.json": "61b17ee077983f508677704f4c7c2b9d21bb7b165eb5ef31b9f7512eafbc52d6",
@@ -9,6 +10,16 @@
     "studio/brand/README.md": "8a04db19a3d92adbe4cfe5d6483110d2ba9fab3a2e081490bf52005d25ca5081"
   },
   "files": [
+    {
+      "file": "web/desktop/peer.ts",
+      "source": "packages/live-call/src/peer.ts",
+      "sha256": "07b36b740afca78c9809d6491a0470f62c9e1b4f92046734d33d0c6d0156be82"
+    },
+    {
+      "file": "web/desktop/uiSounds.ts",
+      "source": "src/lib/uiSounds.ts",
+      "sha256": "b6df6208075ebee92d95b241fe343aded9dfbd22c7e08c54f223548234b336fb"
+    },
     {
       "file": "assets/app.ico",
       "source": "studio/brand/desktop/app.ico",

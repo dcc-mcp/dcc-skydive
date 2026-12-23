@@ -23,6 +23,9 @@ pub fn model_dir() -> PathBuf {
     exe.with_file_name("model")
 }
 impl Recognizer {
+    pub fn at_boundary(&self) -> bool {
+        self.samples == 0
+    }
     pub fn reset(&mut self) {
         self.stream = self.model.create_stream();
         self.samples = 0;

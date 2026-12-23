@@ -118,13 +118,16 @@ fn proposed(bindings: &Bindings) -> Result<Registration> {
     Ok(result)
 }
 
-fn file() -> Result<PathBuf> {
+pub(crate) fn settings_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("未找到应用数据目录")?);
     #[cfg(target_os = "macos")]
     let base = PathBuf::from(std::env::var_os("HOME").context("未找到用户目录")?)
         .join("Library/Application Support");
-    Ok(base.join("DccBuddy/Voice/Settings/hotkeys.json"))
+    Ok(base.join("DccBuddy/Voice/Settings"))
+}
+fn file() -> Result<PathBuf> {
+    Ok(settings_dir()?.join("hotkeys.json"))
 }
 fn write(settings: &Bindings) -> Result<()> {
     let path = file()?;

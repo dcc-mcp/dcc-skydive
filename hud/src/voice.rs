@@ -52,6 +52,7 @@ pub enum Source {
     File(PathBuf),
     Playback(PathBuf),
     Live(Conversation, Option<u32>, String),
+    Desktop(Box<crate::desktop_peer::Dial>),
     Text(Conversation, Option<u32>, String),
 }
 
@@ -64,6 +65,7 @@ impl Voice {
         source: Source,
         emit: Emit,
         output: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        send_audio: bool,
     ) -> Self {
         let (tx, rx) = watch::channel(Mode::Listen);
         // Keep CPAL streams and the Opus codec on their owning thread.
@@ -71,11 +73,12 @@ impl Voice {
         tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
                 let res = match source {
-                    Source::Local(device) => local(device, false, rx, &emit).await,
-                    Source::Push(device) => local(device, true, rx, &emit).await,
-                    Source::File(path) => file(path, rx, &emit).await,
+                    Source::Local(device) => local(device, false, send_audio, rx, &emit).await,
+                    Source::Push(device) => local(device, true, send_audio, rx, &emit).await,
+                    Source::File(path) => file(path, send_audio, rx, &emit).await,
                     Source::Playback(path) => sample(path, rx, &emit, output).await,
                     Source::Live(c, pid, device) => c.live(pid, device, rx, &emit, output).await,
+                    Source::Desktop(dial) => dial.run(rx, &emit, output).await,
                     Source::Text(c, pid, text) => c.text(pid, text, rx, &emit).await,
                 };
                 emit(json!({"op":"ended","error":res.err().map(|e|e.to_string())}));
@@ -148,7 +151,39 @@ async fn sample(
     mark("sample_end");
     Ok(())
 }
-async fn file(path: PathBuf, watch: watch::Receiver<Mode>, emit: &Emit) -> Result<()> {
+/// Produce a mono PCM16 attachment. A bounded in-memory buffer is discarded on
+/// every stop, mute, silence endpoint and disconnect. No microphone file is written.
+fn wav_clip(samples: &[f32], rate: u32) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    ensure!(
+        (8000..=RATE).contains(&rate) && !samples.is_empty() && samples.len() <= rate as usize * 30,
+        "请使用 30 秒以内的短语音"
+    );
+    let stride = if rate == RATE { 3 } else { 1 };
+    let hz = rate / stride as u32;
+    let bytes = 2 * (samples.len() / stride) as u32;
+    ensure!(bytes <= 1_040_000, "原声音频太大，请缩短指令");
+    let mut buffer = Vec::with_capacity(bytes as usize + 44);
+    buffer.extend_from_slice(b"RIFF");
+    buffer.extend_from_slice(&(36 + bytes).to_le_bytes());
+    buffer.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    buffer.extend_from_slice(&hz.to_le_bytes());
+    buffer.extend_from_slice(&(2 * hz).to_le_bytes());
+    buffer.extend_from_slice(b"\x02\0\x10\0data");
+    buffer.extend_from_slice(&bytes.to_le_bytes());
+    for frame in samples.chunks_exact(stride) {
+        let v = frame.iter().sum::<f32>() / stride as f32;
+        buffer.extend_from_slice(&((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
+    }
+    Ok(STANDARD.encode(buffer))
+}
+
+async fn file(
+    path: PathBuf,
+    send_audio: bool,
+    watch: watch::Receiver<Mode>,
+    emit: &Emit,
+) -> Result<()> {
     let mut decoder = Decoder(prepare().await?);
     ensure!(
         std::fs::metadata(&path)?.len() <= 4 * 1024 * 1024,
@@ -161,7 +196,14 @@ async fn file(path: PathBuf, watch: watch::Receiver<Mode>, emit: &Emit) -> Resul
     };
     ensure!(results.len() == 1, "请提供仅含一条清晰指令的音频");
     if !watch.has_changed().unwrap_or(true) {
-        emit(json!({"op":"final","text":results[0],"file":true}));
+        let audio = if send_audio {
+            let wave = sherpa_onnx::Wave::read(path.to_str().context("录音路径无效")?)
+                .context("无法打开录音")?;
+            Some(wav_clip(wave.samples(), wave.sample_rate() as u32)?)
+        } else {
+            None
+        };
+        emit(json!({"op":"final","text":results[0],"file":true,"audio":audio}));
     }
     Ok(())
 }
@@ -217,6 +259,7 @@ async fn paced(
 async fn local(
     device: String,
     hold: bool,
+    send_audio: bool,
     mut mode: watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<()> {
@@ -231,6 +274,7 @@ async fn local(
     let mut first = true;
     let mut muted = false;
     let mut finals = Vec::new();
+    let mut clip = Vec::new();
     let began = Instant::now();
     let mut level_at = Instant::now();
     loop {
@@ -245,13 +289,15 @@ async fn local(
                         mic.frames.close();
                         ensure!(!muted && !mic.failed.load(Ordering::Acquire),"录音中断，未执行");
                         while let Ok(frame)=mic.frames.try_recv(){
+                            if send_audio{clip.extend_from_slice(&frame)}
                             if let Some(t)=recognizer.push(RATE,&frame)? && t.complete {finals.push(t.text)}
                         }
                         drop(mic);
                         if let Some(text)=recognizer.finish(RATE)? {finals.push(text)}
                         ensure!(finals.len()==1,"请按住说完一条指令再松开");
                         if !mode.has_changed().unwrap_or(true) {
-                            emit(json!({"op":"final","text":finals[0]}));
+                            let audio=send_audio.then(||wav_clip(&clip,RATE)).transpose()?;
+                            emit(json!({"op":"final","text":finals[0],"audio":audio}));
                         }
                         return Ok(())
                     }
@@ -259,6 +305,7 @@ async fn local(
                     Mode::Listen|Mode::Mute|Mode::Interrupt=>{
                         if hold && signal!=Mode::Listen{return Ok(())}
                         recognizer.reset();
+                        clip.clear();
                         while mic.frames.try_recv().is_ok(){}
                         if signal!=Mode::Interrupt{muted=signal==Mode::Mute;}
                         emit(json!({"op":"mute","muted":muted}));
@@ -277,11 +324,17 @@ async fn local(
                 if level_at.elapsed()>=Duration::from_millis(30){
                     emit(json!({"op":"level","value":rms(&pcm)}));level_at=Instant::now();
                 }
+                if send_audio{
+                    ensure!(clip.len()<RATE as usize*30,"原声指令太长，未发送");
+                    clip.extend_from_slice(&pcm);
+                }
                 let heard=recognizer.push(RATE,&pcm)?;
                 if let Some(heard)=heard && !mode.has_changed().unwrap_or(true) && !mic.failed.load(Ordering::Acquire) {
                     if hold && heard.complete{finals.push(heard.text.clone())}
-                    emit(json!({"op":if heard.complete&&!hold{"final"}else{"partial"},"text":heard.text}));
+                    let audio=(send_audio && heard.complete&&!hold).then(||wav_clip(&clip,RATE)).transpose()?;
+                    emit(json!({"op":if heard.complete&&!hold{"final"}else{"partial"},"text":heard.text,"audio":audio}));
                 }
+                if !hold && recognizer.at_boundary(){clip.clear()}
             }
         }
     }

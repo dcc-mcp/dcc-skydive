@@ -1,0 +1,150 @@
+use crate::cua::Lease;
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::{
+    DynamicImage, GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder, imageops::FilterType,
+};
+use serde_json::Value;
+use std::io::Cursor;
+
+pub(super) struct Frame {
+    pub id: String,
+    pub size: [u32; 2],
+    pub rect: [i32; 4],
+    image: DynamicImage,
+    fingerprint: Vec<u8>,
+}
+
+impl Frame {
+    pub async fn read(lease: &mut Lease) -> Result<Self> {
+        let mut state = lease.frame().await?;
+        ensure!(lease.target.matches(&state["target"]), "目标窗口已变化");
+        ensure!(
+            state["desktop_lease"]["fingerprint"]["foreground"] == true,
+            "焦点已离开授权窗口，已暂停"
+        );
+        let geometry = &state["coordinate_space"];
+        ensure!(
+            geometry["kind"] == "exact_window_image_pixels",
+            "未取得窗口坐标"
+        );
+        let width = geometry["width"].as_u64().context("窗口宽度无效")?;
+        let height = geometry["height"].as_u64().context("窗口高度无效")?;
+        ensure!(
+            width >= 128
+                && height >= 80
+                && width <= 8192
+                && height <= 8192
+                && width * height <= 34_000_000,
+            "当前窗口尺寸不支持视觉操作"
+        );
+        let rect = serde_json::from_value(geometry["source_rect"].clone())?;
+        let id = state["observation_id"]
+            .as_str()
+            .context("缺少画面编号")?
+            .to_owned();
+        let Value::String(encoded) = state["frame_png"].take() else {
+            anyhow::bail!("未取得 DCC-CUA 窗口画面")
+        };
+        let size = [width as u32, height as u32];
+        let (image, fingerprint) =
+            tokio::task::spawn_blocking(move || decode(&encoded, size)).await??;
+        Ok(Self {
+            id,
+            size,
+            rect,
+            image,
+            fingerprint,
+        })
+    }
+    pub fn jpeg(&self) -> Result<String> {
+        let resized = if self.size[0].max(self.size[1]) > 1920 {
+            self.image.resize(1920, 1920, FilterType::Triangle)
+        } else {
+            self.image.clone()
+        };
+        let rgb = resized.to_rgb8();
+        for quality in [86, 68, 46] {
+            let mut bytes = Vec::new();
+            JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(&rgb)?;
+            if bytes.len() <= 1_048_576 {
+                return Ok(STANDARD.encode(bytes));
+            }
+        }
+        anyhow::bail!("当前画面超过模型输入限制，未上传")
+    }
+    pub fn same_surface(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.rect == other.rect
+            && same_pixels(&self.fingerprint, &other.fingerprint)
+    }
+    pub fn changed(&self, other: &Self) -> bool {
+        self.fingerprint
+            .iter()
+            .zip(&other.fingerprint)
+            .filter(|(a, b)| a.abs_diff(**b) > 12)
+            .take(4)
+            .count()
+            >= 4
+    }
+}
+
+fn same_pixels(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let changed = a
+        .iter()
+        .zip(b)
+        .filter(|(x, y)| x.abs_diff(**y) > 22)
+        .count();
+    changed * 100 < a.len() * 2
+}
+fn decode(raw: &str, size: [u32; 2]) -> Result<(DynamicImage, Vec<u8>)> {
+    let png = STANDARD.decode(raw)?;
+    ensure!(
+        png.len() >= 24 && png.len() <= 32 * 1024 * 1024,
+        "无效窗口帧"
+    );
+    let reader = image::ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
+    ensure!(
+        reader.into_dimensions()? == (size[0], size[1]),
+        "编码画面尺寸不匹配"
+    );
+    let image = image::load_from_memory_with_format(&png, ImageFormat::Png)?;
+    let mut fingerprint = Vec::with_capacity(192 * 108);
+    for y in 0..108 {
+        for x in 0..192 {
+            let p = image.get_pixel(x * size[0] / 192, y * size[1] / 108);
+            let v = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10) as u8;
+            fingerprint.push(v);
+        }
+    }
+    let mid = usize::from(fingerprint[fingerprint.len() / 2]);
+    let details = fingerprint
+        .iter()
+        .filter(|p| mid.abs_diff(**p as usize) > 12)
+        .count();
+    ensure!(
+        details * 250 > fingerprint.len(),
+        "窗口仍为空白或未就绪，未发送画面或操作"
+    );
+    Ok((image, fingerprint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blank_or_mismatched_frames_do_not_authorize_input() {
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(500, 300)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        let encoded = STANDARD.encode(bytes.get_ref());
+        assert!(decode(&encoded, [500, 300]).is_err());
+        assert!(decode(&encoded, [300, 500]).is_err());
+        assert!(same_pixels(&[1; 600], &[2; 600]));
+        assert!(!same_pixels(&[1; 600], &[250; 600]));
+    }
+}

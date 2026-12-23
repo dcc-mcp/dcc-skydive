@@ -2,9 +2,12 @@
 
 mod actions;
 mod audio_io;
+mod computer;
 mod consent;
 mod cua;
 mod decision;
+mod desktop_peer;
+mod helium;
 mod host;
 mod hotkeys;
 mod intent;
@@ -17,6 +20,7 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "mac_target.rs"]
 mod platform;
+mod preferences;
 mod recognizer;
 mod session;
 mod timing;
@@ -60,29 +64,75 @@ const OPEN: f64 = 592.;
 enum Command {
     Ready,
     NewChat,
-    Hotkeys { bindings: hotkeys::Bindings },
-    Device { name: String },
+    Hotkeys {
+        bindings: hotkeys::Bindings,
+    },
+    Device {
+        name: String,
+    },
     Limit,
-    Painted { stage: String },
-    Catalog { agent: String },
-    Configure { choice: host::Choice },
-    Continue { id: u64 },
-    Review { id: u64, approve: bool },
-    Dismiss { id: u64 },
+    Painted {
+        stage: String,
+    },
+    Catalog {
+        agent: String,
+    },
+    Configure {
+        prefs: preferences::Preferences,
+    },
+    ArmFixture,
+    Continue {
+        id: u64,
+        #[serde(default)]
+        computer: bool,
+    },
+    Review {
+        id: u64,
+        approve: bool,
+    },
+    Dismiss {
+        id: u64,
+    },
     Drag,
-    Shape { rects: Vec<[f64; 5]> },
+    Shape {
+        rects: Vec<[f64; 5]>,
+    },
     Close,
     Stop,
     Hangup,
-    Submit { text: String },
-    Listen { device: String },
-    File { index: usize },
-    Playback { index: usize },
-    Call { device: String },
-    Ask { text: String },
+    Submit {
+        text: String,
+    },
+    Listen {
+        device: String,
+    },
+    File {
+        index: usize,
+    },
+    Playback {
+        index: usize,
+    },
+    Call {
+        device: String,
+    },
+    TestCall {
+        index: usize,
+    },
+    RtcEvent {
+        id: u64,
+        state: String,
+        sdp: Option<String>,
+    },
+    Ask {
+        text: String,
+    },
     Interrupt,
-    Mute { muted: bool },
-    Output { muted: bool },
+    Mute {
+        muted: bool,
+    },
+    Output {
+        muted: bool,
+    },
 }
 #[derive(Copy, Clone)]
 enum Lane {
@@ -112,6 +162,11 @@ struct App {
     queued: Option<(Intent, String)>,
     planning: Option<tokio::sync::watch::Sender<Mode>>,
     plan_epoch: u64,
+    prefs: preferences::Preferences,
+    armed_fixture: bool,
+    run_direct: bool,
+    computer_updates: Option<computer::Updates>,
+    live_goal: String,
     consent: consent::Gate,
     start_listening: bool,
     hidden_for_input: bool,
@@ -122,6 +177,8 @@ struct App {
     agent: live_call::Conversation,
     window_epoch: u64,
     voice_epoch: u64,
+    desktop_events: Option<tokio::sync::mpsc::Sender<desktop_peer::Event>>,
+    live_utterance: Option<String>,
     bound: bool,
     busy: bool,
     remote: bool,
@@ -165,6 +222,10 @@ impl App {
         platform::overlay(&self.guide, None);
     }
     fn stop_voice(&mut self, mode: Mode) {
+        if self.desktop_events.take().is_some() {
+            self.show(json!({"op":"rtc_close","id":self.voice_epoch}))
+        }
+        self.live_utterance = None;
         self.voice_epoch += 1;
         if let Some(v) = self.voice.take() {
             v.signal(mode);
@@ -183,7 +244,7 @@ impl App {
             .or_else(|| self.target.as_ref().map(|t| (t.pid, t.window_id)))
             .or(self.prior)
     }
-    fn resume(&mut self, id: u64) -> Result<()> {
+    fn resume(&mut self, id: u64, computer_once: bool) -> Result<()> {
         ensure!(
             !self.busy && !self.pending && !self.remote,
             "请等待当前任务结束"
@@ -195,7 +256,7 @@ impl App {
             self.show(json!({"op":"draft_cleared"}))
         }
         let (text, routing) = turn?;
-        self.plan(text, routing);
+        self.plan_with_permission(decision::Goal::Text(text), routing, computer_once);
         Ok(())
     }
     fn reset(&mut self) {
@@ -203,6 +264,14 @@ impl App {
         self.withdraw(false, false)
     }
     fn withdraw(&mut self, keep_input: bool, paused: bool) {
+        if self.computer_updates.is_some() {
+            platform::yield_pointer(&self.panel, false);
+        }
+        self.computer_updates = None;
+        self.live_goal.clear();
+        self.live_utterance = None;
+        self.armed_fixture = false;
+        self.run_direct = false;
         let uncertain = self.executing;
         self.executing = false;
         self.plan_epoch += 1;
@@ -249,7 +318,16 @@ impl App {
                 ),
             "录音验收模式不使用麦克风，请从正常入口启动语音"
         );
-        let remote = matches!(&input, Source::Live(..) | Source::Text(..));
+        if let Source::Desktop(call) = &input {
+            ensure!(
+                self.files.is_empty() || call.sample.is_some(),
+                "录音回放模式不能打开麦克风"
+            );
+        }
+        let remote = matches!(
+            &input,
+            Source::Live(..) | Source::Text(..) | Source::Desktop(_)
+        );
         if remote {
             self.consent.require_network()?;
             ensure!(!self.busy && self.session.is_none(), "请先结束本地窗口控制");
@@ -258,7 +336,7 @@ impl App {
         self.voice_epoch += 1;
         self.workers += 1;
         let kind = match input {
-            Source::Live(..) => "rtc",
+            Source::Live(..) | Source::Desktop(_) => "rtc",
             Source::Local(_) => "mic",
             Source::Push(_) => "ptt",
             Source::File(_) => "file",
@@ -270,6 +348,7 @@ impl App {
             input,
             self.callback(Lane::Voice(self.voice_epoch)),
             self.output_muted.clone(),
+            self.prefs.speech == preferences::Speech::Helium && !self.consent.locked(),
         ));
         self.show(json!({"op":"starting","kind":kind}));
         Ok(())
@@ -295,7 +374,40 @@ impl App {
         self.show(json!({"op":"agent","pid":pid}));
         Ok(pid)
     }
+    fn dial(&mut self, device: String, sample: Option<PathBuf>) -> Result<()> {
+        self.consent.require_network()?;
+        let target = self.agent_target()?;
+        let target = if self.prefs.computer { None } else { target };
+        let mut agent = self.agent.clone();
+        agent.computer = self.prefs.computer;
+        self.live_utterance = None;
+        if self.prefs.media == preferences::Media::Rust && sample.is_none() {
+            return self.start(Source::Live(agent, target, device));
+        }
+        let (tx, events) = tokio::sync::mpsc::channel(32);
+        let dial = desktop_peer::Dial {
+            id: self.voice_epoch + 1,
+            agent,
+            pid: if sample.is_some() { None } else { target },
+            sample,
+            device,
+            events,
+        };
+        self.start(Source::Desktop(Box::new(dial)))?;
+        self.desktop_events = Some(tx);
+        Ok(())
+    }
+    fn listen(&mut self, device: String) -> Result<()> {
+        if self.prefs.speech == preferences::Speech::Codex {
+            self.dial(device, None)
+        } else {
+            self.start(Source::Local(device))
+        }
+    }
     fn submit(&mut self, text: &str, file: bool) -> Result<()> {
+        self.submit_input(text, file, None)
+    }
+    fn submit_input(&mut self, text: &str, file: bool, audio: Option<String>) -> Result<()> {
         ensure!(
             !text.trim().is_empty() && text.len() <= 2048,
             "请简短描述要执行的操作"
@@ -337,13 +449,28 @@ impl App {
             self.reset();
             return Ok(());
         }
-        ensure!(!self.remote, "请先结束实时通话或等待智能任务完成");
+        ensure!(
+            !self.remote || matches!(cmd, Some(Intent::Confirm | Intent::Cancel | Intent::Clear)),
+            "请先结束实时通话或等待智能任务完成"
+        );
         if self.consent.waiting() && cmd == Some(Intent::Cancel) {
             self.clear_draft();
             return Ok(());
         }
         if cmd == Some(Intent::Cancel) && self.busy {
             self.reset();
+            return Ok(());
+        }
+        if self.busy
+            && let Some(extra) = &self.computer_updates
+            && !file
+            && audio.is_none()
+        {
+            extra.add(text)?;
+            self.show(json!({"op":"user","text":text}));
+            self.show(
+                json!({"op":"computer_status","message":"已保留补充要求，正在重新判断下一步"}),
+            );
             return Ok(());
         }
         ensure!(!self.busy, "上一步仍在处理，此指令没有排队");
@@ -365,6 +492,15 @@ impl App {
         ensure!(!self.pending, "请先确认或取消当前操作");
         self.clear_draft();
         self.show(json!({"op":"user","text":text}));
+        let is_audio = audio.is_some();
+        if is_audio {
+            self.consent.require_network()?;
+            ensure!(
+                self.prefs.speech == preferences::Speech::Helium
+                    && helium::selected(&self.agent.choice),
+                "当前语音路径不能接收原声"
+            );
+        }
         let routing = decision::Routing {
             known: self.binding(),
             only: if replacement {
@@ -372,13 +508,37 @@ impl App {
             } else {
                 self.only
             },
-            allow_model: false,
+            allow_model: !self.consent.locked()
+                && (is_audio || self.prefs.share_text || self.prefs.computer),
             from_file: file,
+            replacement,
         };
-        self.plan(text.to_owned(), routing);
+        self.plan(
+            audio
+                .map(|wave| decision::Goal::Audio {
+                    wave,
+                    transcript: text.to_owned(),
+                })
+                .unwrap_or_else(|| decision::Goal::Text(text.to_owned())),
+            routing,
+        );
         Ok(())
     }
-    fn plan(&mut self, text: String, routing: decision::Routing) {
+    fn plan(&mut self, goal: decision::Goal, routing: decision::Routing) {
+        self.plan_with_permission(goal, routing, false);
+    }
+    fn plan_with_permission(
+        &mut self,
+        goal: decision::Goal,
+        routing: decision::Routing,
+        computer_once: bool,
+    ) {
+        self.run_direct = self.prefs.direct
+            && !routing.replacement
+            && (!routing.from_file || (self.armed_fixture && self.only.is_some()));
+        if routing.from_file && routing.allow_model || !matches!(goal, decision::Goal::Text(_)) {
+            self.armed_fixture = false;
+        }
         self.plan_epoch += 1;
         let epoch = self.plan_epoch;
         let (tx, rx) = tokio::sync::watch::channel(Mode::Listen);
@@ -388,9 +548,31 @@ impl App {
         let proxy = self.proxy.clone();
         let speak = self.callback(Lane::Plan(epoch));
         let agent = self.agent.clone();
+        let visual = (self.prefs.computer || computer_once) && !self.consent.locked();
+        let authorized = self.run_direct;
+        self.computer_updates = visual.then(computer::Updates::default);
+        let updates = self.computer_updates.clone();
+        if visual {
+            self.window_epoch += 1;
+            self.session = None;
+            self.bound = false;
+            self.scope = None;
+            self.clear();
+        }
         self.workers += 1;
         tokio::spawn(async move {
-            let result = decision::resolve(text, routing, agent, rx, &speak).await;
+            let result = if let Some(updates) = updates {
+                if !authorized {
+                    Err(anyhow::anyhow!("本轮未获键鼠操作许可，未发送画面或执行"))
+                } else {
+                    let mut rx = rx;
+                    computer::run(goal, routing, &agent, updates, &mut rx, &speak)
+                        .await
+                        .map(decision::Decision::Computer)
+                }
+            } else {
+                decision::resolve(goal, routing, agent, rx, &speak).await
+            };
             let _ = proxy.send_event(EventMsg::Decision(epoch, result));
         });
     }
@@ -401,7 +583,24 @@ impl App {
         }
         self.planning = None;
         self.busy = false;
+        if self.computer_updates.is_some() {
+            platform::yield_pointer(&self.panel, false);
+        }
+        self.computer_updates = None;
+        self.executing = false;
         match result {
+            Ok(decision::Decision::Computer(outcome)) => {
+                self.prior = Some((outcome.target.pid, outcome.target.window_id));
+                self.target = Some(outcome.target);
+                self.armed_fixture = false;
+                self.run_direct = false;
+                timing::mark(if outcome.observed {
+                    "screen_result_observed"
+                } else {
+                    "screen_needs_review"
+                });
+                self.show(json!({"op":"result","message":outcome.message,"visual":true,"actions":outcome.actions,"warning":!outcome.observed}));
+            }
             Ok(decision::Decision::NeedsModel(text, routing)) => {
                 let event = match self.consent.offer(
                     epoch,
@@ -412,12 +611,14 @@ impl App {
                 ) {
                     consent::Prompt::Locked => json!({"op":"local_limit"}),
                     consent::Prompt::Ask => {
-                        json!({"op":"request_consent","text":text,"id":epoch,"agent":self.agent.choice.agent})
+                        json!({"op":"request_consent","text":text,"id":epoch,"agent":self.agent.choice.agent,"computer":self.run_direct})
                     }
                 };
                 self.show(event);
             }
             Ok(decision::Decision::Route(t, scope, cmd, caption)) => {
+                self.armed_fixture = false;
+                self.run_direct = preferences::direct(&cmd, self.run_direct, false, false);
                 ensure!(
                     self.only.is_none_or(|b| b == (t.pid, t.window_id)),
                     "请求超出了已授权窗口"
@@ -447,6 +648,8 @@ impl App {
                 ));
             }
             other => {
+                self.armed_fixture = false;
+                self.run_direct = false;
                 self.window_epoch += 1;
                 self.session = None;
                 self.scope = None;
@@ -457,7 +660,10 @@ impl App {
                     Ok(decision::Decision::Reply(message)) => {
                         self.show(json!({"op":"result","message":message,"unbound":true}))
                     }
-                    Err(e) => self.show(json!({"op":"plan_failed","message":e.to_string()})),
+                    Err(e) => {
+                        timing::mark("plan_failed");
+                        self.show(json!({"op":"plan_failed","message":e.to_string()}))
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -587,19 +793,24 @@ impl App {
                 self.show(
                     json!({"op":"ready","inputs":inputs,"files":names,"hotkeys":self.shortcuts.info(),
                     "available":recognizer::model_dir().join("tokens.txt").is_file(),
-                    "choice":self.agent.choice,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only}),
+                    "choice":self.agent.choice,"prefs":self.prefs,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only,
+                    "heliumInstalled":helium::installed(),"canArm":!self.files.is_empty()&&self.only.is_some()}),
                 );
                 if std::mem::take(&mut self.start_listening) && !inputs.is_empty() {
-                    self.start(Source::Local(String::new()))?;
+                    self.listen(String::new())?;
                 }
             }
             Command::Catalog { agent } => {
                 self.consent.require_network()?;
                 let mut choice = self.agent.choice.clone();
                 if choice.agent != agent {
-                    choice = host::Choice {
-                        agent,
-                        ..Default::default()
+                    choice = if agent == helium::AGENT {
+                        helium::choice()
+                    } else {
+                        host::Choice {
+                            agent,
+                            ..Default::default()
+                        }
                     }
                 }
                 let host = self.agent.host.clone();
@@ -611,20 +822,47 @@ impl App {
                     }
                 });
             }
-            Command::Configure { choice } => {
-                self.consent.require_network()?;
+            Command::ArmFixture => {
                 ensure!(
-                    !self.busy && !self.remote && !self.pending,
-                    "请在任务结束后切换模型"
+                    self.only.is_some()
+                        && !self.files.is_empty()
+                        && self.prefs.direct
+                        && !self.busy
+                        && !self.pending
+                        && self.voice.is_none(),
+                    "请先限定临时画布并停止回放"
                 );
-                dcc_skydive::cuemesh::checked_id(&choice.agent)?;
-                if self.agent.choice != choice {
-                    self.clear_draft()
-                }
-                self.agent.choose(choice);
-                self.show(json!({"op":"configured","choice":self.agent.choice}));
+                self.armed_fixture = !self.armed_fixture;
+                self.show(json!({"op":"armed","value":self.armed_fixture}));
             }
-            Command::Continue { id } => self.resume(id)?,
+            Command::Configure { prefs } => {
+                ensure!(
+                    !self.busy && self.voice.is_none() && !self.pending,
+                    "请在本轮任务和语音结束后切换配置"
+                );
+                prefs.validate()?;
+                if self.consent.locked() {
+                    ensure!(
+                        prefs.speech == preferences::Speech::Local
+                            && !prefs.computer
+                            && !prefs.share_text
+                            && prefs.choice == self.agent.choice,
+                        "仅限本机，不能启用远程服务"
+                    );
+                }
+                if self.files.is_empty()
+                    && !self.consent.locked()
+                    && self.agent.host.desktop.is_none()
+                {
+                    prefs.store()?;
+                }
+                self.clear_draft();
+                self.armed_fixture = false;
+                self.agent.choose(prefs.choice.clone());
+                self.prefs = prefs;
+                self.show(json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs}));
+            }
+            Command::Continue { id, computer } => self.resume(id, computer)?,
             Command::Review { id, approve } => {
                 if self.pending && id == self.review_id {
                     self.submit(if approve { "确认" } else { "取消" }, false)?;
@@ -647,7 +885,7 @@ impl App {
                 self.panel.set_visible(false);
             }
             Command::Submit { text } => self.submit(&text, false)?,
-            Command::Listen { device } => self.start(Source::Local(device))?,
+            Command::Listen { device } => self.listen(device)?,
             Command::Playback { index } => {
                 ensure!(
                     !self.busy && !self.pending && !self.consent.waiting(),
@@ -666,9 +904,18 @@ impl App {
                     self.files.get(index).context("音频文件不可用")?.clone(),
                 ))?;
             }
-            Command::Call { device } => {
-                let pid = self.agent_target()?;
-                self.start(Source::Live(self.agent.clone(), pid, device))?;
+            Command::Call { device } => self.dial(device, None)?,
+            Command::TestCall { index } => {
+                let f = self.files.get(index).context("缺少合成样本")?.clone();
+                self.dial(String::new(), Some(f))?;
+            }
+            Command::RtcEvent { id, state, sdp } => {
+                if id == self.voice_epoch
+                    && state.len() <= 32
+                    && let Some(tx) = &self.desktop_events
+                {
+                    let _ = tx.try_send(desktop_peer::Event { state, sdp });
+                }
             }
             Command::Ask { text } => {
                 ensure!(
@@ -696,6 +943,9 @@ impl App {
                 self.output_muted
                     .store(muted, std::sync::atomic::Ordering::Release);
                 self.show(json!({"op":"output","muted":muted}));
+                if self.desktop_events.is_some() {
+                    self.show(json!({"op":"rtc_output","id":self.voice_epoch,"silent":muted}));
+                }
             }
             Command::Interrupt => {
                 if self.voice_kind == "rtc"
@@ -737,6 +987,78 @@ impl App {
             _ => (),
         }
         match op {
+            "computer_yield" => {
+                if self.computer_updates.is_some() {
+                    platform::yield_pointer(&self.panel, value["active"] == true);
+                }
+                return Ok(());
+            }
+            "computer_dispatch" => {
+                self.executing = true;
+                return Ok(());
+            }
+            "computer_bound" => {
+                if let (Some(pid), Some(window)) = (value["pid"].as_u64(), value["window"].as_u64())
+                {
+                    self.prior = Some((pid as u32, window))
+                }
+            }
+            "live"
+                if self.remote && (helium::selected(&self.agent.choice) || self.prefs.computer) =>
+            {
+                match value["event"].as_str() {
+                    Some("live.transcript.done") => {
+                        let text = value["data"]["text"].as_str().unwrap_or_default();
+                        if let Some(
+                            action @ (interruption::Request::Stop | interruption::Request::Pause),
+                        ) = interruption::parse(text)
+                        {
+                            self.withdraw(true, action == interruption::Request::Pause);
+                            return Ok(());
+                        }
+                        self.live_goal = text.to_owned();
+                        self.live_utterance =
+                            value["data"]["utteranceId"].as_str().map(str::to_owned);
+                    }
+                    Some("live.interrupted") => self.live_utterance = None,
+                    Some("live.reply.delta") => return Ok(()),
+                    Some("live.reply.done") if value["proposal"].is_string() => {
+                        if !live_call::take_matching(&mut self.live_utterance, &value["utterance"])
+                        {
+                            timing::mark("stale_live_reply_dropped");
+                            return Ok(());
+                        }
+                        timing::mark("live_plan_accepted");
+                        self.show(json!({"op":"live_plan"}));
+                        if let Some(extra) = &self.computer_updates
+                            && self.files.is_empty()
+                        {
+                            return extra.add(&self.live_goal);
+                        }
+                        ensure!(!self.pending && !self.busy, "已有操作在执行，此轮未排队");
+                        if !self.files.is_empty() && !(self.armed_fixture && self.only.is_some()) {
+                            self.show(json!({"op":"status","message":"测试通话已收到智能体回复，未操作窗口"}));
+                            return Ok(());
+                        }
+                        let input = if self.prefs.computer {
+                            std::mem::take(&mut self.live_goal)
+                        } else {
+                            value["proposal"].as_str().unwrap().to_owned()
+                        };
+                        self.plan(
+                            decision::Goal::Live(input),
+                            decision::Routing {
+                                only: self.only,
+                                known: self.binding(),
+                                from_file: !self.files.is_empty(),
+                                ..Default::default()
+                            },
+                        );
+                        return Ok(());
+                    }
+                    _ => (),
+                }
+            }
             "bound" => {
                 self.bound = true;
                 self.busy = false;
@@ -750,6 +1072,13 @@ impl App {
                 self.reset();
             }
             "result" => {
+                if value["pending"] == true && std::mem::take(&mut self.run_direct) {
+                    ensure!(self.bound && self.session.is_some(), "授权已释放，未执行");
+                    timing::mark("direct_admitted");
+                    self.show(json!({"op":"direct","message":value["message"]}));
+                    return self.submit_window(Intent::Confirm, "已授权的可核验操作");
+                }
+                self.run_direct = false;
                 self.executing = false;
                 self.pending = value["pending"] == true;
                 if value["pending"] == true {
@@ -773,6 +1102,8 @@ impl App {
                 }
             }
             "ended" => {
+                self.desktop_events = None;
+                self.live_utterance = None;
                 self.cut_early = false;
                 self.voice_kind = "";
                 self.voice = None;
@@ -797,7 +1128,11 @@ impl App {
                 {
                     return Ok(());
                 }
-                return self.submit(text, value["file"] == true);
+                return self.submit_input(
+                    text,
+                    value["file"] == true,
+                    value["audio"].as_str().map(str::to_owned),
+                );
             }
             _ => (),
         }
@@ -863,7 +1198,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let desktop = if args.as_slice() == ["--desktop"] {
-        Some(Arc::new(host::Desktop::read()?))
+        ensure!(only.is_none(), "不能同时使用桌面入口和命令行目标");
+        Some(host::Desktop::read()?)
     } else {
         None
     };
@@ -884,6 +1220,10 @@ fn main() -> Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?;
+    let desktop = desktop
+        .map(|context| runtime.block_on(context.scoped()).map(Arc::new))
+        .transpose()?;
+    let only = only.or_else(|| desktop.as_ref().and_then(|d| d.window));
     let _guard = runtime.enter();
     // Model initialization can overlap first paint. This opens no microphone or session.
     runtime.spawn(async {
@@ -893,8 +1233,12 @@ fn main() -> Result<()> {
     let proxy = event_loop.create_proxy();
     if desktop.is_some() {
         let wake = proxy.clone();
+        let host_runtime = runtime.handle().clone();
         std::thread::spawn(move || {
             while let Ok(context) = host::Desktop::read() {
+                let Ok(context) = host_runtime.block_on(context.scoped()) else {
+                    break;
+                };
                 if wake
                     .send_event(EventMsg::Reopen(Arc::new(context)))
                     .is_err()
@@ -985,12 +1329,8 @@ fn main() -> Result<()> {
     platform::show_without_activation(&panel);
     let mut agent = live_call::Conversation::default();
     let start_listening = desktop.as_ref().is_some_and(|d| d.listen);
-    agent.choose(
-        desktop
-            .as_ref()
-            .map(|d| d.choice.clone())
-            .unwrap_or_else(host::Choice::initial),
-    );
+    let prefs = preferences::Preferences::load(desktop.as_deref(), host::local_only());
+    agent.choose(prefs.choice.clone());
     agent.host.desktop = desktop;
     let mut app = App {
         proxy,
@@ -1004,6 +1344,11 @@ fn main() -> Result<()> {
         scope: None,
         planning: None,
         plan_epoch: 0,
+        prefs,
+        armed_fixture: false,
+        run_direct: false,
+        computer_updates: None,
+        live_goal: String::new(),
         start_listening,
         hidden_for_input: false,
         output_muted: Default::default(),
@@ -1014,6 +1359,8 @@ fn main() -> Result<()> {
         agent,
         window_epoch: 0,
         voice_epoch: 0,
+        desktop_events: None,
+        live_utterance: None,
         bound: false,
         busy: false,
         remote: false,
@@ -1040,25 +1387,44 @@ fn main() -> Result<()> {
                 app.panel.set_minimized(false);
                 app.panel.set_visible(true);
                 app.panel.set_focus();
-                if app.busy || app.voice.is_some() || app.session.is_some() {
+                let changed = app
+                    .agent
+                    .host
+                    .desktop
+                    .as_ref()
+                    .is_none_or(|d| !d.same_scope(&context));
+                if changed && (app.busy || app.voice.is_some() || app.session.is_some()) {
+                    app.stop_voice(Mode::Stop);
+                    app.reset();
+                    app.warn("桌面会话或实例已切换。原操作已停止，请再点一次开启语音。");
+                    Ok(())
+                } else if app.busy || app.voice.is_some() || app.session.is_some() {
                     app.warn("已唤出当前会话，正在进行的任务和目标保持不变");
                     Ok(())
                 } else {
-                    if app
-                        .agent
-                        .host
-                        .desktop
-                        .as_ref()
-                        .is_none_or(|d| d.session != context.session || d.port != context.port)
-                    {
+                    if changed {
                         app.agent = Default::default();
-                        app.show(json!({"op":"new_session"}));
+                        app.only = context.window;
+                        app.limit_from_host = app.only.is_some();
+                        app.target = None;
+                        app.prior = None;
+                        app.show(json!({"op":"new_session","only":app.only}));
+                    }
+                    if app.prefs.choice.agent != context.choice.agent {
+                        app.prefs.computer = false;
+                        app.prefs.share_text = false;
                     }
                     app.agent.choose(context.choice.clone());
+                    app.prefs.choice = context.choice.clone();
+                    if app.prefs.speech == preferences::Speech::Helium
+                        && !helium::selected(&context.choice)
+                    {
+                        app.prefs.speech = preferences::Speech::Local;
+                    }
                     app.agent.host.desktop = Some(context.clone());
-                    app.show(json!({"op":"configured","choice":context.choice}));
+                    app.show(json!({"op":"configured","choice":context.choice,"prefs":app.prefs}));
                     if context.listen {
-                        app.start(Source::Local(String::new()))
+                        app.listen(String::new())
                     } else {
                         Ok(())
                     }

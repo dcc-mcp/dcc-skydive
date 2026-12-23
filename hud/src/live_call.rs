@@ -21,11 +21,15 @@ use tokio::{
 pub struct Conversation {
     pub host: crate::host::Host,
     pub choice: crate::host::Choice,
+    pub audio_session: crate::helium::AudioSession,
+    // This only affects the dialled call. A cloned conversation retains the
+    // account and session while delegating all physical input to one CUA loop.
+    pub computer: bool,
     session: Arc<Mutex<Option<(String, String)>>>,
     fresh: bool,
 }
 
-fn one_instance(data: &Value, pid: u32) -> Result<Value> {
+pub(crate) fn one_instance(data: &Value, pid: u32) -> Result<Value> {
     let targets: Vec<_> = data["instances"]
         .as_array()
         .context("缺少 DCC 注册信息")?
@@ -102,9 +106,13 @@ impl PlaybackGate {
 impl Conversation {
     pub fn new_chat(&mut self) {
         self.session = Arc::default();
+        self.audio_session = Default::default();
         self.fresh = true;
     }
     pub fn choose(&mut self, choice: crate::host::Choice) {
+        if self.choice != choice {
+            self.audio_session = Default::default()
+        }
         if self.choice.agent != choice.agent {
             self.session = Arc::default();
         }
@@ -118,6 +126,9 @@ impl Conversation {
         let mut slot = self.session.lock().await;
         let client = self.host.connect().await?;
         let identity = client.handshake().await?;
+        if crate::helium::selected(&self.choice) {
+            crate::helium::register(&client).await?;
+        }
         let account = format!(
             "{}:{}",
             identity.account.account_id, identity.account.subject_id
@@ -156,6 +167,12 @@ impl Conversation {
             *slot = Some((session.id.clone(), account));
             session.id
         };
+        if crate::helium::selected(&self.choice) {
+            crate::helium::configure(&client, &id, &self.choice).await?;
+            emit(
+                json!({"op":"status","message":format!("Antigravity 已确认 Gemini Helium · {}",self.choice.effort)}),
+            );
+        }
         emit(json!({"op":"session","id":id}));
         let target = if let Some(pid) = pid {
             Some(one_instance(
@@ -233,6 +250,50 @@ impl Conversation {
         }
     }
 
+    pub fn offer(
+        &self,
+        session: &str,
+        sdp: String,
+        target: &Option<Value>,
+        fixture: bool,
+    ) -> Value {
+        let managed = self.computer || crate::helium::selected(&self.choice);
+        // The voice provider never inherits the execution model identifier.
+        let mut body = json!({"sessionId":session,"agentId":self.choice.agent,"provider":"codex","sdp":sdp,
+            "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-buddy"});
+        if let Some(tag) = target {
+            body["dccTarget"] = tag.clone()
+        }
+        for (key, value) in [
+            ("model", &self.choice.model),
+            ("effort", &self.choice.effort),
+        ] {
+            if !value.is_empty() {
+                body[key] = json!(value)
+            }
+        }
+        body
+    }
+    pub fn verify_answer(
+        &self,
+        answer: &Value,
+        session: &str,
+        target: &Option<Value>,
+        call: &str,
+    ) -> Result<String> {
+        let sdp = validate_answer(answer, session, target, call)?;
+        ensure!(
+            answer["provider"] == "codex" && answer["agentId"] == self.choice.agent,
+            "实时语音服务或运行器不匹配，未接入麦克风"
+        );
+        if !self.choice.model.is_empty() {
+            ensure!(
+                answer["model"] == self.choice.model,
+                "通话与所选决策模型不匹配"
+            )
+        }
+        Ok(sdp)
+    }
     pub async fn live(
         &self,
         pid: Option<u32>,
@@ -244,15 +305,12 @@ impl Conversation {
         let (client, session, target) = self.attach(pid, emit).await?;
         let mut peer = Peer::new().await?;
         let result=async {
-            let mut body=json!({"sessionId":session,"agentId":self.choice.agent,"provider":"codex","sdp":peer.offer().await?,"permissionMode":"approval","source":"dcc-buddy"});
-            if let Some(t)=&target {body["dccTarget"]=t.clone()}
-            for (key,value) in [("model",&self.choice.model),("effort",&self.choice.effort)] {if !value.is_empty(){body[key]=json!(value)}}
+            let body=self.offer(&session,peer.offer().await?,&target,false);
             if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
             let answer=client.negotiate(body).await?;
             let call=checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
             let media=async{
-                let sdp=validate_answer(&answer,&session,&target,call)?;
-                ensure!(answer["provider"]=="codex" && answer["agentId"]==self.choice.agent,"实时语音服务或运行器不匹配，未接入麦克风");
+                let sdp=self.verify_answer(&answer,&session,&target,call)?;
                 let mut muted=false;
                 {
                     let handshake=peer.answer(sdp);
@@ -285,7 +343,7 @@ impl Conversation {
                 let mut tick=tokio::time::interval(Duration::from_millis(200));
                 let mut meter=tokio::time::interval(Duration::from_millis(25));
                 meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let events=follow(client.clone(),call.to_owned(),emit.clone());
+                let events=follow(client.clone(),call.to_owned(),session.clone(),self.choice.clone(),self.computer,emit.clone());
                 tokio::pin!(events);
                 loop{
                     tokio::select!{
@@ -370,7 +428,12 @@ impl Conversation {
     }
 }
 
-async fn finish(c: &Client, id: &str, emit: &Emit, mode: &mut watch::Receiver<Mode>) -> Result<()> {
+pub(super) async fn finish(
+    c: &Client,
+    id: &str,
+    emit: &Emit,
+    mode: &mut watch::Receiver<Mode>,
+) -> Result<()> {
     let mut stopped = *mode.borrow_and_update() == Mode::Stop;
     if stopped {
         interrupt(c, id, emit).await;
@@ -392,7 +455,7 @@ async fn finish(c: &Client, id: &str, emit: &Emit, mode: &mut watch::Receiver<Mo
     }
 }
 
-async fn interrupt(c: &Client, id: &str, emit: &Emit) {
+pub(super) async fn interrupt(c: &Client, id: &str, emit: &Emit) {
     let message = match c.end_call(id, true).await {
         Ok(v) if v["accepted"] == true && v["interrupted"] == true => {
             format!("CueMesh 已响应打断 · {}", v["runId"].as_str().unwrap_or(""))
@@ -422,7 +485,36 @@ fn parse_frame(frame: &str, after: &mut u64) -> Result<Option<Value>> {
     *after = seq;
     Ok(Some(json!({"op":"live","event":kind,"data":data})))
 }
-async fn follow(client: Client, id: String, emit: Emit) -> Result<()> {
+pub fn take_matching(pending: &mut Option<String>, receipt: &Value) -> bool {
+    if pending
+        .as_deref()
+        .is_some_and(|v| !v.is_empty() && receipt == v)
+    {
+        pending.take();
+        return true;
+    }
+    false
+}
+
+fn valid_live_run(run: &Value, session: &str, call: &str, run_id: &str, agent: &str) -> bool {
+    run["session_id"] == session
+        && run["agent_id"] == agent
+        && run["id"] == run_id
+        && run["source"] == "live"
+        && run["status"] == "completed"
+        && run["needs_reconciliation"] == false
+        && run["context"]["attrs"]["call_id"] == call
+        && run["context"]["attrs"]["input_modality"] == "voice_live_call"
+}
+pub(super) async fn follow(
+    client: Client,
+    id: String,
+    session: String,
+    choice: crate::host::Choice,
+    computer: bool,
+    emit: Emit,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
     let mut cursor = 0;
     let mut failures = 0;
     loop {
@@ -456,6 +548,51 @@ async fn follow(client: Client, id: String, emit: Emit) -> Result<()> {
                         if event["event"] == "live.closed" {
                             return Ok(());
                         }
+                        let mut event = event;
+                        if event["event"] == "live.connected" {
+                            ensure!(
+                                event["data"]["callId"] == id
+                                    && event["data"]["sessionId"] == session
+                                    && event["data"]["agentId"] == choice.agent,
+                                "通话身份已改变"
+                            );
+                        }
+                        if event["event"] == "live.transcript.done" {
+                            crate::timing::mark("live_final_received");
+                        }
+                        if (computer || crate::helium::selected(&choice))
+                            && event["event"] == "live.reply.done"
+                            && event["data"]["failed"] != true
+                            && event["data"]["cancelled"] != true
+                        {
+                            let run_id = checked_id(
+                                event["data"]["runId"]
+                                    .as_str()
+                                    .context("缺少实时任务回执")?,
+                            )?
+                            .to_owned();
+                            if !seen.insert(run_id.clone()) {
+                                bytes.clear();
+                                continue;
+                            }
+                            let run: Value = client.get(&format!("/api/v1/runs/{run_id}")).await?;
+                            ensure!(
+                                valid_live_run(&run, &session, &id, &run_id, &choice.agent),
+                                "实时任务归属异常，未执行"
+                            );
+                            let utterance = run["context"]["attrs"]["speech"]["utterance_id"]
+                                .as_str()
+                                .context("缺少语音回执")?;
+                            ensure!(
+                                !utterance.is_empty()
+                                    && run["output"].is_string()
+                                    && event["data"]["text"] == run["output"],
+                                "实时决定与任务回执不一致"
+                            );
+                            event["proposal"] = run["output"].clone();
+                            crate::timing::mark("live_run_verified");
+                            event["utterance"] = json!(utterance);
+                        }
                         emit(event)
                     }
                     bytes.clear();
@@ -471,6 +608,48 @@ async fn follow(client: Client, id: String, emit: Emit) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_replies_cannot_consume_the_replacement() {
+        let mut turn = Some("new".into());
+        assert!(!take_matching(&mut turn, &json!("old")));
+        assert!(take_matching(&mut turn, &json!("new")));
+        assert!(!take_matching(&mut turn, &json!("new")));
+    }
+    #[test]
+    fn visual_calls_have_only_one_authorized_executor() {
+        let mut c = Conversation {
+            computer: true,
+            ..Default::default()
+        };
+        for agent in ["codex", "claude-code"] {
+            c.choose(crate::host::Choice {
+                agent: agent.into(),
+                ..Default::default()
+            });
+            let offer = c.offer("test", "sdp".into(), &None, false);
+            assert_eq!(offer["permissionMode"], "read-only");
+            assert_eq!(offer["agentId"], agent);
+            assert_eq!(offer["provider"], "codex");
+            assert!(offer.get("dccTarget").is_none());
+        }
+    }
+    #[test]
+    fn codex_voice_and_helium_model_have_distinct_owners() {
+        let mut c = Conversation::default();
+        c.choose(crate::helium::choice());
+        let request = c.offer("session", "offer".to_owned(), &None, false);
+        assert_eq!(request["provider"], "codex");
+        assert_eq!(request["agentId"], crate::helium::AGENT);
+        assert_eq!(request["model"], crate::helium::MODEL);
+        assert_eq!(request["permissionMode"], "read-only");
+        assert!(request.get("voiceModel").is_none());
+        let run = json!({"session_id":"s","id":"r","source":"live","agent_id":"model","status":"completed","needs_reconciliation":false,
+            "context":{"attrs":{"call_id":"c","input_modality":"voice_live_call"}}});
+        assert!(valid_live_run(&run, "s", "c", "r", "model"));
+        assert!(!valid_live_run(&run, "s", "old", "r", "model"));
+        assert!(!valid_live_run(&run, "s", "c", "other", "model"));
+        assert!(!valid_live_run(&run, "other", "c", "r", "model"));
+    }
     #[test]
     fn queued_responses_cannot_restart_interrupted_audio() {
         let mut gate = PlaybackGate::default();

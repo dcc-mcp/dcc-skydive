@@ -30,13 +30,30 @@ enum Proposal {
     Open { app: String },
     Reply { text: String },
 }
+pub enum Goal {
+    Text(String),
+    Audio { wave: String, transcript: String },
+    Live(String),
+}
+fn decode(raw: &str) -> Result<Proposal> {
+    ensure!(raw.len() <= 16384, "计划超过限制");
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix("```json")
+        .and_then(|v| v.strip_suffix("```"))
+        .unwrap_or(raw)
+        .trim();
+    serde_json::from_str(raw).context("没有得到可核对的计划，未执行。请换一种说法")
+}
 pub enum Decision {
     Route(Target, Scope, Intent, String),
     Reply(String),
     NeedsModel(String, Routing),
+    Computer(crate::computer::Outcome),
 }
 
-const INSTRUCTIONS: &str = r#"You are DCC Buddy's desktop decision planner. Do not execute anything, invoke tools, inspect files or claim completion. Return only one JSON object. This object is a proposal reviewed by a human. Operations:
+pub(crate) const INSTRUCTIONS: &str = r#"When the host specifies COMPUTER_USE, follow the requested screen protocol instead of the default schema. For COMPUTER_USE use only mouse and keyboard proposals; no external tool execution, code, scripts or plugins. Otherwise follow these instructions:
+You are DCC Buddy's desktop decision planner. Never execute anything, invoke tools, inspect files, or claim completion. Return only one JSON object. The local application may apply routine, verifiable edits automatically. Preserve all requests, names and literal values. Never replace missing details with guesses. Operations:
 {"kind":"font","scope":"title"|"slide"|"selection","font":"the requested installed font"} for local PowerPoint current slide. Never infer all slides.
 {"kind":"model","name":"short name","parts":[{"shape":"box"|"cylinder"|"cone"|"sphere"|"ring"|"vase"|"mug","center":[x,y,z],"size":[x,y,z],"rotate":[x,y,z]}]} for Blender. Assemble the requested model from 1-32 primitives. Coordinates, dimensions in integer centimeters, Z up, rotations integer degrees, size 1..3000, centers -5000..5000. Model a recognizable shape. Use a base near [230,0,0] to avoid the startup cube, dimensions ~200 cm overall. Mug and vase have a hollow interior. Only create new objects.
 {"kind":"command","app":"application name or empty for current window","command":"one valid instruction"} for a precise desktop action. Valid instructions: click LABEL, toggle LABEL, set FIELD to TEXT, type TEXT, press MODIFIERS KEY, sequence CTRL+A,CTRL+C, hold SHIFT W for 1s, scroll up, scroll down, find LABEL, list controls, grid. Use original button names, never guess coordinates. No shell, secrets, sending, publishing, purchasing or deleting.
@@ -229,7 +246,7 @@ fn local(text: &str) -> Option<Proposal> {
     None
 }
 
-fn process(name: &str) -> String {
+pub(crate) fn process(name: &str) -> String {
     let n = normalize(name);
     let stem = n.trim_end_matches(".exe");
     match stem {
@@ -249,7 +266,7 @@ fn process(name: &str) -> String {
     .to_owned()
 }
 
-fn choose<'a>(
+pub(crate) fn choose<'a>(
     items: &'a [Target],
     name: &str,
     foreground: Option<(u32, u64)>,
@@ -327,7 +344,7 @@ fn valid_app(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || " ._-()".contains(c))
 }
 
-async fn launch(name: &str, stop: &watch::Receiver<Mode>) -> Result<Decision> {
+pub(crate) fn allowed_application(name: &str) -> Result<()> {
     ensure!(valid_app(name), "请使用应用显示名，不能包含命令行参数");
     ensure!(
         !matches!(
@@ -345,6 +362,16 @@ async fn launch(name: &str, stop: &watch::Receiver<Mode>) -> Result<Decision> {
         ),
         "该系统工具不能通过语音控制"
     );
+    Ok(())
+}
+// The fast path only consumes an entire application name from the OS catalog.
+// An unmatched suffix stays in the user's request, including after dictation
+// without punctuation. It must not be discarded by the app launcher.
+async fn launch_exact(name: &str, stop: &watch::Receiver<Mode>) -> Result<Option<Decision>> {
+    if !valid_app(name) {
+        return Ok(None);
+    }
+    allowed_application(name)?;
     let items = cua::windows().await?;
     if items.iter().any(|w| process(&w.app_name) == process(name)) {
         let w = choose(
@@ -357,9 +384,29 @@ async fn launch(name: &str, stop: &watch::Receiver<Mode>) -> Result<Decision> {
         )?;
         ensure!(!stop.has_changed().unwrap_or(true), "已停止");
         cua::activate(w).await?;
-        return Ok(Decision::Reply(format!("已切换到 {}", w.title)));
+        return Ok(Some(Decision::Reply(format!("已切换到 {}", w.title))));
     }
     let apps = cua::apps().await?;
+    if !apps.iter().any(|v| exact_application(v, name)) {
+        return Ok(None);
+    }
+    let selected = select_installed(&apps, name)?;
+    let label = selected["name"].as_str().context("缺少应用名")?;
+    ensure!(!stop.has_changed().unwrap_or(true), "已停止");
+    cua::launch(&selected).await?;
+    Ok(Some(Decision::Reply(format!("已打开 {label}"))))
+}
+fn exact_application(item: &Value, name: &str) -> bool {
+    item["name"]
+        .as_str()
+        .is_some_and(|s| process(s) == process(name))
+}
+pub(crate) async fn installed(name: &str) -> Result<Value> {
+    allowed_application(name)?;
+    let apps = cua::apps().await?;
+    select_installed(&apps, name)
+}
+fn select_installed(apps: &[Value], name: &str) -> Result<Value> {
     let launcher = if cfg!(target_os = "macos") {
         "bundle_id"
     } else {
@@ -371,9 +418,7 @@ async fn launch(name: &str, stop: &watch::Receiver<Mode>) -> Result<Decision> {
             a.get(launcher)
                 .and_then(Value::as_str)
                 .is_some_and(|p| !p.is_empty())
-                && a["name"]
-                    .as_str()
-                    .is_some_and(|s| process(s) == process(name))
+                && exact_application(a, name)
         })
         .collect();
     if matched.is_empty() {
@@ -394,11 +439,7 @@ async fn launch(name: &str, stop: &watch::Receiver<Mode>) -> Result<Decision> {
         matched.len() == 1,
         "未找到唯一的已安装应用「{name}」，请说出完整名称"
     );
-    let item = matched[0];
-    let label = item["name"].as_str().context("缺少应用名")?;
-    ensure!(!stop.has_changed().unwrap_or(true), "已停止");
-    cua::launch(item).await?;
-    Ok(Decision::Reply(format!("已打开 {label}")))
+    Ok(matched[0].clone())
 }
 
 async fn model(
@@ -409,16 +450,37 @@ async fn model(
 ) -> Result<Proposal> {
     emit(json!({"op":"status","message":format!("{} 正在规划…",agent.choice.agent)}));
     crate::timing::mark("agent_connect");
+    let prompt = if crate::helium::selected(&agent.choice) {
+        text.to_owned()
+    } else {
+        format!("{INSTRUCTIONS}{}", serde_json::to_string(text)?)
+    };
+    let output = ask(agent, &prompt, None, mode, emit).await?;
+    decode(&output)
+}
+pub(crate) async fn ask(
+    agent: &Conversation,
+    prompt: &str,
+    image: Option<&str>,
+    mode: &mut watch::Receiver<Mode>,
+    emit: &Emit,
+) -> Result<String> {
     let (client, session, _) = tokio::select! {
         biased;
         _=mode.changed()=>bail!("已停止，未提交计划"),
         result=agent.attach(None,emit)=>result.context("未能连接智能规划，未发送本次文字")?
     };
     crate::timing::mark("session_ready");
-    let prompt = format!("{INSTRUCTIONS}{}", serde_json::to_string(text)?);
+    let context = if let Some(jpeg) = image {
+        ensure!(!mode.has_changed().unwrap_or(true), "已停止");
+        let id = client.attach_view(&session, jpeg).await?;
+        Some(json!({"kind":"desktop","app":"dcc-buddy","attrs":{"reference_image_id":id}}))
+    } else {
+        None
+    };
     ensure!(!mode.has_changed().unwrap_or(true), "已停止");
     let run = client
-        .scoped_run(&session, &prompt, None, agent.choice.run_options())
+        .scoped_run(&session, prompt, context, agent.choice.run_options())
         .await?;
     let id = dcc_skydive::cuemesh::checked_id(run["id"].as_str().context("未收到计划任务回执")?)?;
     crate::timing::mark("run_accepted");
@@ -438,9 +500,8 @@ async fn model(
                 if r["status"]=="completed"{
                     crate::timing::mark("agent_plan_received");
                     let raw=r["output"].as_str().context("运行器未返回计划")?.trim();
-                    ensure!(raw.len()<=16384,"计划超过限制");
-                    let raw=raw.strip_prefix("\u{60}\u{60}\u{60}json").and_then(|s|s.strip_suffix("\u{60}\u{60}\u{60}")).unwrap_or(raw).trim();
-                    return serde_json::from_str(raw).context("没有得到可核对的计划，未执行。请换一种说法")
+                    ensure!(raw.len()<=16384,"计划过长");
+                    return Ok(raw.to_owned())
                 }
                 ensure!(matches!(r["status"].as_str(),Some("pending"|"queued"|"running")),"运行器不可用或任务需要批准，请在 CueMesh 核对");
                 if started.elapsed()>=Duration::from_secs(180){
@@ -458,10 +519,11 @@ pub struct Routing {
     pub only: Option<cua::Binding>,
     pub allow_model: bool,
     pub from_file: bool,
+    pub replacement: bool,
 }
 
 pub async fn resolve(
-    text: String,
+    goal: Goal,
     routing: Routing,
     agent: Conversation,
     mut mode: watch::Receiver<Mode>,
@@ -472,14 +534,43 @@ pub async fn resolve(
         only,
         allow_model,
         from_file,
+        ..
     } = routing;
+    let text = match goal {
+        Goal::Text(text) => text,
+        Goal::Audio { wave: audio, .. } => {
+            ensure!(
+                allow_model && crate::helium::selected(&agent.choice),
+                "尚未选择 Helium 原声模式"
+            );
+            emit(json!({"op":"status","message":"Helium 正在理解原声指令…"}));
+            let raw = tokio::select! {
+                biased;
+                _=mode.changed()=>bail!("已停止接收音频计划，未下发新动作"),
+                result=async{
+                    let c=agent.host.connect().await?;
+                    agent.audio_session.plan(&c,&agent.choice,audio).await
+                }=>result?,
+            };
+            return resolve_proposal(decode(&raw)?, routing, &mode).await;
+        }
+        Goal::Live(raw) => {
+            ensure!(crate::helium::selected(&agent.choice), "实时计划路由不匹配");
+            return resolve_proposal(decode(&raw)?, routing, &mode).await;
+        }
+    };
     if let Some(name) = launch_name(&text) {
-        ensure!(only.is_none(), "当前限于一个窗口，不能启动或切换应用");
-        ensure!(
-            !from_file,
-            "录音不能直接启动或切换应用，请通过文字或实时语音发出指令"
-        );
-        return launch(&name, &mode).await;
+        if only.is_none()
+            && !from_file
+            && let Some(opened) = launch_exact(&name, &mode).await?
+        {
+            return Ok(opened);
+        }
+        if !allow_model {
+            return Ok(Decision::NeedsModel(text, routing));
+        }
+        let plan = model(&agent, &text, &mut mode, emit).await?;
+        return resolve_proposal(plan, routing, &mode).await;
     }
     let (name, cmd, caption) = if let Some(parsed) = intent::parse(&text) {
         (String::new(), parsed, text.clone())
@@ -499,21 +590,32 @@ pub async fn resolve(
             ensure!(!mode.has_changed().unwrap_or(true), "已停止");
             model(&agent, &text, &mut mode, emit).await?
         };
-        match plan {
-            Proposal::Reply { text } => return Ok(Decision::Reply(advice(&text)?)),
-            Proposal::Open { app } => {
-                ensure!(
-                    !from_file
-                        && only.is_none()
-                        && normalize(&text).contains(&normalize(&app))
-                        && launch_name(&text).is_some(),
-                    "请明确说“打开”加应用名"
-                );
-                return launch(&app, &mode).await;
-            }
-            p => proposal_to_intent(p)?,
-        }
+        return resolve_proposal(plan, routing, &mode).await;
     };
+    route(name, cmd, caption, routing, &mode).await
+}
+async fn resolve_proposal(
+    plan: Proposal,
+    routing: Routing,
+    mode: &watch::Receiver<Mode>,
+) -> Result<Decision> {
+    match plan {
+        Proposal::Reply { text } => Ok(Decision::Reply(advice(&text)?)),
+        Proposal::Open { app } => bail!("如需启动应用，请明确说“打开{app}”"),
+        plan => {
+            let (name, cmd, caption) = proposal_to_intent(plan)?;
+            route(name, cmd, caption, routing, mode).await
+        }
+    }
+}
+async fn route(
+    name: String,
+    cmd: Intent,
+    caption: String,
+    routing: Routing,
+    mode: &watch::Receiver<Mode>,
+) -> Result<Decision> {
+    let Routing { known, only, .. } = routing;
     crate::timing::mark("plan_validated");
     let mut items = cua::matching_windows(only).await?;
     crate::timing::mark("discovery_complete");
@@ -673,6 +775,21 @@ mod tests {
         assert!(choose(&items, "PPT", None).is_err());
         assert_eq!(choose(&items, "ppt", Some((2, 2))).unwrap().pid, 2);
         assert!(choose(&items, "blender", Some((2, 2))).is_err());
+    }
+    #[test]
+    fn a_launch_fast_path_never_swallows_the_rest_of_a_goal() {
+        let tool = json!({"name":"Demo Studio"});
+        assert!(exact_application(
+            &tool,
+            &launch_name("帮我打开 Demo Studio").unwrap()
+        ));
+        for words in [
+            "帮我打开 Demo Studio 在里面创建三个随机的小球",
+            "打开Demo Studio，然后改标题",
+            "open Demo Studio and set the title",
+        ] {
+            assert!(!exact_application(&tool, &launch_name(words).unwrap()));
+        }
     }
     #[test]
     fn directives_are_bounded() {

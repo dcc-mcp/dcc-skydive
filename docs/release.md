@@ -11,6 +11,9 @@ $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
 # The script also pins SHERPA_ONNX_LIB_DIR to the extracted import libraries.
 $env:SHERPA_ONNX_ARCHIVE_DIR = (Resolve-Path .work/vendor).Path
 ./scripts/verify-artwork.ps1
+git clone --no-checkout https://github.com/dcc-mcp/cuemesh.git .work/cuemesh-source
+git -C .work/cuemesh-source checkout --detach fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+./scripts/build-cuemesh.ps1
 git clone --no-checkout https://github.com/dcc-mcp/dcc-cua.git .work/cua-source
 git -C .work/cua-source checkout --detach 2c28a4c247883462aa3e710c8868be813890f901
 vx cargo build --manifest-path .work/cua-source/Cargo.toml --release --locked --bin dcc-cua
@@ -30,7 +33,7 @@ $env:BUDDY_TEST_VOICE = (Resolve-Path .work/voice).Path
 ./scripts/smoke.ps1
 ```
 
-Run the extracted client. The build tree alone lacks the packaged model and helper files. Each self-test accepts one PCM WAV and an expected command. It runs the production decoder without sending input and exits nonzero on mismatch. For interactive acceptance use `--voice-files` with one or more test WAV paths. The extra buttons load real speech samples. Recordings cannot approve their own actions.
+Run the extracted client. The build tree alone lacks the packaged model and helper files. Each self-test accepts one PCM WAV and an expected command. It runs the production decoder without sending input and exits nonzero on mismatch. For interactive acceptance use `--target PID HWND --voice-files` with disposable windows and synthetic WAV paths. The file mode disables microphone access. To authorize the next direct edit use **授权下一条**. An audio file cannot approve itself. Test calls and ordinary file playback have separate controls. Only distribute the reviewed exact-window recordings and anonymous timestamps.
 
 CI builds the DCC-CUA CLI from [2c28a4c2](https://github.com/dcc-mcp/dcc-cua/commit/2c28a4c247883462aa3e710c8868be813890f901) and uses the published 1.35.0 UIA worker and SDK. The smoke test compares the keyboard catalog to the native executable. Pull requests produce downloadable artifacts. Version tags trigger release after validation. A prerelease suffix marks a GitHub prerelease.
 

@@ -1,0 +1,259 @@
+//! Reuse Desktop's @dcc-mcp/live-call over a private WebView IPC channel.
+//! Only the Rust side negotiates with CueMesh and owns a microphone.
+use crate::{
+    Emit,
+    audio_io::{Capture, rms},
+    live_call::{self, Conversation},
+    timing,
+    voice::Mode,
+    webrtc_peer::{FRAME, RATE},
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use dcc_skydive::cuemesh::{Client, checked_id};
+use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+
+pub struct Event {
+    pub state: String,
+    pub sdp: Option<String>,
+}
+pub struct Dial {
+    pub id: u64,
+    pub agent: Conversation,
+    pub pid: Option<u32>,
+    pub device: String,
+    pub sample: Option<PathBuf>,
+    pub events: mpsc::Receiver<Event>,
+}
+fn send_frame(emit: &Emit, id: u64, pcm: &[f32]) {
+    let mut bytes = [0u8; FRAME * 2];
+    for (sample, slot) in pcm.iter().zip(bytes.as_chunks_mut::<2>().0) {
+        slot.copy_from_slice(&((sample.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
+    }
+    emit(json!({"op":"rtc_frame","id":id,"data":STANDARD.encode(bytes)}))
+}
+
+fn diagnostic(event: &str) -> Result<()> {
+    match event {
+        "track" => timing::mark("rtc_remote_track"),
+        "output" => timing::mark("rtc_decoded_output"),
+        "transcribed" => timing::mark("rtc_remote_transcription"),
+        "rtp" => timing::mark("rtc_inbound_packets"),
+        "energy" => timing::mark("rtc_inbound_energy"),
+        "renderer_blocked" => timing::mark("rtc_playback_blocked"),
+        "invalid_answer" => bail!("Desktop WebRTC 无法应用通话应答，请核对 CueMesh 与 Codex 版本"),
+        "unsupported" => bail!("内置 WebView 不支持此 WebRTC 通话。可在设置切换 Rust 通话引擎"),
+        "disconnected" => bail!("Desktop WebRTC 音频连接已断开，可切回本机识别"),
+        "backlog" => bail!("通话发送队列积压，已停止，避免发出不完整指令"),
+        "autoplay" => bail!("系统未允许通话音频播放，请点击语音按钮重试"),
+        "provider_error" => bail!("Codex 语音服务拒绝本次通话，请核对原会话"),
+        _ => (),
+    }
+    Ok(())
+}
+impl Dial {
+    pub async fn run(
+        mut self,
+        mut mode: watch::Receiver<Mode>,
+        emit: &Emit,
+        muted_output: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let id = self.id;
+        timing::mark("desktop_peer_start");
+        emit(json!({"op":"rtc_open","id":id,"silent":muted_output.load(Ordering::Acquire)}));
+        let result = self.negotiate(&mut mode, emit).await;
+        emit(json!({"op":"rtc_close","id":id}));
+        result
+    }
+    async fn negotiate(&mut self, mode: &mut watch::Receiver<Mode>, emit: &Emit) -> Result<()> {
+        let offer = timeout(Duration::from_secs(10), self.events.recv())
+            .await
+            .context("等待 Desktop WebRTC 初始化超时")?
+            .context("通话窗口已关闭")?;
+        diagnostic(&offer.state)?;
+        let sdp = offer
+            .sdp
+            .filter(|s| {
+                offer.state == "offer"
+                    && s.starts_with("v=0")
+                    && s.contains("m=audio")
+                    && s.contains("m=application")
+                    && !s.contains("m=video")
+            })
+            .context("缺少 Desktop 音频或事件通道")?;
+        timing::mark("desktop_offer");
+        if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
+            return Ok(());
+        }
+        let (client, session, target) = self.agent.attach(self.pid, emit).await?;
+        if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
+            return Ok(());
+        }
+        let body = self
+            .agent
+            .offer(&session, sdp, &target, self.sample.is_some());
+        let answer = client.negotiate(body).await?;
+        let call = checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
+        let media=async{
+            let sdp=self.agent.verify_answer(&answer,&session,&target,call)?;
+            if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
+            timing::mark("desktop_answer");
+            emit(json!({"op":"rtc_answer","id":self.id,"sdp":sdp}));
+            let mut muted=false;
+            let deadline=tokio::time::sleep(Duration::from_secs(28));
+            tokio::pin!(deadline);
+            loop{
+                tokio::select!{
+                    biased;
+                    change=mode.changed()=>{
+                        if change.is_err(){return Ok(())}
+                        match *mode.borrow_and_update(){
+                            Mode::Stop|Mode::Hangup=>return Ok(()),
+                            Mode::Mute=>muted=true,Mode::Listen=>muted=false,_=>()
+                        }
+                    }
+                    _=&mut deadline=>bail!("Codex 已应答，Desktop WebRTC 媒体或事件通道未连通。请检查网络，或使用本机转写"),
+                    event=self.events.recv()=>{
+                        let event=event.context("通话窗口已关闭")?;
+                        diagnostic(&event.state)?;
+                        if event.state=="connected"{break}
+                    }
+                }
+            }
+            timing::mark("desktop_connected");
+            self.stream(&client,call,&session,muted,mode,emit).await
+        }.await;
+        let hung = live_call::finish(&client, call, emit, mode).await;
+        emit(
+            json!({"op":"backend","message":if hung.is_ok(){"通话已结束，会话保留"}else{"未收到挂断回执，请在原会话核对"}}),
+        );
+        media
+    }
+    async fn stream(
+        &mut self,
+        client: &Client,
+        call: &str,
+        session: &str,
+        mut muted: bool,
+        mode: &mut watch::Receiver<Mode>,
+        emit: &Emit,
+    ) -> Result<()> {
+        let sample = if let Some(path) = &self.sample {
+            ensure!(std::fs::metadata(path)?.len() < 2_000_000, "测试录音过大");
+            let wav = sherpa_onnx::Wave::read(path.to_str().context("测试路径无效")?)
+                .context("测试录音不可用")?;
+            ensure!(
+                wav.sample_rate() == RATE as i32 && wav.samples().len() < RATE as usize * 16,
+                "请用短于 16 秒的 48 kHz 合成录音"
+            );
+            let mut frames = vec![0.; RATE as usize / 2];
+            frames.extend_from_slice(wav.samples());
+            frames.resize(frames.len() + RATE as usize * 22, 0.);
+            Some(frames)
+        } else {
+            None
+        };
+        let mut mic = if sample.is_none() {
+            Some(Capture::open(&self.device)?)
+        } else {
+            None
+        };
+        let heard = Arc::new(AtomicBool::new(false));
+        let seen = heard.clone();
+        let notify = emit.clone();
+        let events = live_call::follow(
+            client.clone(),
+            call.into(),
+            session.into(),
+            self.agent.choice.clone(),
+            self.agent.computer,
+            Arc::new(move |event| {
+                if event["event"] == "live.transcript.done" {
+                    seen.store(true, Ordering::Release);
+                }
+                notify(event)
+            }),
+        );
+        tokio::pin!(events);
+        let mut index = 0;
+        let mut clock = tokio::time::interval(Duration::from_millis(20));
+        let mut level = Instant::now();
+        let mut mic_started = false;
+        let mut output = false;
+        let mut transcribed = false;
+        emit(json!({"op":"mute","muted":muted}));
+        emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
+        loop {
+            tokio::select! {
+                biased;
+                change=mode.changed()=>{
+                    if change.is_err(){break}
+                    let action=*mode.borrow_and_update();
+                    match action{
+                        Mode::Stop|Mode::Hangup=>break,
+                        Mode::Mute|Mode::Listen=>{
+                            muted=action==Mode::Mute;
+                            emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
+                            emit(json!({"op":"mute","muted":muted}));
+                        }
+                        Mode::Quiet|Mode::Interrupt=>{
+                            emit(json!({"op":"rtc_quiet","id":self.id}));
+                            emit(json!({"op":"quiet","message":if action==Mode::Quiet{"已停止播放"}else{"已停播，正在取消任务"}}));
+                            if action==Mode::Interrupt{
+                                let (c,id,notify)=(client.clone(),call.to_owned(),emit.clone());
+                                tokio::spawn(async move{live_call::interrupt(&c,&id,&notify).await;});
+                            }
+                        }
+                        Mode::Release=>()
+                    }
+                },
+                completed=&mut events=>return completed,
+                event=self.events.recv()=>{
+                    let event=event.context("Desktop 音频通道已关闭")?;
+                    diagnostic(&event.state)?;
+                    output|=event.state=="output";
+                    transcribed|=event.state=="transcribed";
+                }
+                pcm=async{
+                    if let Some(m)=&mut mic{
+                        let pcm=timeout(Duration::from_secs(3),m.frames.recv()).await.context("设备未提供音频")?.context("麦克风已断开")?;
+                        ensure!(!m.failed.load(Ordering::Acquire),"输入设备中断，已停止发送");
+                        Ok::<_,anyhow::Error>(Some(pcm))
+                    }else{
+                        clock.tick().await;
+                        Ok(sample.as_ref().and_then(|v|v.get(index..index+FRAME)).map(|s|s.to_vec()))
+                    }
+                }=>{
+                    let Some(frame)=pcm? else{
+                        let text=if transcribed||heard.load(Ordering::Acquire){"收到转写"}else{"未收到转写"};
+                        let sound=if output{"收到有效播放音频"}else{"未检测到播放音量"};
+                        emit(json!({"op":"backend","message":format!("合成测试 · {text} · {sound}")}));
+                        break
+                    };
+                    index+=FRAME;
+                    if !mic_started{
+                        emit(json!({"op":"listening","rtc":true,"fixture":sample.is_some()}));
+                        mic_started=true
+                    }
+                    if !muted{
+                        if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":rms(&frame)}));level=Instant::now()}
+                        send_frame(emit,self.id,&frame);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

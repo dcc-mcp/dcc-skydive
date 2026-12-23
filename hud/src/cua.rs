@@ -77,6 +77,7 @@ pub enum Scope {
     Guide,
     Controls,
     Pointer,
+    Computer,
     Document,
 }
 impl Scope {
@@ -84,12 +85,12 @@ impl Scope {
         let (names, kind, tier): (&[&str], _, _) = match self {
             Self::Guide | Self::Document => return json!([]),
             Self::Controls => (&["click", "toggle", "set_text"], "semantic", "task_grant"),
-            Self::Pointer if cfg!(target_os = "macos") => (
+            Self::Pointer | Self::Computer if cfg!(target_os = "macos") => (
                 &["move", "click", "drag", "key_sequence"],
                 "raw_input",
                 "raw_input",
             ),
-            Self::Pointer => (
+            Self::Pointer | Self::Computer => (
                 &[
                     "click",
                     "right_click",
@@ -169,22 +170,29 @@ pub async fn windows() -> Result<Vec<Target>> {
 pub type Binding = (u32, u64);
 
 pub async fn matching_windows(exact: Option<Binding>) -> Result<Vec<Target>> {
+    discover(exact, exact.map(|v| v.0)).await
+}
+pub async fn for_process(pid: u32) -> Result<Vec<Target>> {
+    ensure!(pid != 0, "无效的启动进程");
+    discover(None, Some(pid)).await
+}
+async fn discover(exact: Option<Binding>, pid: Option<u32>) -> Result<Vec<Target>> {
     let mut list = command()?;
     list.args(["list", "--on-screen"]);
-    if let Some((pid, window)) = exact {
-        ensure!(pid > 0 && window > 0, "无效的应用绑定");
-        list.args([
-            "--pid",
-            &pid.to_string(),
-            "--window-id",
-            &window.to_string(),
-        ]);
+    if let Some(pid) = pid {
+        ensure!(pid > 0, "无效的目标进程");
+        list.args(["--pid", &pid.to_string()]);
+    }
+    if let Some((_, window)) = exact {
+        ensure!(window > 0, "无效的应用绑定");
+        list.args(["--window-id", &window.to_string()]);
     }
     let out = timeout(Duration::from_secs(12), list.output()).await??;
     ensure!(out.status.success(), "无法列出窗口，请检查 DCC-CUA");
     let mut items: Vec<Target> = serde_json::from_slice(&out.stdout)?;
     items.retain(|t| {
-        exact.is_none_or(|binding| binding == (t.pid, t.window_id))
+        pid.is_none_or(|p| t.pid == p)
+            && exact.is_none_or(|binding| binding == (t.pid, t.window_id))
             && t.pid != std::process::id()
             && t.window_id != 0
             && t.pid != 0
@@ -254,7 +262,25 @@ pub async fn launch(item: &Value) -> Result<()> {
         command()?.args(["launch", option, argument]).output(),
     )
     .await??;
-    verify_launch(out).await
+    verify_launch(out).await.map(|_| ())
+}
+pub async fn launch_for_task(item: &Value) -> Result<u32> {
+    #[cfg(windows)]
+    let (option, argument) = windows_launch(item)?;
+    #[cfg(target_os = "macos")]
+    let (option, argument) = (
+        "--bundle-id",
+        item["bundle_id"]
+            .as_str()
+            .filter(|v| !v.starts_with('-') && !v.is_empty())
+            .context("缺少应用标识")?,
+    );
+    let output = timeout(
+        Duration::from_secs(24),
+        command()?.args(["launch", option, argument]).output(),
+    )
+    .await??;
+    launch_receipt(&output)
 }
 
 #[cfg(windows)]
@@ -281,14 +307,17 @@ fn windows_launch(item: &Value) -> Result<(&str, &str)> {
     Ok((option, argument))
 }
 
-async fn verify_launch(out: std::process::Output) -> Result<()> {
+fn launch_receipt(out: &std::process::Output) -> Result<u32> {
     let reply: Value = serde_json::from_slice(&out.stdout)?;
     let receipt = &reply["structuredContent"];
     ensure!(
         out.status.success() && receipt["pid"].as_u64().is_some_and(|p| p > 0),
         "未收到可核实的启动回执，请检查应用，勿重复启动"
     );
-    let pid = receipt["pid"].as_u64().unwrap();
+    Ok(u32::try_from(receipt["pid"].as_u64().unwrap())?)
+}
+async fn verify_launch(out: std::process::Output) -> Result<u32> {
+    let pid = launch_receipt(&out)?;
     let check = timeout(
         Duration::from_secs(20),
         command()?
@@ -312,7 +341,7 @@ async fn verify_launch(out: std::process::Output) -> Result<()> {
                 && w["title"].as_str().is_some_and(|n| !n.is_empty()))),
         "已提交启动，尚未确认主窗口，请勿重复启动"
     );
-    Ok(())
+    Ok(pid)
 }
 
 pub struct Lease {
@@ -326,7 +355,7 @@ pub struct Lease {
 fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
     ensure!(wire["id"] == serial, "DCC-CUA 回执序号不匹配");
     let result = &wire["result"];
-    let v = if result["structuredContent"].is_object() {
+    let mut v = if result["structuredContent"].is_object() {
         result["structuredContent"].clone()
     } else {
         let text = result["content"]
@@ -340,6 +369,27 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
             .as_str()
             .or_else(|| v["message"].as_str())
             .unwrap_or("请求未获准");
+        if reason.contains("TargetOccluded") {
+            crate::timing::mark("target_occluded");
+            let details = v.pointer("/details").unwrap_or(&v);
+            let mut description = String::new();
+            if crate::timing::enabled() {
+                for path in [
+                    "/capture/reason",
+                    "/native_input_fence/hit_is_target_or_child",
+                    "/phase",
+                    "/input_sent",
+                ] {
+                    if let Some(value) = details
+                        .pointer(path)
+                        .filter(|v| v.is_boolean() || v.is_string())
+                    {
+                        description.push_str(&format!(" {value}"));
+                    }
+                }
+            }
+            bail!("窗口被遮挡，无法确认鼠标落点，已停止。请移开遮挡后再试。{description}");
+        }
         bail!(
             "DCC-CUA · {}",
             reason
@@ -350,6 +400,13 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
                 .take(190)
                 .collect::<String>()
         );
+    }
+    if let Some(img) = result["content"].as_array().and_then(|items| {
+        items
+            .iter()
+            .find(|b| b["type"] == "image" && b["mimeType"] == "image/png")
+    }) {
+        v["frame_png"] = img["data"].clone();
     }
     Ok(v)
 }
@@ -369,7 +426,7 @@ impl Lease {
             id: String::new(),
             serial: 0,
         };
-        let pixel = scope == Scope::Pointer;
+        let pixel = matches!(scope, Scope::Pointer | Scope::Computer);
         let mut methods = vec![
             "get_window_state",
             if pixel {
@@ -383,8 +440,15 @@ impl Lease {
         } else if scope != Scope::Guide {
             methods.push("execute_action")
         }
-        if scope == Scope::Pointer {
+        if pixel {
             methods.push("change_window_state")
+        }
+        if scope == Scope::Computer {
+            methods.extend([
+                "live_observation_start",
+                "live_observation_state",
+                "live_observation_stop",
+            ]);
         }
         let grant=lease.request("start_task",json!({
             "application_label":"DCC Buddy","surface":"window","target_process_id":lease.target.pid,
@@ -410,8 +474,14 @@ impl Lease {
         Ok(lease)
     }
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.scoped(method, params, false).await
+    }
+    pub async fn frame(&mut self) -> Result<Value> {
+        self.scoped("snapshot", json!({}), true).await
+    }
+    async fn scoped(&mut self, method: &str, params: Value, pixels: bool) -> Result<Value> {
         let mut args = json!({"task_id":self.id,"method":method,"params":params});
-        if matches!(method, "snapshot" | "execute_action") {
+        if !pixels && matches!(method, "snapshot" | "execute_action") {
             // The user sees the window directly. Keep host capture and native
             // guards, and skip transporting PNGs when only metadata is used.
             args["response_projection"] = json!("structured_only");

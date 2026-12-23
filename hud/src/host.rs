@@ -43,6 +43,11 @@ impl Choice {
     }
     pub fn run_options(&self) -> Value {
         let mut opts = json!({"permission_mode":"read-only"});
+        // Generic ACP model selection is acknowledged by the session options
+        // endpoint. CueMesh rejects model/effort in generic run options.
+        if crate::helium::selected(self) {
+            return opts;
+        }
         for (key, val) in [
             ("model", &self.model),
             ("effort", &self.effort),
@@ -64,6 +69,18 @@ pub struct Desktop {
     pub session: Option<String>,
     pub models: Vec<Model>,
     pub listen: bool,
+    #[serde(default, rename = "dccTarget")]
+    pub dcc_target: Option<DesktopTarget>,
+    #[serde(skip)]
+    pub window: Option<crate::cua::Binding>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopTarget {
+    app: String,
+    instance_id: String,
+    pid: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,6 +129,34 @@ fn local_models() -> Vec<Model> {
 }
 
 impl Desktop {
+    /// Resolve an *already selected* Desktop instance before starting voice.
+    /// An unbound Computer Use session never needs a host plugin or registry.
+    pub async fn scoped(mut self) -> Result<Self> {
+        if let Some(target) = &self.dcc_target {
+            ensure!(
+                !local_only() && self.session.is_some() && target.pid != 0,
+                "桌面实例需要已绑定的会话"
+            );
+            let client = Client::hosted_loopback(self.port)?;
+            let data = client.get("/api/v1/dcc/instances").await?;
+            ensure!(
+                crate::live_call::one_instance(&data, target.pid)? == serde_json::to_value(target)?,
+                "桌面实例已变化，未打开语音"
+            );
+            let windows = crate::cua::for_process(target.pid).await?;
+            let [window] = windows.as_slice() else {
+                bail!("桌面实例没有唯一的可见窗口，未打开语音");
+            };
+            self.window = Some((target.pid, window.window_id));
+        }
+        Ok(self)
+    }
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.port == other.port
+            && self.dcc_target == other.dcc_target
+            && self.window == other.window
+    }
     pub fn read() -> Result<Self> {
         use std::io::{BufRead, Read};
         let mut line = String::new();
@@ -162,9 +207,17 @@ impl Host {
         Ok(client)
     }
     pub async fn catalog(&self, chosen: &Choice) -> Result<Value> {
+        use crate::helium;
         let c = self.connect().await?;
         let id = checked_id(&chosen.agent)?;
-        let url = format!("/api/v1/agents/{id}/run-options");
+        let url = format!(
+            "/api/v1/agents/{}/run-options",
+            if helium::selected(chosen) {
+                "codex"
+            } else {
+                id
+            }
+        );
         let (r, o, agents) = tokio::try_join!(
             c.get::<Value>("/api/v1/runtimes"),
             c.get::<Value>(&url),
@@ -173,7 +226,7 @@ impl Host {
         let slots = r["runtimes"]
             .as_array()
             .context("缺少 CueMesh 运行器目录")?;
-        let runtimes: Vec<_> = slots
+        let mut runtimes: Vec<_> = slots
             .iter()
             .filter_map(|entry| {
                 let agent = checked_id(entry["agent_id"].as_str()?).ok()?;
@@ -181,6 +234,13 @@ impl Host {
                 Some(json!({"id":agent,"name":entry["name"],"provider":entry["provider"],"status":status}))
             })
             .collect();
+        runtimes.retain(|v| v["id"] != helium::AGENT);
+        runtimes.push(json!({"id":helium::AGENT,"name":"Antigravity · Gemini Helium","status":if helium::installed(){"ready"}else{"unavailable"}}));
+        if helium::selected(chosen) {
+            return Ok(json!({"op":"catalog","runtimes":runtimes,
+                "models":[{"value":helium::MODEL,"label":"Gemini Helium","provider":"Antigravity"}],
+                "efforts":helium::LEVELS,"tiers":[],"choice":chosen}));
+        }
         let mut models = vec![json!({"value":"","label":"使用运行器默认模型"})];
         if let Some(desktop) = &self.desktop
             && desktop.choice.agent == chosen.agent
@@ -271,7 +331,8 @@ async fn owned() -> Result<Client> {
     #[cfg(windows)]
     let exe = crate::cua::verified_exe(
         "cuemesh.exe",
-        "6d0b401a6b41d682026ef3d4b596f450055615cffe0ec788d28563cfa9c437ee",
+        option_env!("DCC_BUDDY_CUEMESH_SHA256")
+            .unwrap_or("6d0b401a6b41d682026ef3d4b596f450055615cffe0ec788d28563cfa9c437ee"),
     )?;
     #[cfg(windows)]
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本机应用目录")?)
@@ -279,7 +340,8 @@ async fn owned() -> Result<Client> {
     #[cfg(target_os = "macos")]
     let exe = crate::cua::verified_exe(
         "cuemesh",
-        "d5d08e60e80af3310185f7f550b42d0f8807ce2afb924bd9f38cdfc84bcd8a78",
+        option_env!("DCC_BUDDY_CUEMESH_SHA256")
+            .unwrap_or("d5d08e60e80af3310185f7f550b42d0f8807ce2afb924bd9f38cdfc84bcd8a78"),
     )?;
     #[cfg(target_os = "macos")]
     let home = PathBuf::from(std::env::var_os("HOME").context("找不到用户目录")?)
@@ -344,6 +406,29 @@ async fn owned() -> Result<Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_desktop_target_can_never_reuse_an_old_window() {
+        let make = |pid| {
+            serde_json::from_value::<Desktop>(json!({
+            "version":1, "port": 4500,"session":"test","choice":{"agent":"codex"},
+            "models":[], "listen":false, "dccTarget":{"app":"test","instanceId":"instance","pid":pid}
+        })).unwrap()
+        };
+        let first = make(10);
+        assert!(first.same_scope(&make(10)));
+        assert!(!first.same_scope(&make(12)));
+        let mut replaced = make(10);
+        replaced.window = Some((10, 42));
+        assert!(!first.same_scope(&replaced));
+        assert!(
+            serde_json::from_value::<Desktop>(json!({
+                "version":1,"port":4500,"choice":{"agent":"codex"},"models":[],"listen":false,
+                "window":[100,42]
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn discovery_does_not_create_or_retry_a_session_while_unavailable() {

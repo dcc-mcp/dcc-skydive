@@ -1,6 +1,6 @@
 [package]
 name = "dcc-buddy-voice"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -25,6 +25,7 @@ async-trait = "0.1"
 bytes = "1"
 anyhow = "1"
 global-hotkey = "=0.11.0"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [build-dependencies]
 winresource = "0.1"

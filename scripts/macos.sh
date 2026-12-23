@@ -23,7 +23,12 @@ model=sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-
 fetch "$github/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" 14919f03b74d9001fc8f2689c2ab1ea42c436db269e8c809144492f41612bfff
 fetch "$github/dcc-mcp/dcc-cua/releases/download/v1.35.0/dcc-cua-1.35.0-aarch64-apple-darwin.tar.gz" 80179c3a07a82b5a0d156eb48bf1f4807ee219f6f11f68bd07550f0089960777
 fetch "$github/dcc-mcp/dcc-mcp-cli/releases/download/v0.23.4/dccmcp-0.23.4-macos-universal2.zip" c1f65c10732577b36855e4dcc205583e7f623c73a5d4b4b123ff713ea2396ab1
-fetch "$github/dcc-mcp/cuemesh/releases/download/v0.14.1/cuemesh-v0.14.1-macos-aarch64.tar.gz" 27988773685e1f6ac7d63726b5491cd94c7d33698eda658bc31e92a60f09ba28
+test "$(git -C .work/cuemesh-source rev-parse HEAD)" = fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+cargo build --manifest-path .work/cuemesh-source/Cargo.toml --target-dir "$PWD/.work/cuemesh-target" --locked --release --bin cuemesh
+mesh="$PWD/.work/cuemesh-target/release/cuemesh"
+codesign --force -s - "$mesh"
+export DCC_BUDDY_CUEMESH_SHA256
+DCC_BUDDY_CUEMESH_SHA256=$(shasum -a 256 "$mesh" | cut -d' ' -f1)
 npm ci --prefix hud/web --no-audit --no-fund
 npm run build --prefix hud/web
 # The upstream CLI is universal. Only the ARM slice is needed by this bundle.
@@ -51,7 +56,7 @@ cp -L "$SHERPA_ONNX_LIB_DIR/"*.dylib "$bin/"
 cp notices/*.txt hud/assets/selector.js.LEGAL.txt "$resources/notices/"
 cp README.md LICENSE "$resources/"
 tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/dcc-cua-1.35.0-aarch64-apple-darwin.tar.gz" -C "$helpers" dcc-cua libdcc_cua_sdk.dylib
-tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/cuemesh-v0.14.1-macos-aarch64.tar.gz" -C "$bin" cuemesh
+cp "$mesh" "$bin/cuemesh"
 cp "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64" "$bin/dccmcp"
 tar -xjf "$SHERPA_ONNX_ARCHIVE_DIR/$model.tar.bz2" -C "$SHERPA_ONNX_ARCHIVE_DIR"
 cp "$SHERPA_ONNX_ARCHIVE_DIR/$model/"{tokens.txt,encoder.int8.onnx,decoder.onnx,joiner.int8.onnx} "$resources/model/"

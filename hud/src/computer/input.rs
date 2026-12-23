@@ -1,0 +1,268 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+// The wire format has no paths, scripts, application identifiers, handles,
+// authorization flags or auto-approval commands. All coordinates use one frame.
+#[derive(Deserialize, Debug)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Step {
+    Click {
+        point: [u16; 2],
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    DoubleClick {
+        point: [u16; 2],
+    },
+    RightClick {
+        point: [u16; 2],
+    },
+    Drag {
+        from: [u16; 2],
+        to: [u16; 2],
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    Scroll {
+        point: [u16; 2],
+        lines: i16,
+    },
+    Press {
+        keys: String,
+    },
+    Type {
+        text: String,
+    },
+    Wait,
+    Done {
+        evidence: String,
+    },
+    Ask {
+        question: String,
+    },
+}
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Next {
+    #[serde(default)]
+    pub requested_app: Option<String>,
+    pub purpose: String,
+    pub risk: Risk,
+    pub step: Step,
+}
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Risk {
+    Routine,
+    Review,
+    Blocked,
+}
+
+fn modifier_keys(words: &[String]) -> Result<Vec<String>> {
+    if words.is_empty() {
+        return Ok(vec![]);
+    }
+    ensure!(
+        !cfg!(target_os = "macos")
+            && words.len() <= 3
+            && words.iter().all(|item| matches!(
+                item.to_ascii_lowercase().as_str(),
+                "shift" | "alt" | "ctrl" | "control"
+            )),
+        "不支持这组修饰键"
+    );
+    crate::shortcut::modifiers(&words.join(" ")).context("无效修饰键")
+}
+
+fn pixel(n: u16, len: u32) -> Result<u32> {
+    ensure!(n < 1000 && len >= 2, "模型返回越界位置，已拒绝");
+    Ok(((n as u64 * len as u64 + 500) / 1000).min(u64::from(len - 1)) as u32)
+}
+
+impl Next {
+    pub fn routine(&self) -> bool {
+        matches!(self.risk, Risk::Routine)
+            && !self.purpose.trim().is_empty()
+            && self.purpose.chars().count() <= 140
+            && ![
+                "终端",
+                "脚本",
+                "命令行",
+                "凭据",
+                "密码",
+                "删除",
+                "付款",
+                "支付",
+                "购买",
+                "发送邮件",
+                "发布",
+                "上传",
+                "下载",
+                "安装",
+                "设置权限",
+                "授权登录",
+                "shell",
+                "terminal",
+                "command line",
+                "script",
+                "password",
+                "buy ",
+                "purchase",
+                "payment",
+                "delete",
+                "publish",
+                "credential",
+                "sign in",
+                "execute code",
+                "install ",
+            ]
+            .iter()
+            .any(|k| self.purpose.to_lowercase().contains(k))
+    }
+}
+impl Step {
+    pub fn input(&self, [w, h]: [u32; 2], goal: &str) -> Result<Value> {
+        let pt =
+            |p: &[u16; 2]| -> Result<Value> { Ok(json!({"x":pixel(p[0],w)?,"y":pixel(p[1],h)?})) };
+        let mut a = match self {
+            Self::Click { point, modifiers } => {
+                let mut body = pt(point)?;
+                body["action"] = json!("click");
+                body["button"] = json!("left");
+                if !modifiers.is_empty() {
+                    body["modifiers"] = json!(modifier_keys(modifiers)?)
+                }
+                body
+            }
+            Self::DoubleClick { point } | Self::RightClick { point } => {
+                ensure!(cfg!(windows), "此平台当前不能验证该鼠标操作");
+                let mut body = pt(point)?;
+                let right = matches!(self, Self::RightClick { .. });
+                body["action"] = json!(if right { "right_click" } else { "double_click" });
+                body["button"] = json!(if right { "right" } else { "left" });
+                body
+            }
+            Self::Drag {
+                from,
+                to,
+                button,
+                modifiers,
+            } => {
+                let button = button.as_deref().unwrap_or("left");
+                ensure!(
+                    matches!(button, "left" | "middle" | "right") && from != to,
+                    "无效拖动"
+                );
+                let mut a = json!({"action":"drag","button":button,"path":[pt(from)?,pt(to)?],"duration_ms":380});
+                if !modifiers.is_empty() {
+                    a["modifiers"] = json!(modifier_keys(modifiers)?);
+                }
+                a
+            }
+            Self::Scroll { point, lines } => {
+                ensure!(
+                    cfg!(windows) && (-12..=12).contains(lines) && *lines != 0,
+                    "请缩小滚动范围"
+                );
+                let mut body = pt(point)?;
+                body["action"] = json!("scroll");
+                body["scroll_y"] = json!(lines);
+                body["scroll_by"] = json!("line");
+                body
+            }
+            Self::Press { keys } => {
+                let chord = crate::shortcut::chord(keys).context("无法在当前窗口执行这个快捷键")?;
+                let main = chord.last().context("缺少按键")?;
+                let ctrl = chord
+                    .iter()
+                    .any(|k| k.to_lowercase().contains("ctrl") || k == "Cmd");
+                ensure!(
+                    !chord.iter().any(|k| k.ends_with("Win")
+                        || matches!(k.as_str(), "Delete" | "PrintScreen" | "Escape"))
+                        && !(ctrl
+                            && matches!(
+                                main.as_str(),
+                                "O" | "N" | "S" | "P" | "W" | "Q" | "X" | "V" | "L" | "R"
+                            )),
+                    "此键可能离开窗口或产生不可逆操作，请手动确认"
+                );
+                if cfg!(target_os = "macos") {
+                    json!({"action":"key_sequence","keys":[chord.join("+")]})
+                } else {
+                    json!({"action":if chord.len()==1{"keypress"}else{"keyboard_shortcut"},"keys":chord})
+                }
+            }
+            Self::Type { text } => {
+                let numeric = text.len() <= 48
+                    && text
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || " -+.,".contains(c));
+                ensure!(
+                    cfg!(windows)
+                        && (numeric || goal.contains(text))
+                        && !text.trim().is_empty()
+                        && text.len() <= 512
+                        && text
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || " .,-_+".contains(c)),
+                    "仅允许输入目标原文或普通数字，不输入代码"
+                );
+                json!({"action":"type","text":text})
+            }
+            _ => bail!("该步骤不能转为键鼠动作"),
+        };
+        a["input_kind"] = json!("raw_input");
+        a["delivery_mode"] = json!("foreground");
+        a["intent"] = json!("DCC Buddy user-delegated visual action in an exact window");
+        Ok(a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coordinate_mapping_is_relative_to_captured_window() {
+        let a = Step::Click {
+            point: [500, 250],
+            modifiers: vec![],
+        }
+        .input([3840, 2088], "")
+        .unwrap();
+        assert_eq!(a["x"], 1920);
+        assert_eq!(a["y"], 522);
+        assert!(pixel(1000, 800).is_err());
+        assert!(
+            serde_json::from_str::<Step>(r#"{"action":"click","point":[1,2],"pid":11}"#).is_err()
+        );
+    }
+    #[test]
+    fn reject_commands_even_from_a_model() {
+        for keys in ["Win+R", "Ctrl+V", "Alt+F4", "Ctrl+S", "Shift+Delete"] {
+            assert!(
+                Step::Press { keys: keys.into() }
+                    .input([100, 100], "")
+                    .is_err(),
+                "{keys}"
+            );
+        }
+        assert!(
+            Step::Type {
+                text: "run()".into()
+            }
+            .input([100, 100], "run()")
+            .is_err()
+        );
+        assert!(
+            Step::Type {
+                text: "unrequested".into()
+            }
+            .input([100, 100], "")
+            .is_err()
+        );
+        assert!(serde_json::from_str::<Step>(r#"{"action":"script","text":"x"}"#).is_err());
+    }
+}

@@ -1,5 +1,10 @@
 import { createRoot } from 'react-dom/client'
 import { AgentModelSelector } from './AgentModelSelector'
+import { playUiSound } from './desktop/uiSounds'
+import { handleVoicePeer } from './voicePeer'
+
+window.playBuddySound = playUiSound
+window.buddyPeer = handleVoicePeer
 
 const root = createRoot(document.getElementById("models")!)
 window.renderModels = (catalog, onChange) => {

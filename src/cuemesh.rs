@@ -291,6 +291,69 @@ impl Client {
         })
     }
 
+    pub async fn attach_view(&self, session: &str, jpeg: &str) -> Result<String, Error> {
+        if !self.is_loopback() || jpeg.is_empty() || jpeg.len() > 1_398_104 {
+            return Err(Error::InvalidEndpoint("invalid scoped frame".into()));
+        }
+        let path = session_path(checked_id(session)?, "/images");
+        let receipt = self
+            .request(
+                "POST",
+                &path,
+                Some(json!({"name":"window.jpg","mime_type":"image/jpeg","data":jpeg})),
+            )
+            .await?;
+        Ok(checked_id(
+            receipt["id"]
+                .as_str()
+                .ok_or_else(|| Error::InvalidResponse {
+                    path,
+                    detail: "missing image id".into(),
+                })?,
+        )?
+        .to_owned())
+    }
+    /// Host-owned ACP settings apply to one conversation only.
+    pub async fn set_acp_option(
+        &self,
+        session: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Value, Error> {
+        let id = checked_id(session)?;
+        self.request(
+            "PUT",
+            &format!("/api/v1/sessions/{id}/acp-options"),
+            Some(json!({
+                "configId":checked_id(key)?,"value":checked_id(value)?
+            })),
+        )
+        .await
+    }
+
+    pub async fn register_runtime(&self, spec: Value) -> Result<Value, Error> {
+        if !self.is_loopback() {
+            return Err(Error::CrossOriginPath);
+        }
+        self.request("POST", "/api/v1/custom-runtimes", Some(spec))
+            .await
+    }
+    pub async fn acp(
+        &self,
+        agent: &str,
+        method: &str,
+        id: &str,
+        params: Value,
+    ) -> Result<Value, Error> {
+        if !self.is_loopback() {
+            return Err(Error::CrossOriginPath);
+        }
+        let agent = checked_id(agent)?;
+        let body = json!({"id":checked_id(id)?,"method":method,"params":params,"timeout_ms":65000});
+        self.request("POST", &format!("/api/v1/agents/{agent}/acp"), Some(body))
+            .await
+    }
+
     /// Stream bounded live event history on this client's authenticated origin.
     pub async fn live_events(&self, call: &str, after: u64) -> Result<reqwest::Response, Error> {
         let path = format!("/api/v1/live/sessions/{}/events", checked_id(call)?);
@@ -388,10 +451,14 @@ impl Client {
         let mut req = match method {
             "GET" => self.http.get(url),
             "POST" => self.http.post(url),
+            "PUT" => self.http.put(url),
             "DELETE" => self.http.delete(url),
             _ => unreachable!("unsupported method"),
         }
         .header("Accept", "application/json");
+        if path.ends_with("/acp") || path.ends_with("/acp-options") {
+            req = req.timeout(Duration::from_secs(72));
+        }
         if method == "POST" && matches!(path, "/api/v1/live/sessions" | "/api/v1/live/dcc-sessions")
         {
             // A provider can spend 20 s attaching the runtime and another 25 s
@@ -427,6 +494,20 @@ impl Client {
         })?;
         if !status.is_success() {
             let parsed = serde_json::from_str::<Value>(&raw).unwrap_or_default();
+            if status.as_u16() == 412
+                && path.starts_with("/api/v1/live/")
+                && (parsed["code"] == "codex_outdated"
+                    || parsed["error"]["code"] == "codex_outdated"
+                    || parsed["error"] == "codex_outdated")
+            {
+                return Err(Error::Request {
+                    method,
+                    path: path.to_string(),
+                    detail:
+                        "当前 CueMesh 找到的 Codex CLI 过旧，请更新到 0.145.0 或更高版本并重启服务"
+                            .into(),
+                });
+            }
             let code = parsed["code"]
                 .as_str()
                 .or_else(|| parsed["error"]["code"].as_str())
