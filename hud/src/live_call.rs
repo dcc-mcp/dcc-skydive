@@ -368,6 +368,83 @@ async fn follow(client: Client, id: String, emit: Emit) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Explicit, local acceptance only. Feed a harmless synthetic utterance into
+    // the actual provider. No microphone, speaker or desktop is accessed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires an explicitly configured realtime provider and a synthetic speech fixture"]
+    async fn configured_service_media() {
+        let path = std::env::var("DCC_BUDDY_RTC_TEST_WAV").unwrap();
+        assert!(std::env::var_os("CUEMESH_TOKEN").is_some());
+        let mut conversation = Conversation::default();
+        conversation.choose(crate::host::Choice::initial());
+        let emit: Emit = Arc::new(|_| {});
+        let (client, session, _) = conversation.attach(None, &emit).await.unwrap();
+        let mut peer = Peer::new().await.unwrap();
+        let offer = peer.offer().await.unwrap();
+        let started = Instant::now();
+        let answer=client.negotiate(json!({"sessionId":session,"sdp":offer,"permissionMode":"read-only","source":"dcc-buddy"})).await.unwrap();
+        let id = answer["callId"].as_str().unwrap();
+        let result = async {
+            let sdp = validate_answer(&answer, &session, &None, id)?;
+            eprintln!(
+                "received answer after {:?}, UDP candidates {}, TCP candidates {}",
+                started.elapsed(),
+                sdp.lines()
+                    .filter(|l| l.starts_with("a=candidate:") && l.to_lowercase().contains(" udp "))
+                    .count(),
+                sdp.lines()
+                    .filter(|l| l.starts_with("a=candidate:") && l.to_lowercase().contains(" tcp "))
+                    .count()
+            );
+            peer.answer(sdp).await?;
+            eprintln!("peer connected after {:?}", started.elapsed());
+            let wav = sherpa_onnx::Wave::read(&path).context("test WAV unavailable")?;
+            ensure!(
+                wav.sample_rate() == 48000 && wav.samples().len() < 48000 * 10,
+                "expected short 48 kHz mono WAV"
+            );
+            let mut frames = vec![0.; 24000];
+            frames.extend_from_slice(wav.samples());
+            let end = frames.len();
+            frames.resize(end + 48000 * 20, 0.);
+            let mut timer = tokio::time::interval(Duration::from_millis(20));
+            let mut first = None;
+            for (i, frame) in frames.as_chunks::<960>().0.iter().enumerate() {
+                timer.tick().await;
+                peer.send(frame).await?;
+                while let Ok(pcm) = peer.audio.try_recv() {
+                    if i * 960 > end && rms(&pcm) > 0.006 {
+                        first.get_or_insert((i * 960 - end) / 48);
+                    }
+                }
+                while let Ok(event) = peer.data.try_recv() {
+                    let Ok(data) = serde_json::from_str::<Value>(&event) else {
+                        continue;
+                    };
+                    if data["type"] == "conversation.item.input_audio_transcription.completed" {
+                        eprintln!("final user transcription received");
+                    }
+                }
+                if first.is_some() {
+                    break;
+                }
+            }
+            ensure!(first.is_some(), "no audible response after speech");
+            eprintln!("utterance end to first decoded response {:?} ms", first);
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        let interrupt = client.end_call(id, true).await;
+        let closed = client.end_call(id, false).await;
+        peer.close().await;
+        eprintln!(
+            "interrupt acknowledged {}, hangup acknowledged {}",
+            interrupt.is_ok(),
+            closed.is_ok()
+        );
+        result.unwrap();
+        assert!(interrupt.is_ok() && closed.is_ok());
+    }
     #[test]
     fn wrong_target_never_downgrades() {
         let one = json!({"instances":[{"id":"desk","app":"blender","host_pid":72,"instance_type":"gui"}]});

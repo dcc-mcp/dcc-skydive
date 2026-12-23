@@ -341,6 +341,7 @@ window.receive=e=>{
  case 'backend':log(msg,'note');break
  case 'agent':bound=false;pending();$('route').textContent=e.pid?'CueMesh · DCC 进程 '+e.pid:'CueMesh · 未绑定应用';settings(false);break
  case 'session':$('session').textContent='会话 '+e.id;break
+ case 'new_session':$('timeline').replaceChildren();$('session').textContent='';partial=null;break
  case 'live':live(e);return
  }
  refreshButtons()

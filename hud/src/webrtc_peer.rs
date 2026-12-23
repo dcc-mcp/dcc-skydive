@@ -1,132 +1,215 @@
-//! Media transport only. CueMesh owns signaling, session identity and execution.
+//! Opus over Rust WebRTC. Only CueMesh negotiates upstream provider sessions.
+//! Audio and data channels are bounded and no trace contains SDP, addresses or PCM.
 use anyhow::{Context, Result, ensure};
-use std::{sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time::timeout};
-use webrtc::{
-    api::{
-        APIBuilder,
-        interceptor_registry::register_default_interceptors,
-        media_engine::{MIME_TYPE_OPUS, MediaEngine},
-        setting_engine::SettingEngine,
-    },
-    data_channel::RTCDataChannel,
-    interceptor::registry::Registry,
+use rtc::{
+    crypto::{self, SignatureScheme},
     media::Sample,
+    media_stream::MediaStreamTrack,
     peer_connection::{
-        RTCPeerConnection, peer_connection_state::RTCPeerConnectionState as State,
-        sdp::session_description::RTCSessionDescription,
+        certificate::{CertificateParams, RTCCertificate},
+        configuration::{
+            RTCConfigurationBuilder,
+            media_engine::{MIME_TYPE_OPUS, MediaEngine},
+        },
+        state::RTCPeerConnectionState as State,
     },
-    rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
-    track::track_local::track_local_static_sample::TrackLocalStaticSample,
+    rtp_transceiver::rtp_sender::{
+        RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    },
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{Notify, mpsc, watch},
+    time::timeout,
+};
+use webrtc::{
+    data_channel::{DataChannel, DataChannelEvent},
+    media_stream::{
+        track_local::static_sample::TrackLocalStaticSample,
+        track_remote::{TrackRemote, TrackRemoteEvent},
+    },
+    peer_connection::{
+        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
+        RTCSessionDescription,
+    },
 };
 
 pub const FRAME: usize = 960;
 pub const RATE: u32 = 48000;
+struct Events {
+    done: Arc<Notify>,
+    state: watch::Sender<State>,
+    audio: mpsc::Sender<Vec<f32>>,
+}
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Events {
+    async fn on_ice_gathering_state_change(&self, status: RTCIceGatheringState) {
+        if status == RTCIceGatheringState::Complete {
+            self.done.notify_one()
+        }
+    }
+    async fn on_connection_state_change(&self, state: State) {
+        self.state.send_replace(state);
+    }
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let audio = self.audio.clone();
+        tokio::spawn(async move {
+            let Ok(mut decoder) = opus::Decoder::new(RATE, opus::Channels::Mono) else {
+                return;
+            };
+            let mut last: Option<u16> = None;
+            let mut pcm = [0f32; 5760];
+            while let Some(event) = track.poll().await {
+                let TrackRemoteEvent::OnRtpPacket(packet) = event else {
+                    continue;
+                };
+                if packet.payload.is_empty() {
+                    continue;
+                }
+                let seq = packet.header.sequence_number;
+                if let Some(prev) = last {
+                    let delta = seq.wrapping_sub(prev);
+                    if delta == 0 || delta > 32768 {
+                        continue;
+                    }
+                    if delta == 2
+                        && let Ok(n) =
+                            decoder.decode_float(&packet.payload, &mut pcm[..FRAME], true)
+                    {
+                        let _ = audio.try_send(pcm[..n].to_vec());
+                    }
+                }
+                last = Some(seq);
+                if let Ok(n) = decoder.decode_float(&packet.payload, &mut pcm, false) {
+                    if audio.is_closed() {
+                        break;
+                    }
+                    let _ = audio.try_send(pcm[..n].to_vec());
+                }
+            }
+        });
+    }
+}
 pub struct Peer {
-    pc: Arc<RTCPeerConnection>,
+    pc: Arc<dyn PeerConnection>,
+    state: watch::Receiver<State>,
+    done: Arc<Notify>,
     mic: Arc<TrackLocalStaticSample>,
-    events: Arc<RTCDataChannel>,
+    ssrc: u32,
+    events: Arc<dyn DataChannel>,
+    reader: tokio::task::JoinHandle<()>,
     encoder: opus::Encoder,
     pub audio: mpsc::Receiver<Vec<f32>>,
     pub data: mpsc::Receiver<String>,
 }
-
 impl Peer {
     pub async fn new() -> Result<Self> {
-        // No video track or desktop capture. Never negotiate a codec we cannot decode.
+        Self::bind("0.0.0.0:0").await
+    }
+
+    async fn bind(address: &str) -> Result<Self> {
         let mut media = MediaEngine::default();
-        let codec = RTCRtpCodecCapability {
+        media.register_default_codecs()?;
+        let crypto = crypto::default_provider()?;
+        let certificate = RTCCertificate::generate(
+            crypto.crypto(),
+            SignatureScheme::EcdsaP256Sha256,
+            CertificateParams::new(vec!["localhost".into()])?,
+        )?;
+        let mut config = RTCConfigurationBuilder::new().with_certificates(vec![certificate]);
+        if address != "127.0.0.1:0"
+            && let Ok(url) = std::env::var("DCC_BUDDY_TURN_URL")
+        {
+            use rtc::peer_connection::transport::RTCIceServer;
+            ensure!(
+                (url.starts_with("turn:") || url.starts_with("turns:"))
+                    && !url.contains(['@', ' ', '\n', '\r']),
+                "TURN 地址不正确"
+            );
+            config = config.with_ice_servers(vec![RTCIceServer {
+                urls: vec![url],
+                username: std::env::var("DCC_BUDDY_TURN_USER").context("未配置 TURN 用户")?,
+                credential: std::env::var("DCC_BUDDY_TURN_CREDENTIAL")
+                    .context("未配置 TURN 凭据")?,
+            }]);
+        }
+        let conf = config.build();
+        let (tx, audio) = mpsc::channel(8);
+        let (con, state) = watch::channel(State::New);
+        let done = Arc::new(Notify::new());
+        let pc: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media)
+                .with_configuration(conf)
+                .with_handler(Arc::new(Events {
+                    done: done.clone(),
+                    state: con,
+                    audio: tx,
+                }))
+                .with_udp_addrs(vec![address.to_string()])
+                .with_tcp_addrs(vec![address.to_string()])
+                .build()
+                .await?,
+        );
+        let codec = RTCRtpCodec {
             mime_type: MIME_TYPE_OPUS.into(),
             clock_rate: RATE,
             channels: 2,
             sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
-            ..Default::default()
+            rtcp_feedback: vec![],
         };
-        media.register_codec(
-            RTCRtpCodecParameters {
-                capability: codec.clone(),
-                payload_type: 111,
-                ..Default::default()
-            },
-            RTPCodecType::Audio,
-        )?;
-        let registry = register_default_interceptors(Registry::new(), &mut media)?;
-        let mut settings = SettingEngine::default();
-        settings.set_include_loopback_candidate(cfg!(test));
-        let api = APIBuilder::new()
-            .with_media_engine(media)
-            .with_setting_engine(settings)
-            .with_interceptor_registry(registry)
-            .build();
-        let pc = Arc::new(api.new_peer_connection(Default::default()).await?);
-        let mic = Arc::new(TrackLocalStaticSample::new(
-            codec,
-            "voice".into(),
+        let ssrc = uuid::Uuid::new_v4().as_fields().0.max(1);
+        let stream = MediaStreamTrack::new(
             "dcc-buddy".into(),
-        ));
-        let sender = pc.add_track(mic.clone()).await?;
-        tokio::spawn(async move {
-            let mut buf = [0; 1500];
-            while sender.read(&mut buf).await.is_ok() {}
-        });
-        let (tx, audio) = mpsc::channel(8);
-        pc.on_track(Box::new(move |track, _, _| {
-            let tx = tx.clone();
-            Box::pin(async move {
-                let Ok(mut decoder) = opus::Decoder::new(RATE, opus::Channels::Mono) else {
-                    return;
-                };
-                let mut pcm = [0f32; 5760];
-                let mut last: Option<u16> = None;
-                while let Ok((packet, _)) = track.read_rtp().await {
-                    let seq = packet.header.sequence_number;
-                    if let Some(prev) = last {
-                        let delta = seq.wrapping_sub(prev);
-                        if delta == 0 || delta > 32768 {
-                            continue;
-                        }
-                        if delta == 2
-                            && let Ok(len) =
-                                decoder.decode_float(&packet.payload, &mut pcm[..FRAME], true)
-                        {
-                            let _ = tx.try_send(pcm[..len].to_vec());
-                        }
-                    }
-                    last = Some(seq);
-                    if let Ok(len) = decoder.decode_float(&packet.payload, &mut pcm, false) {
-                        if tx.is_closed() {
-                            break;
-                        }
-                        let _ = tx.try_send(pcm[..len].to_vec());
-                    }
-                }
-            })
-        }));
+            "voice".into(),
+            "Microphone".into(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec,
+                ..Default::default()
+            }],
+        );
+        let mic = Arc::new(TrackLocalStaticSample::new(Instant::now(), stream)?);
+        pc.add_track(mic.clone()).await?;
         let events = pc.create_data_channel("oai-events", None).await?;
-        let (evt, data) = mpsc::channel(128);
-        events.on_message(Box::new(move |msg| {
-            if msg.is_string
-                && msg.data.len() <= 65536
-                && let Ok(text) = std::str::from_utf8(&msg.data)
-            {
-                let _ = evt.try_send(text.to_owned());
+        let (sender, data) = mpsc::channel(128);
+        let channel = events.clone();
+        let reader = tokio::spawn(async move {
+            while let Some(event) = channel.poll().await {
+                match event {
+                    DataChannelEvent::OnMessage(msg) if msg.data.len() <= 65536 => {
+                        if let Ok(text) = std::str::from_utf8(&msg.data) {
+                            let _ = sender.try_send(text.to_owned());
+                        }
+                    }
+                    DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
+                    _ => (),
+                }
             }
-            Box::pin(async {})
-        }));
+        });
         Ok(Self {
             pc,
+            state,
+            done,
             mic,
+            ssrc,
             events,
+            reader,
+            encoder: opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?,
             audio,
             data,
-            encoder: opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?,
         })
     }
-
     async fn gather(&self, desc: RTCSessionDescription) -> Result<String> {
-        let mut done = self.pc.gathering_complete_promise().await;
         self.pc.set_local_description(desc).await?;
-        timeout(Duration::from_secs(6), done.recv())
+        timeout(Duration::from_secs(6), self.done.notified())
             .await
             .context("ICE gathering timed out")?;
         let sdp = self
@@ -143,30 +226,42 @@ impl Peer {
         );
         Ok(sdp)
     }
-
     pub async fn offer(&self) -> Result<String> {
         self.gather(self.pc.create_offer(None).await?).await
     }
-    pub async fn answer(&self, sdp: String) -> Result<()> {
+    pub async fn answer(&mut self, sdp: String) -> Result<()> {
         self.pc
             .set_remote_description(RTCSessionDescription::answer(sdp)?)
             .await?;
-        timeout(Duration::from_secs(15), async {
-            loop {
-                match self.pc.connection_state() {
-                    State::Connected => return Ok(()),
-                    State::Failed | State::Closed => anyhow::bail!("RTC connection failed"),
-                    _ => tokio::time::sleep(Duration::from_millis(15)).await,
+        let result = timeout(
+            Duration::from_secs(22),
+            self.state
+                .wait_for(|s| matches!(s, State::Connected | State::Closed | State::Failed)),
+        )
+        .await;
+        if result.is_err() {
+            use rtc::statistics::{StatsSelector, report::RTCStatsReportEntry};
+            let stats = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
+            let (mut pairs, mut sent, mut replies, mut selected) = (0, 0_u64, 0_u64, 0);
+            for item in stats.iter() {
+                if let RTCStatsReportEntry::IceCandidatePair(pair) = item {
+                    pairs += 1;
+                    sent += pair.requests_sent;
+                    replies += pair.responses_received;
+                    selected += usize::from(pair.nominated);
                 }
             }
-        })
-        .await
-        .context("RTC handshake timed out")?
+            anyhow::bail!(
+                "RTC 未接通 · {pairs} 条候选路径，{sent} 次检查，{replies} 次应答，选中 {selected} 条。仍可使用本地语音。"
+            )
+        }
+        let connected = result??;
+        ensure!(*connected == State::Connected, "WebRTC 连接失败");
+        Ok(())
     }
-
     pub fn disconnected(&self) -> bool {
         matches!(
-            self.pc.connection_state(),
+            *self.state.borrow(),
             State::Disconnected | State::Closed | State::Failed
         )
     }
@@ -175,15 +270,17 @@ impl Peer {
             pcm.len() == FRAME,
             "One frame must contain 20 ms of mono audio"
         );
-        let mut buf = [0u8; 1500];
-        let n = self.encoder.encode_float(pcm, &mut buf)?;
-        self.mic
-            .write_sample(&Sample {
-                data: bytes::Bytes::copy_from_slice(&buf[..n]),
-                duration: Duration::from_millis(20),
-                ..Default::default()
-            })
-            .await?;
+        let mut payload = [0u8; 1500];
+        let n = self.encoder.encode_float(pcm, &mut payload)?;
+        let sample = Sample {
+            data: bytes::Bytes::copy_from_slice(&payload[..n]),
+            timestamp: Instant::now(),
+            duration: Duration::from_millis(20),
+            packet_timestamp: 0,
+            prev_dropped_packets: 0,
+            prev_padding_packets: 0,
+        };
+        self.mic.write_sample(self.ssrc, 111, &sample, &[]).await?;
         Ok(())
     }
     pub async fn cancel_audio(&self) -> Result<()> {
@@ -193,17 +290,17 @@ impl Peer {
         Ok(())
     }
     pub async fn close(&self) {
+        self.reader.abort();
         let _ = self.pc.close().await;
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_two_way_opus_between_two_rust_peers() -> Result<()> {
-        let mut a = Peer::new().await?;
-        let mut b = Peer::new().await?;
+        let mut a = Peer::bind("127.0.0.1:0").await?;
+        let mut b = Peer::bind("127.0.0.1:0").await?;
         let offer = a.offer().await?;
         assert!(!offer.contains("m=video"));
         b.pc.set_remote_description(RTCSessionDescription::offer(offer)?)

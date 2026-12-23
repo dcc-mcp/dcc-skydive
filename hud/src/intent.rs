@@ -7,12 +7,14 @@ pub enum Intent {
     Clear,
     List,
     Grid,
+    Zoom(u8),
     Locate(String),
     Act(Action),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    Batch(Vec<Action>),
     Click(String),
     Toggle(String),
     Fill(String, String),
@@ -20,16 +22,18 @@ pub enum Action {
     Keys(Vec<String>),
     Sequence(Vec<String>),
     Hold(Vec<String>, u32),
-    ModifiedPoint(Vec<String>, u8),
+    Modified(Vec<String>, Box<Action>),
     Document(crate::actions::Operation),
     Scroll(i32),
+    Horizontal(i32),
     Point(&'static str, u8),
-    Drag(u8, u8),
+    Drag(u8, u8, &'static str),
 }
 
 impl Action {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Batch(_) => "batch",
             Self::Click(_) => "click",
             Self::Toggle(_) => "toggle",
             Self::Fill(..) => "set_text",
@@ -37,13 +41,16 @@ impl Action {
             Self::Document(_) => "document",
             Self::Sequence(_) => "key_sequence",
             Self::Hold(..) => "keypress",
-            Self::ModifiedPoint(..) => "click",
+            Self::Modified(_, action) => action.name(),
             Self::Keys(keys) if keys.len() > 1 => "keyboard_shortcut",
             Self::Keys(_) => "keypress",
-            Self::Scroll(_) => "scroll",
+            Self::Scroll(_) | Self::Horizontal(_) => "scroll",
             Self::Point(action, _) => action,
             Self::Drag(..) => "drag",
         }
+    }
+    pub fn semantic(&self) -> bool {
+        self.label().is_some() || matches!(self, Self::Batch(_))
     }
     pub fn label(&self) -> Option<&str> {
         match self {
@@ -62,6 +69,55 @@ pub fn normalize(s: &str) -> String {
 
 fn cell(raw: &str) -> Option<u8> {
     let raw = raw.trim().trim_end_matches(['号', '格']);
+    if raw.is_ascii() && raw.chars().any(char::is_alphabetic) {
+        let english = raw.to_lowercase().replace('-', " ");
+        let mut words = english.split_whitespace();
+        let first = words.next()?;
+        let ones = |s: &str| {
+            [
+                "zero",
+                "one",
+                "two",
+                "three",
+                "four",
+                "five",
+                "six",
+                "seven",
+                "eight",
+                "nine",
+                "ten",
+                "eleven",
+                "twelve",
+                "thirteen",
+                "fourteen",
+                "fifteen",
+                "sixteen",
+                "seventeen",
+                "eighteen",
+                "nineteen",
+            ]
+            .iter()
+            .position(|&w| w == s)
+            .map(|x| x as u8)
+        };
+        let n = if let Some(n) = ones(first) {
+            n
+        } else {
+            let tens = [
+                "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty",
+            ]
+            .iter()
+            .position(|&w| w == first)? as u8
+                + 2;
+            let unit = if let Some(s) = words.next() {
+                ones(s).filter(|x| (1..=9).contains(x))?
+            } else {
+                0
+            };
+            10 * tens + unit
+        };
+        return (words.next().is_none() && (1..=81).contains(&n)).then_some(n);
+    }
     let digit = |c| {
         "零一二三四五六七八九"
             .chars()
@@ -86,8 +142,57 @@ fn cell(raw: &str) -> Option<u8> {
 }
 
 use crate::shortcut::chord as keys;
+pub fn batch(steps: &[String]) -> Option<Action> {
+    if !(2..=8).contains(&steps.len()) || steps.iter().map(|s| s.len()).sum::<usize>() > 1024 {
+        return None;
+    }
+    let mut actions = Vec::new();
+    let mut labels = std::collections::HashSet::new();
+    for (i, step) in steps.iter().enumerate() {
+        let Intent::Act(a) = single(step)? else {
+            return None;
+        };
+        if matches!(a, Action::Click(_)) && i + 1 != steps.len() {
+            return None;
+        }
+        if !labels.insert(normalize(a.label()?)) {
+            return None;
+        }
+        actions.push(a)
+    }
+    Some(Action::Batch(actions))
+}
 /// Only call with one final utterance or deliberate text submission.
 pub fn parse(raw: &str) -> Option<Intent> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    let start = raw.trim_start().to_lowercase();
+    if !["输入", "键入", "type "]
+        .iter()
+        .any(|p| start.starts_with(p))
+    {
+        let parts = raw
+            .replace("，然后", "然后")
+            .replace(" THEN ", "然后")
+            .replace(" then ", "然后");
+        if parts.contains("然后")
+            && !["依次按", "连续按", "sequence "]
+                .iter()
+                .any(|p| start.starts_with(p))
+        {
+            return batch(
+                &parts
+                    .split("然后")
+                    .map(|s| s.trim().into())
+                    .collect::<Vec<_>>(),
+            )
+            .map(Intent::Act);
+        }
+    }
+    single(raw)
+}
+fn single(raw: &str) -> Option<Intent> {
     use Intent::*;
     let raw = raw.trim();
     if raw.chars().count() > 512 || raw.chars().any(char::is_control) {
@@ -107,6 +212,8 @@ pub fn parse(raw: &str) -> Option<Intent> {
         "显示网格" | "网格" | "showgrid" | "grid" => return Some(Grid),
         "向上滚动" | "上滚" | "scrollup" => return Some(Act(Action::Scroll(-3))),
         "向下滚动" | "下滚" | "scrolldown" => return Some(Act(Action::Scroll(3))),
+        "向左滚动" | "左滚" | "scrollleft" => return Some(Act(Action::Horizontal(-3))),
+        "向右滚动" | "右滚" | "scrollright" => return Some(Act(Action::Horizontal(3))),
         "撤销" | "undo" => return Some(Act(Action::Keys(keys("ctrl z")?))),
         "重做" | "redo" => return Some(Act(Action::Keys(keys("ctrl y")?))),
         "全选" | "selectall" => return Some(Act(Action::Keys(keys("ctrl a")?))),
@@ -145,16 +252,41 @@ pub fn parse(raw: &str) -> Option<Intent> {
     }
     if let Some(s) = tail(cmd, &["按住", "hold "]) {
         let lower = s.to_ascii_lowercase();
-        if let Some((mods, n)) = lower
-            .split_once("点击")
-            .or_else(|| lower.split_once(" click "))
-        {
-            let mut all = keys(&format!("{mods} a"))?;
-            all.pop()?;
-            if all.is_empty() {
+        let mouse = [
+            "点击",
+            "双击",
+            "右击",
+            "右键点击",
+            "拖动",
+            "中键拖动",
+            "右键拖动",
+            "向上滚动",
+            "向下滚动",
+            "向左滚动",
+            "向右滚动",
+            "click ",
+            "double click ",
+            "right click ",
+            "drag ",
+            "middle drag ",
+            "right drag ",
+            "scroll ",
+        ];
+        if let Some(at) = mouse.iter().filter_map(|prefix| lower.find(prefix)).min() {
+            let mods = crate::shortcut::modifiers(&lower[..at])?;
+            if mods.is_empty() {
                 return None;
             }
-            return Some(Act(Action::ModifiedPoint(all, cell(n)?)));
+            let Act(
+                action @ (Action::Point(..)
+                | Action::Drag(..)
+                | Action::Scroll(_)
+                | Action::Horizontal(_)),
+            ) = single(&lower[at..])?
+            else {
+                return None;
+            };
+            return Some(Act(Action::Modified(mods, Box::new(action))));
         }
         let (chord, secs) = lower
             .rsplit_once(" for ")
@@ -169,7 +301,16 @@ pub fn parse(raw: &str) -> Option<Intent> {
         if !(1..=10).contains(&duration) {
             return None;
         }
-        return Some(Act(Action::Hold(keys(chord)?, duration * 1000)));
+        let parsed = keys(chord)?;
+        let (key, mods) = parsed.split_last()?;
+        if !matches!(
+            key.as_str(),
+            "W" | "A" | "S" | "D" | "Up" | "Down" | "Left" | "Right"
+        ) || !(mods.is_empty() || mods == ["Shift"])
+        {
+            return None;
+        }
+        return Some(Act(Action::Hold(parsed, duration * 1000)));
     }
     if let Some(s) = tail(cmd, &["按下", "按键", "按", "press ", "快捷键", "hotkey "]) {
         return Some(Act(Action::Keys(keys(&s)?)));
@@ -180,10 +321,23 @@ pub fn parse(raw: &str) -> Option<Intent> {
     if let Some(s) = tail(cmd, &["切换", "勾选切换", "toggle "]) {
         return Some(Act(Action::Toggle(s)));
     }
-    if let Some(s) = tail(cmd, &["拖动", "拖拽", "drag "]) {
-        let s = s.to_ascii_lowercase();
-        let (a, b) = s.split_once('到').or_else(|| s.split_once(" to "))?;
-        return Some(Act(Action::Drag(cell(a)?, cell(b)?)));
+    if let Some(s) = tail(cmd, &["放大网格", "放大", "zoom "]) {
+        return Some(Zoom(cell(&s)?));
+    }
+    for (prefix, button) in [
+        ("拖动", "left"),
+        ("拖拽", "left"),
+        ("drag ", "left"),
+        ("中键拖动", "middle"),
+        ("右键拖动", "right"),
+        ("middle drag ", "middle"),
+        ("right drag ", "right"),
+    ] {
+        if let Some(s) = tail(cmd, &[prefix]) {
+            let s = s.to_ascii_lowercase();
+            let (a, b) = s.split_once('到').or_else(|| s.split_once(" to "))?;
+            return Some(Act(Action::Drag(cell(a)?, cell(b)?, button)));
+        }
     }
     for (prefix, kind) in [
         ("双击", "double_click"),
@@ -212,6 +366,25 @@ mod tests {
     use super::*;
     #[test]
     fn bilingual() {
+        assert_eq!(
+            parse("按住 Shift 中键拖动一到九"),
+            parse("hold shift middle drag 1 to 9")
+        );
+        assert!(
+            matches!(parse("按住 Ctrl 向上滚动"),Some(Intent::Act(Action::Modified(_,inner))) if *inner==Action::Scroll(-3))
+        );
+        assert!(parse("按住 Shift W 2秒").is_some());
+        assert_eq!(parse("click forty one"), parse("点击四十一"));
+        assert_eq!(
+            parse("right drag sixty to seventy nine"),
+            parse("右键拖动六十到七十九")
+        );
+        assert_eq!(parse("zoom eight"), parse("放大八"));
+        assert!(
+            matches!(parse("填写 Title 为蓝天，然后切换 Grid 然后点击 Apply"),Some(Intent::Act(Action::Batch(v))) if v.len()==3)
+        );
+        assert!(parse("点击 Apply 然后填写 Title 为蓝天").is_none());
+        assert!(parse("切换 Grid 然后确认").is_none());
         assert_eq!(parse("点击 四十五。"), parse("CLICK 45"));
         assert_eq!(parse("拖动一到八十一"), parse("drag 1 to 81"));
         assert_eq!(parse("按下 control 加 z"), parse("撤销"));

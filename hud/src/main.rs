@@ -7,12 +7,17 @@ mod decision;
 mod host;
 mod intent;
 mod live_call;
+#[cfg(windows)]
+#[path = "win_target.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "mac_target.rs"]
+mod platform;
 mod recognizer;
 mod session;
-mod shortcut;
+use dcc_skydive::keyboard as shortcut;
 mod voice;
 mod webrtc_peer;
-mod win_target;
 
 use crate::{
     cua::{Scope, Target},
@@ -32,8 +37,12 @@ use tao::{
     dpi::{LogicalSize, PhysicalPosition},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    window::{Window, WindowBuilder},
+};
+#[cfg(windows)]
+use tao::{
     platform::windows::{IconExtWindows, WindowBuilderExtWindows},
-    window::{Icon, Window, WindowBuilder},
+    window::Icon,
 };
 use wry::{WebView, WebViewBuilder};
 
@@ -73,6 +82,7 @@ enum EventMsg {
     Ui(Command),
     Update(Lane, Value),
     Shortcut(bool),
+    Reopen(Arc<host::Desktop>),
     Decision(u64, Result<decision::Decision>),
     Foreground(Option<(u32, u64)>),
 }
@@ -124,7 +134,7 @@ impl App {
     }
     fn clear(&mut self) {
         self.hide = None;
-        win_target::overlay(&self.guide, None);
+        platform::overlay(&self.guide, None);
     }
     fn stop_voice(&mut self, mode: Mode) {
         self.voice_epoch += 1;
@@ -230,7 +240,7 @@ impl App {
         let text = text.to_owned();
         self.workers += 1;
         tokio::spawn(async move {
-            let result = decision::resolve(text, known, agent, allow, rx, &speak).await;
+            let result = decision::resolve(text, known, agent, allow, file, rx, &speak).await;
             let _ = proxy.send_event(EventMsg::Decision(epoch, result));
         });
         Ok(())
@@ -299,7 +309,7 @@ impl App {
     fn restore_panel(&mut self) {
         if self.hidden_for_input {
             self.hidden_for_input = false;
-            win_target::show_without_activation(&self.panel);
+            platform::show_without_activation(&self.panel);
         }
     }
     fn command(&mut self, cmd: Command) -> Result<()> {
@@ -440,7 +450,7 @@ impl App {
                     let grid = overlay["grid"] == true;
                     let rect = serde_json::from_value(overlay["rect"].clone())?;
                     self.overlay.evaluate_script(&format!("hint({grid})"))?;
-                    win_target::overlay(&self.guide, Some(rect));
+                    platform::overlay(&self.guide, Some(rect));
                     self.hide =
                         Some(Instant::now() + Duration::from_secs(if grid { 30 } else { 5 }));
                 }
@@ -495,6 +505,11 @@ fn smoke(args: &[String]) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["--check-bundle"] {
+        cua::verify_bundle()?;
+        recognizer::Recognizer::load(&recognizer::model_dir())?;
+        return Ok(());
+    }
     let desktop = if args.as_slice() == ["--desktop"] {
         Some(Arc::new(host::Desktop::read()?))
     } else {
@@ -513,8 +528,26 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let _guard = runtime.enter();
+    // Model initialization can overlap first paint. This opens no microphone or session.
+    runtime.spawn(async {
+        drop(voice::prepare().await);
+    });
     let event_loop = EventLoopBuilder::<EventMsg>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    if desktop.is_some() {
+        let wake = proxy.clone();
+        std::thread::spawn(move || {
+            while let Ok(context) = host::Desktop::read() {
+                if wake
+                    .send_event(EventMsg::Reopen(Arc::new(context)))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = wake.send_event(EventMsg::Ui(Command::Close));
+        });
+    }
     let prior = proxy.clone();
     runtime.spawn(async move {
         if let Ok(items) = cua::windows().await {
@@ -526,14 +559,16 @@ fn main() -> Result<()> {
         }
     });
     let hot = proxy.clone();
-    let shortcuts = win_target::shortcuts(move |stop| {
+    let shortcuts = platform::shortcuts(move |stop| {
         let _ = hot.send_event(EventMsg::Shortcut(stop));
     });
-    let icon = Icon::from_resource(1, None).ok();
-    let panel = WindowBuilder::new()
-        .with_title("DCC Buddy")
-        .with_window_icon(icon.clone())
-        .with_taskbar_icon(icon)
+    let panel = WindowBuilder::new().with_title("DCC Buddy");
+    #[cfg(windows)]
+    let panel = {
+        let icon = Icon::from_resource(1, None).ok();
+        panel.with_window_icon(icon.clone()).with_taskbar_icon(icon)
+    };
+    let panel = panel
         .with_decorations(false)
         .with_visible(false)
         .with_transparent(true)
@@ -542,16 +577,18 @@ fn main() -> Result<()> {
         .with_inner_size(LogicalSize::new(WIDTH, OPEN))
         .build(&event_loop)?;
     place_on_screen(&panel, true);
-    let guide = WindowBuilder::new()
+    let guide = WindowBuilder::new();
+    #[cfg(windows)]
+    let guide = guide.with_skip_taskbar(true);
+    let guide = guide
         .with_title("DCC Buddy · 指引")
         .with_decorations(false)
-        .with_skip_taskbar(true)
         .with_visible(false)
         .with_transparent(true)
         .with_always_on_top(true)
         .with_resizable(false)
         .build(&event_loop)?;
-    win_target::configure_overlay(&guide);
+    platform::configure_overlay(&guide);
     let ipc = proxy.clone();
     let html = include_str!("../assets/hud.html")
         .replace("__SELECTOR__", include_str!("../assets/selector.js"))
@@ -627,6 +664,34 @@ fn main() -> Result<()> {
             Event::UserEvent(EventMsg::Ui(cmd)) if app.closing.is_none() => app.command(cmd),
             Event::UserEvent(EventMsg::Update(lane, value)) => app.update(lane, value),
             Event::UserEvent(EventMsg::Decision(id, d)) => app.dispatch(id, d),
+            Event::UserEvent(EventMsg::Reopen(context)) if app.closing.is_none() => {
+                app.panel.set_minimized(false);
+                app.panel.set_visible(true);
+                app.panel.set_focus();
+                if app.busy || app.voice.is_some() || app.session.is_some() {
+                    app.warn("已唤出当前会话，正在进行的任务和目标保持不变");
+                    Ok(())
+                } else {
+                    if app
+                        .agent
+                        .host
+                        .desktop
+                        .as_ref()
+                        .is_none_or(|d| d.session != context.session || d.port != context.port)
+                    {
+                        app.agent = Default::default();
+                        app.show(json!({"op":"new_session"}));
+                    }
+                    app.agent.choose(context.choice.clone());
+                    app.agent.host.desktop = Some(context.clone());
+                    app.show(json!({"op":"configured","choice":context.choice}));
+                    if context.listen {
+                        app.start(Source::Local(String::new()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
             Event::UserEvent(EventMsg::Foreground(target)) => {
                 if target.is_some() {
                     app.prior = target;

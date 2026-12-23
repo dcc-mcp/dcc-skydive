@@ -126,7 +126,69 @@ struct Machine {
     scope: Scope,
     seq: u64,
     pending: Option<Pending>,
-    grid: Option<(Rect, Instant)>,
+    grid: Option<Grid>,
+}
+#[derive(Clone, Copy, Debug)]
+struct Grid {
+    source: Rect,
+    visible: Rect,
+    at: Instant,
+    depth: u8,
+}
+
+impl Grid {
+    fn new(area: Rect) -> Self {
+        Self {
+            source: area,
+            visible: area,
+            at: Instant::now(),
+            depth: 0,
+        }
+    }
+    fn valid(&self, rect: Rect) -> bool {
+        self.source == rect && self.at.elapsed() < Duration::from_secs(30)
+    }
+    fn zoom(self, n: u8) -> Result<Self> {
+        ensure!(
+            (1..=81).contains(&n) && self.depth < 2,
+            "请重新显示完整网格"
+        );
+        let [x, y, w, h] = self.visible;
+        let col = i32::from((n - 1) % 9);
+        let row = i32::from((n - 1) / 9);
+        let visible = [
+            x + w * col / 9,
+            y + h * row / 9,
+            w * (col + 1) / 9 - w * col / 9,
+            h * (row + 1) / 9 - h * row / 9,
+        ];
+        ensure!(
+            visible[2] >= 54 && visible[3] >= 54,
+            "网格已经很小，请直接说出编号"
+        );
+        Ok(Self {
+            visible,
+            at: Instant::now(),
+            depth: self.depth + 1,
+            ..self
+        })
+    }
+    fn pixel(self, n: u8, s: &Value) -> Result<Value> {
+        ensure!(
+            (1..=81).contains(&n) && self.valid(source(s)?),
+            "网格过期或窗口尺寸已改变"
+        );
+        let axis = |key: &str, i: usize, cell: u8| -> Result<u64> {
+            let pixels = s["coordinate_space"][key]
+                .as_u64()
+                .filter(|v| (9..100000).contains(v))
+                .context("尺寸无效")?;
+            let rel = f64::from(self.visible[i] - self.source[i])
+                + f64::from(self.visible[i + 2]) * f64::from(2 * cell + 1) / 18.;
+            Ok((rel * pixels as f64 / f64::from(self.source[i + 2])).floor() as u64)
+        };
+        Ok(json!({"x":axis("width",0,(n-1)%9)?,"y":axis("height",1,(n-1)/9)?}))
+    }
 }
 
 fn nodes(tree: &Value) -> Result<&[Value]> {
@@ -213,12 +275,25 @@ fn point(n: u8, s: &Value) -> Result<Value> {
     Ok(json!({"x":dim("width",(n-1)%9)?,"y":dim("height",(n-1)/9)?}))
 }
 
-fn preview(action: &Action, s: &Value, grid: Option<(Rect, Instant)>) -> Result<Value> {
+fn preview(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
+    if let Action::Modified(_, inner) = action {
+        return preview(inner, s, grid);
+    }
+    if let Action::Batch(steps) = action {
+        ensure!(
+            (2..=8).contains(&steps.len()) && steps.iter().all(|a| a.label().is_some()),
+            "无效的多步操作"
+        );
+        return steps
+            .iter()
+            .map(|a| preview(a, s, None))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array);
+    }
     if let Some(name) = action.label() {
         let e = pick(s, name)?;
         ensure!(
-            e["policy_tier"] == "task_grant"
-                && e["process_id"] == s["task_context"]["target"]["process_id"],
+            e["policy_tier"] == "task_grant" && e["process_id"].as_u64().is_some_and(|pid| pid > 0),
             "该控件需要额外权限，请手动处理"
         );
         ensure!(
@@ -245,12 +320,9 @@ fn preview(action: &Action, s: &Value, grid: Option<(Rect, Instant)>) -> Result<
         ]))
     } else {
         let rect = source(s)?;
-        if matches!(
-            action,
-            Action::Point(..) | Action::ModifiedPoint(..) | Action::Drag(..)
-        ) {
+        if matches!(action, Action::Point(..) | Action::Drag(..)) {
             ensure!(
-                grid.is_some_and(|(r, at)| r == rect && at.elapsed() < Duration::from_secs(30)),
+                grid.is_some_and(|g| g.valid(rect)),
                 "请先说“显示网格”，再按编号操作"
             );
         }
@@ -258,7 +330,13 @@ fn preview(action: &Action, s: &Value, grid: Option<(Rect, Instant)>) -> Result<
     }
 }
 
-fn params(action: &Action, s: &Value) -> Result<Value> {
+fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
+    if let Action::Modified(modifiers, inner) = action {
+        let mut body = params(inner, s, grid)?;
+        body["action"]["modifiers"] = json!(modifiers);
+        return Ok(body);
+    }
+    let coord = |index| grid.context("请先显示网格")?.pixel(index, s);
     let mut body = json!({"observation_id":s["observation_id"]});
     let mut a = json!({"action":action.name(),"intent":"DCC Buddy · user-confirmed voice command"});
     if let Some(label) = action.label() {
@@ -275,29 +353,30 @@ fn params(action: &Action, s: &Value) -> Result<Value> {
         a["delivery_mode"] = json!("foreground");
         match action {
             Action::Type(t) => a["text"] = json!(t),
-            Action::Keys(k) | Action::Sequence(k) => a["keys"] = json!(k),
-            Action::ModifiedPoint(mods, n) => {
-                let p = point(*n, s)?;
-                a["x"] = p["x"].clone();
-                a["y"] = p["y"].clone();
-                a["button"] = json!("left");
-                a["modifiers"] = json!(mods);
+            Action::Keys(k) if cfg!(target_os = "macos") => {
+                a["action"] = json!("key_sequence");
+                a["keys"] = json!([k.join("+")]);
             }
+            Action::Keys(k) | Action::Sequence(k) => a["keys"] = json!(k),
             Action::Hold(keys, duration) => {
                 let (key, mods) = keys.split_last().context("按键为空")?;
                 a["keys"] = json!([key]);
                 a["modifiers"] = json!(mods);
                 a["duration_ms"] = json!(duration);
             }
-            Action::Scroll(n) => {
+            Action::Scroll(n) | Action::Horizontal(n) => {
                 let p = point(41, s)?;
                 a["x"] = p["x"].clone();
                 a["y"] = p["y"].clone();
-                a["scroll_y"] = json!(n);
+                a[if matches!(action, Action::Horizontal(_)) {
+                    "scroll_x"
+                } else {
+                    "scroll_y"
+                }] = json!(n);
                 a["scroll_by"] = json!("line");
             }
             Action::Point(kind, n) => {
-                let p = point(*n, s)?;
+                let p = coord(*n)?;
                 a["x"] = p["x"].clone();
                 a["y"] = p["y"].clone();
                 a["button"] = json!(if *kind == "right_click" {
@@ -306,10 +385,10 @@ fn params(action: &Action, s: &Value) -> Result<Value> {
                     "left"
                 });
             }
-            Action::Drag(f, t) => {
-                a["path"] = json!([point(*f, s)?, point(*t, s)?]);
+            Action::Drag(f, t, button) => {
+                a["path"] = json!([coord(*f)?, coord(*t)?]);
                 a["duration_ms"] = json!(380);
-                a["button"] = json!("left")
+                a["button"] = json!(button)
             }
             _ => unreachable!(),
         }
@@ -376,7 +455,12 @@ impl Machine {
             state["state"]["exists"] == true && state["state"]["minimized"] != true,
             "窗口已关闭或最小化"
         );
-        let evidence = op.observe(&lease.target).await?;
+        let evidence = match (op, plan) {
+            // The document helper checks the same fingerprint inside the edit.
+            // Avoid a second COM process between confirmation and dispatch.
+            (crate::actions::Operation::Font { .. }, Some(p)) => p.before.clone(),
+            _ => op.observe(&lease.target).await?,
+        };
         self.seq += 1;
         let obs = Observation {
             generation,
@@ -436,7 +520,11 @@ impl Machine {
             if let Action::Document(op) = &plan.action {
                 return self.document(lease, op, Some(&plan)).await;
             }
-            if self.scope == Scope::Pointer {
+            ensure!(
+                plan.at.elapsed() < Duration::from_secs(20),
+                "确认已过期，未发送"
+            );
+            if self.scope == Scope::Pointer && cfg!(windows) {
                 let fresh = lease
                     .call("get_window_state", json!({}))
                     .await
@@ -460,7 +548,10 @@ impl Machine {
                     && preview(&plan.action, &s, self.grid)? == plan.before,
                 "确认已过期或窗口已变化，操作未发送"
             );
-            let body = params(&plan.action, &s)?;
+            if let Action::Batch(ref steps) = plan.action {
+                return self.batch(lease, steps, &plan.before, s, obs).await;
+            }
+            let body = params(&plan.action, &s, self.grid)?;
             self.grid = None;
             ensure!(self.gate.lock().unwrap().admit(obs), "已停止，操作未发送");
             let start = Instant::now();
@@ -492,23 +583,32 @@ impl Machine {
                     "当前为指导模式，请先明确授权控制"
                 );
                 ensure!(
-                    (self.scope == Scope::Controls) == a.label().is_some(),
+                    (self.scope == Scope::Controls) == a.semantic(),
                     "请为此指令选择匹配的模式（控件或键鼠）"
                 );
             }
             Intent::List | Intent::Locate(_) => {
                 ensure!(self.scope != Scope::Pointer, "查找控件需使用指导或控件模式")
             }
-            Intent::Grid => ensure!(self.scope == Scope::Pointer, "请先选择键鼠模式"),
+            Intent::Grid | Intent::Zoom(_) => ensure!(self.scope == Scope::Pointer, "请先显示网格"),
             _ => bail!("无效指令"),
         }
         let (s, _) = self.observe(lease).await?;
         match cmd {
             Intent::Grid => {
                 let area = source(&s)?;
-                self.grid = Some((area, Instant::now()));
+                self.grid = Some(Grid::new(area));
                 Ok(
                     json!({"message":"请说“点击四十五”或“拖动一到九”","overlay":{"rect":area,"grid":true}}),
+                )
+            }
+            Intent::Zoom(n) => {
+                let grid = self.grid.context("请先说“显示网格”")?;
+                ensure!(grid.valid(source(&s)?), "窗口已变化，请重新显示网格");
+                let zoomed = grid.zoom(n)?;
+                self.grid = Some(zoomed);
+                Ok(
+                    json!({"message":"已细分网格，请说要点击的新编号","overlay":{"rect":zoomed.visible,"grid":true}}),
                 )
             }
             Intent::List => Ok(json!({"message":label_list(&s)?})),
@@ -538,6 +638,48 @@ impl Machine {
             _ => unreachable!(),
         }
     }
+
+    async fn batch(
+        &mut self,
+        host: &mut Lease,
+        steps: &[Action],
+        before: &Value,
+        mut tree: Value,
+        mut obs: Observation,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let mut results = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            ensure!(
+                preview(step, &tree, None)? == before[i],
+                "第 {} 步前控件已变化，后续步骤已取消",
+                i + 1
+            );
+            let body = params(step, &tree, None)?;
+            ensure!(self.gate.lock().unwrap().admit(obs), "已停止");
+            let response = host
+                .call("execute_action", body)
+                .await
+                .context(TransportError)?;
+            ensure!(
+                response["success"] == true && response["status"] == "succeeded",
+                "第 {} 步结果不明，已停止",
+                i + 1
+            );
+            let (after, next) = self.observe(host).await?;
+            let (ok, message) = verify(step, &tree, &after)?;
+            results.push(message);
+            if !ok {
+                return Ok(
+                    json!({"message":format!("{} · 后续操作已停止",results.join(" / ")),"warning":true,"verified":false}),
+                );
+            }
+            (tree, obs) = (after, next);
+        }
+        Ok(
+            json!({"message":results.join(" / "),"verified":true,"batch_ms":started.elapsed().as_millis()}),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -548,6 +690,16 @@ mod tests {
         let s = json!({"coordinate_space":{"width":900,"height":450,"dpi_scale":2.0}});
         assert_eq!(point(41, &s).unwrap(), json!({"x":450,"y":225}));
         assert!(point(0, &s).is_err());
+    }
+    #[test]
+    fn zoom_uses_live_physical_rect_and_scaled_observation() {
+        let rect = [-1800, 40, 1800, 900];
+        let s = json!({"coordinate_space":{"width":900,"height":450,"kind":"exact_window_image_pixels","source_rect":rect}});
+        let g = Grid::new(rect).zoom(1).unwrap();
+        assert_eq!(g.visible, [-1800, 40, 200, 100]);
+        assert_eq!(g.pixel(41, &s).unwrap(), json!({"x":50,"y":25}));
+        assert!(g.zoom(3).is_err());
+        assert!(!g.valid([0, 0, 1800, 900]));
     }
     #[test]
     fn hidden_secret_or_non_unique_never_resolves() {

@@ -386,6 +386,12 @@ impl Client {
             _ => unreachable!("unsupported method"),
         }
         .header("Accept", "application/json");
+        if method == "POST" && matches!(path, "/api/v1/live/sessions" | "/api/v1/live/dcc-sessions")
+        {
+            // A provider can spend 20 s attaching the runtime and another 25 s
+            // negotiating SDP. Keep ordinary requests on the short client deadline.
+            req = req.timeout(Duration::from_secs(65));
+        }
         if !self.token.is_empty() {
             req = req.bearer_auth(&self.token);
         }
@@ -395,7 +401,11 @@ impl Client {
         let response = req.send().await.map_err(|err| Error::Request {
             method,
             path: path.into(),
-            detail: err.to_string(),
+            detail: if err.is_timeout() {
+                "timed out; verify the current session before retrying".into()
+            } else {
+                err.to_string()
+            },
         })?;
         let status = response.status();
         if status.as_u16() == 401 {
@@ -410,10 +420,20 @@ impl Client {
             detail: err.to_string(),
         })?;
         if !status.is_success() {
+            let parsed = serde_json::from_str::<Value>(&raw).unwrap_or_default();
+            let code = parsed["code"]
+                .as_str()
+                .or_else(|| parsed["error"]["code"].as_str())
+                .filter(|code| {
+                    code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
             return Err(Error::Request {
                 method,
                 path: path.into(),
-                detail: format!("HTTP {status}"),
+                detail: code.map_or_else(
+                    || format!("HTTP {status}"),
+                    |s| format!("HTTP {status} ({s})"),
+                ),
             });
         }
         serde_json::from_str(&raw).map_err(|err| Error::InvalidResponse {

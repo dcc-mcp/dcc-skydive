@@ -34,6 +34,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Inspect the pinned Windows key vocabulary, or classify a chord. No input or network access.
+    Keyboard {
+        #[arg(long)]
+        chord: Option<String>,
+    },
     /// Report client version, CueMesh version/health and readiness without side effects.
     Status,
     /// Verify CueMesh identity, health and authenticated account/workspace.
@@ -100,8 +105,20 @@ fn handshake_report(handshake: &Handshake) -> Value {
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    if let Command::Keyboard { chord } = &cli.command {
+        let data = if let Some(raw) = chord {
+            let parsed = dcc_skydive::keyboard::describe(raw)
+                .ok_or("unknown key or invalid modifier combination")?;
+            serde_json::to_value(parsed)?
+        } else {
+            serde_json::to_value(&*dcc_skydive::keyboard::WINDOWS)?
+        };
+        println!("{}", serde_json::to_string(&data)?);
+        return Ok(());
+    }
     let client = client(&cli)?;
     match &cli.command {
+        Command::Keyboard { .. } => unreachable!("handled locally"),
         Command::Status => {
             let status = json!({
                 "client": "dcc-buddy-cli",

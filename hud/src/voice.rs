@@ -12,7 +12,29 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{Mutex, MutexGuard, watch};
+
+// Retain expensive model weights, never a previous stream's samples or transcript.
+static LOCAL_MODEL: Mutex<Option<Recognizer>> = Mutex::const_new(None);
+pub async fn prepare() -> Result<MutexGuard<'static, Option<Recognizer>>> {
+    let mut slot = LOCAL_MODEL.lock().await;
+    if slot.is_none() {
+        *slot = Some(tokio::task::spawn_blocking(|| Recognizer::load(&model_dir())).await??);
+    }
+    Ok(slot)
+}
+
+struct Decoder(MutexGuard<'static, Option<Recognizer>>);
+impl Decoder {
+    fn recognizer(&mut self) -> &mut Recognizer {
+        self.0.as_mut().expect("prepared local recognizer")
+    }
+}
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.recognizer().reset();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -53,9 +75,12 @@ impl Voice {
     }
 }
 async fn file(path: PathBuf, watch: watch::Receiver<Mode>, emit: &Emit) -> Result<()> {
-    let results =
-        tokio::task::spawn_blocking(move || Recognizer::load(&model_dir())?.transcribe(&path))
-            .await??;
+    let mut decoder = Decoder(prepare().await?);
+    ensure!(
+        std::fs::metadata(&path)?.len() <= 4 * 1024 * 1024,
+        "录音过大，请使用 30 秒以内的短指令"
+    );
+    let results = decoder.recognizer().transcribe(&path)?;
     ensure!(results.len() == 1, "请提供仅含一条清晰指令的音频");
     if !watch.has_changed().unwrap_or(true) {
         emit(json!({"op":"final","text":results[0],"file":true}));
@@ -63,7 +88,8 @@ async fn file(path: PathBuf, watch: watch::Receiver<Mode>, emit: &Emit) -> Resul
     Ok(())
 }
 async fn local(device: String, mut mode: watch::Receiver<Mode>, emit: &Emit) -> Result<()> {
-    let mut recognizer = tokio::task::spawn_blocking(|| Recognizer::load(&model_dir())).await??;
+    let mut decoder = Decoder(prepare().await?);
+    let recognizer = decoder.recognizer();
     if mode.has_changed().unwrap_or(true) {
         return Ok(());
     }

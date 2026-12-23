@@ -30,6 +30,14 @@ try {
         if ($LASTEXITCODE -ne 0){throw 'CueMesh failed'}
         & "$bin/dcc-buddy-cli.exe" --version
         if ($LASTEXITCODE -ne 0){throw 'CLI failed'}
+        $catalog = & "$bin/dcc-buddy-cli.exe" keyboard | ConvertFrom-Json
+        $runtime = & "$bin/cua/dcc-cua.exe" manifest | ConvertFrom-Json -Depth 80
+        if ($catalog.schema -ne 'dcc-cua/windows-keyboard/v1' -or $catalog.keys.Count -ne 134) {throw 'Missing key catalog'}
+        foreach ($field in 'keys','modifiers') {
+            if (Compare-Object $catalog.$field.name $runtime.runtime.keyboard.$field.name) { throw "DCC-CUA $field differs from the client" }
+        }
+        $chord = & "$bin/dcc-buddy-cli.exe" keyboard --chord 'Ctrl+Alt+Shift+Win+F24' | ConvertFrom-Json
+        if (($chord.keys -join '+') -ne 'Ctrl+Alt+Shift+Win+F24') {throw 'Four-modifier smoke test failed'}
     }
     Write-Host 'Both extracted packages passed the real speech decoder and executable checks.'
 } finally {

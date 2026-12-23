@@ -1,5 +1,5 @@
 //! Standalone startup uses CueMesh's documented owned-service endpoint record.
-//! Desktop supplies only its loopback URL, per-session choice and bearer through the host environment.
+//! Desktop supplies its loopback port, session and model options through a private pipe.
 use anyhow::{Context, Result, bail, ensure};
 use dcc_skydive::cuemesh::{Client, checked_id};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{process::Command, sync::Mutex, time::sleep};
+use tokio::{sync::Mutex, time::sleep};
 use uuid::Uuid;
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -65,8 +65,10 @@ pub struct Model {
 
 impl Desktop {
     pub fn read() -> Result<Self> {
-        use std::io::Read;
-        let d: Self = serde_json::from_reader(std::io::stdin().lock().take(65536))?;
+        use std::io::{BufRead, Read};
+        let mut line = String::new();
+        std::io::stdin().lock().take(65536).read_line(&mut line)?;
+        let d: Self = serde_json::from_str(&line)?;
         ensure!(
             d.version == 1 && d.port > 0 && d.models.len() <= 256,
             "无效的桌面启动参数"
@@ -158,15 +160,25 @@ impl Host {
 }
 
 async fn owned() -> Result<Client> {
+    #[cfg(windows)]
     let exe = crate::cua::verified_exe(
         "cuemesh.exe",
         "6d0b401a6b41d682026ef3d4b596f450055615cffe0ec788d28563cfa9c437ee",
     )?;
+    #[cfg(windows)]
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本机应用目录")?)
         .join("DccBuddy/Voice/CueMesh");
+    #[cfg(target_os = "macos")]
+    let exe = crate::cua::verified_exe(
+        "cuemesh",
+        "d5d08e60e80af3310185f7f550b42d0f8807ce2afb924bd9f38cdfc84bcd8a78",
+    )?;
+    #[cfg(target_os = "macos")]
+    let home = PathBuf::from(std::env::var_os("HOME").context("找不到用户目录")?)
+        .join("Library/Application Support/DccBuddy/Voice/CueMesh");
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let owner = std::process::id();
-    let mut child = Command::new(exe)
+    let mut child = crate::cua::child_process(exe)
         .args([
             "serve",
             "--mode",
@@ -181,7 +193,6 @@ async fn owned() -> Result<Client> {
         .env_remove("CUEMESH_API_URL")
         .env_remove("CUEMESH_DIR")
         .env_remove("CUEMESH_DATABASE_URL")
-        .creation_flags(0x08000000)
         .kill_on_drop(true)
         .spawn()?;
     let now = Instant::now();

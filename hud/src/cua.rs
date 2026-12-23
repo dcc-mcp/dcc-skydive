@@ -11,10 +11,12 @@ use tokio::{
 };
 
 pub const VERSION: &str = "1.35.0";
+#[cfg(windows)]
 const CUA_SHA: &str = match option_env!("DCC_BUDDY_CUA_SHA256") {
     Some(built) => built,
     None => "84e54915170333ab2cfbf7eb01d88ff952f65679aeb0bf4908d39a75eefd6d56",
 };
+#[cfg(windows)]
 const BINARIES: [(&str, &str); 3] = [
     ("dcc-cua.exe", CUA_SHA),
     (
@@ -26,14 +28,36 @@ const BINARIES: [(&str, &str); 3] = [
         "26e2aba04256445a8ca1acb06912b890c7e61d881576a5f6e7aeb443b7722fb0",
     ),
 ];
+#[cfg(target_os = "macos")]
+const BINARIES: [(&str, &str); 2] = [
+    (
+        "dcc-cua",
+        "2fae2e01e2b4cec708a67175f997814fa24c9d51ae65fb480a973507e0a57e50",
+    ),
+    (
+        "libdcc_cua_sdk.dylib",
+        "94eb12feadd2ee3e8b10f842ec288dc4d22a0f7ee69c4805a523098f9264d41e",
+    ),
+];
+
+pub fn child_process(path: PathBuf) -> Command {
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    cmd.env_remove("CUEMESH_TOKEN")
+        .env_remove("DCC_BUDDY_TURN_CREDENTIAL")
+        .kill_on_drop(true);
+    cmd
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Target {
     pub pid: u32,
     pub window_id: u64,
     pub title: String,
     pub app_name: String,
-    pub class_name: String,
     #[serde(default)]
+    pub class_name: String,
+    #[serde(default, alias = "active", alias = "is_focused")]
     pub is_foreground: bool,
     #[serde(default)]
     pub minimized: bool,
@@ -60,6 +84,11 @@ impl Scope {
         let (names, kind, tier): (&[&str], _, _) = match self {
             Self::Guide | Self::Document => return json!([]),
             Self::Controls => (&["click", "toggle", "set_text"], "semantic", "task_grant"),
+            Self::Pointer if cfg!(target_os = "macos") => (
+                &["move", "click", "drag", "key_sequence"],
+                "raw_input",
+                "raw_input",
+            ),
             Self::Pointer => (
                 &[
                     "click",
@@ -83,29 +112,50 @@ impl Scope {
 pub fn verify_bundle() -> Result<PathBuf> {
     let dir = std::env::current_exe()?.with_file_name("cua");
     for (name, sha) in BINARIES {
-        let data = std::fs::read(dir.join(name))
-            .with_context(|| format!("缺少 {name}，请完整解压发行包"))?;
-        ensure!(
-            format!("{:x}", Sha256::digest(&data)) == sha,
-            "DCC-CUA 文件校验失败，请重新安装"
-        );
+        verify_file(&dir.join(name), sha).with_context(|| format!("请检查发行包中的 {name}"))?;
     }
-    Ok(dir.join("dcc-cua.exe"))
+    Ok(dir.join(BINARIES[0].0))
+}
+fn verify_file(path: &std::path::Path, hash: &str) -> Result<()> {
+    use std::fs::OpenOptions;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // On Windows, keep verified binaries open without sharing write or delete access.
+    // Repeated commands can reuse the check until this application exits.
+    #[cfg(windows)]
+    static PINNED: std::sync::Mutex<Vec<(PathBuf, String, std::fs::File)>> =
+        std::sync::Mutex::new(Vec::new());
+    #[cfg(windows)]
+    let mut guard = PINNED.lock().unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if guard.iter().any(|(p, sha, _)| p == path && sha == hash) {
+            return Ok(());
+        }
+        options.share_mode(1);
+    }
+    let mut file = options.open(path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    ensure!(
+        format!("{:x}", digest.finalize()) == hash,
+        "文件校验失败，请重新安装"
+    );
+    #[cfg(windows)]
+    guard.push((path.to_owned(), hash.to_owned(), file));
+    Ok(())
 }
 pub fn verified_exe(name: &str, hash: &str) -> Result<PathBuf> {
     let path = std::env::current_exe()?.with_file_name(name);
-    ensure!(
-        format!("{:x}", Sha256::digest(std::fs::read(&path)?)) == hash,
-        "{name} 文件校验失败"
-    );
+    verify_file(&path, hash)?;
     Ok(path)
 }
 fn command() -> Result<Command> {
-    let mut cmd = Command::new(verify_bundle()?);
+    let mut cmd = child_process(verify_bundle()?);
     cmd.kill_on_drop(true)
         .env_remove("CUEMESH_TOKEN")
         .env("DCC_CUA_NO_UPDATE_CHECK", "1")
-        .creation_flags(0x08000000)
         .stderr(Stdio::null());
     Ok(cmd)
 }
@@ -168,6 +218,26 @@ pub async fn activate(target: &Target) -> Result<()> {
 }
 
 pub async fn launch(item: &Value) -> Result<()> {
+    #[cfg(windows)]
+    let (option, argument) = windows_launch(item)?;
+    #[cfg(target_os = "macos")]
+    let (option, argument) = (
+        "--bundle-id",
+        item["bundle_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .context("应用没有有效的包标识")?,
+    );
+    let out = timeout(
+        Duration::from_secs(18),
+        command()?.args(["launch", option, argument]).output(),
+    )
+    .await??;
+    verify_launch(out).await
+}
+
+#[cfg(windows)]
+fn windows_launch(item: &Value) -> Result<(&str, &str)> {
     let path = item["launch_path"].as_str().context("缺少启动项")?;
     let (option, argument) = if let Some(id) = path.strip_prefix("shell:appsFolder\\") {
         ensure!(
@@ -187,11 +257,10 @@ pub async fn launch(item: &Value) -> Result<()> {
         );
         ("--path", path)
     };
-    let out = timeout(
-        Duration::from_secs(18),
-        command()?.args(["launch", option, argument]).output(),
-    )
-    .await??;
+    Ok((option, argument))
+}
+
+async fn verify_launch(out: std::process::Output) -> Result<()> {
     let reply: Value = serde_json::from_slice(&out.stdout)?;
     let receipt = &reply["structuredContent"];
     ensure!(
@@ -320,12 +389,13 @@ impl Lease {
         Ok(lease)
     }
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let v = self
-            .request(
-                "dcc_cua_task_call",
-                json!({"task_id":self.id,"method":method,"params":params}),
-            )
-            .await?;
+        let mut args = json!({"task_id":self.id,"method":method,"params":params});
+        if matches!(method, "snapshot" | "execute_action") {
+            // The user sees the window directly. Keep host capture and native
+            // guards, and skip transporting PNGs when only metadata is used.
+            args["response_projection"] = json!("structured_only");
+        }
+        let v = self.request("dcc_cua_task_call", args).await?;
         let proof = &v["task_context"];
         ensure!(
             proof["task_id"] == self.id

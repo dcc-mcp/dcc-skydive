@@ -8,7 +8,7 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::{process::Command, time::timeout};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -199,13 +199,19 @@ fn turn(v: &mut [f64; 3], x: usize, y: usize, degrees: i16) {
 }
 
 async fn cli(args: &[&str]) -> Result<Value> {
+    #[cfg(windows)]
     let exe = crate::cua::verified_exe(
         "dccmcp.exe",
         "805376d1bc1adb1650c7363dd0b382809810be15a0f16a36bbf3cc8094f13592",
     )?;
+    #[cfg(target_os = "macos")]
+    let exe = crate::cua::verified_exe(
+        "dccmcp",
+        "65008bf5f2c94416c64fbf9d95dbff061edb3c3897e2f6b6013911959a66a1af",
+    )?;
     let out = timeout(
         Duration::from_secs(25),
-        Command::new(exe)
+        crate::cua::child_process(exe)
             .args([
                 "--no-auto-gateway",
                 "--gateway",
@@ -218,7 +224,6 @@ async fn cli(args: &[&str]) -> Result<Value> {
             .env_remove("CUEMESH_TOKEN")
             .env_remove("DCC_MCP_BASE_URL")
             .env_remove("DCC_MCP_GATEWAY_PROFILE")
-            .creation_flags(0x08000000)
             .kill_on_drop(true)
             .stderr(Stdio::null())
             .output(),
@@ -248,7 +253,9 @@ pub async fn instances() -> Result<Vec<Value>> {
 }
 pub async fn resolve(t: &Target) -> Result<Value> {
     ensure!(
-        t.app_name.eq_ignore_ascii_case("blender.exe"),
+        t.app_name
+            .trim_end_matches(".exe")
+            .eq_ignore_ascii_case("blender"),
         "目标并非 Blender"
     );
     let all = instances().await?;

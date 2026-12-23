@@ -6,7 +6,7 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{io::AsyncWriteExt, time::timeout};
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -39,8 +39,7 @@ pub async fn request(
     )?;
     data.push(b'\n');
     let path = std::env::current_exe()?.with_file_name("dcc-buddy-powerpoint.exe");
-    let mut child = Command::new(path)
-        .creation_flags(0x08000000)
+    let mut child = crate::cua::child_process(path)
         .kill_on_drop(true)
         .env_remove("CUEMESH_TOKEN")
         .stdin(Stdio::piped())

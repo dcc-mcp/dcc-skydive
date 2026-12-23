@@ -21,6 +21,11 @@ pub fn model_dir() -> PathBuf {
         .with_file_name("model")
 }
 impl Recognizer {
+    pub fn reset(&mut self) {
+        self.stream = self.model.create_stream();
+        self.samples = 0;
+        self.last.clear();
+    }
     pub fn load(dir: &Path) -> Result<Self> {
         let file = |name: &str| -> Result<Option<String>> {
             let p = dir.join(name);
@@ -93,9 +98,7 @@ impl Recognizer {
             (8000..=RATE).contains(&rate) && wave.samples().len() < rate as usize * 30,
             "仅接受 30 秒以内的语音"
         );
-        self.stream = self.model.create_stream();
-        self.samples = 0;
-        self.last.clear();
+        self.reset();
         self.stream
             .accept_waveform(rate as i32, &vec![0.; rate as usize / 2]);
         let mut out = Vec::new();
