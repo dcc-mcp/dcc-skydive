@@ -95,7 +95,9 @@ impl Edit {
                 .call("accessibility_snapshot", json!({"disable_diff":true}))
                 .await?;
             timing::mark("field_observed");
-            let item = session::pick(&before, &self.label)?;
+            let Ok(item) = session::pick(&before, &self.label) else {
+                return Ok(ResultState::Unavailable);
+            };
             self.check(item, field.target.pid)?;
             let body = session::field_parameters(&action, &before)?;
             running(turn.mode)?;

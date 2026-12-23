@@ -47,7 +47,13 @@ fn decode(raw: &str) -> Result<Proposal> {
     serde_json::from_str(raw).context("没有得到可核对的计划，未执行。请换一种说法")
 }
 pub enum Decision {
-    Route(Target, Scope, Intent, String),
+    Route(
+        Target,
+        Scope,
+        Intent,
+        String,
+        Option<Box<crate::session::FieldRead>>,
+    ),
     Reply(String),
     NeedsModel(String, Routing),
     Computer(crate::computer::Outcome),
@@ -670,7 +676,7 @@ pub(crate) async fn route(
     };
     let t = choose(&items, &name, foreground)?.clone();
     ensure!(!mode.has_changed().unwrap_or(true), "已停止");
-    Ok(Decision::Route(t, scope, cmd, caption))
+    Ok(Decision::Route(t, scope, cmd, caption, None))
 }
 
 fn advice(text: &str) -> Result<String> {

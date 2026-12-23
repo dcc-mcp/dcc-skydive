@@ -35,6 +35,8 @@ pub(super) enum Step {
     Scroll {
         point: [u16; 2],
         lines: i16,
+        #[serde(default)]
+        modifiers: Vec<String>,
     },
     Press {
         keys: String,
@@ -133,8 +135,11 @@ impl Next {
 impl Step {
     /// A negative constraint can only reduce the planner's authority.
     /// It never supplies a target or selects an action.
-    pub fn respects_user_limit(&self, goal: &str) -> bool {
+    pub fn respects_user_limit(&self, goal: &str, purpose: &str) -> bool {
         let words = crate::intent::normalize(goal);
+        if matches!(self, Self::Click { .. }) && named_click_exception(&words, purpose) {
+            return true;
+        }
         let hover_only = [
             "不要点击",
             "不要单击",
@@ -201,7 +206,11 @@ impl Step {
                 }
                 a
             }
-            Self::Scroll { point, lines } => {
+            Self::Scroll {
+                point,
+                lines,
+                modifiers,
+            } => {
                 ensure!(
                     cfg!(windows) && (-12..=12).contains(lines) && *lines != 0,
                     "请缩小滚动范围"
@@ -210,6 +219,9 @@ impl Step {
                 body["action"] = json!("scroll");
                 body["scroll_y"] = json!(lines);
                 body["scroll_by"] = json!("line");
+                if !modifiers.is_empty() {
+                    body["modifiers"] = json!(modifier_keys(modifiers)?);
+                }
                 body
             }
             Self::Press { keys } => {
@@ -260,9 +272,84 @@ impl Step {
     }
 }
 
+// A narrow exception for two explicit, distinct names. A global ban, a
+// missing label or a proposed purpose naming the excluded control still
+// blocks the click. This cannot authorize typing or other input.
+fn named_click_exception(goal: &str, purpose: &str) -> bool {
+    let goal = goal.trim_end_matches(['。', '！', '!', '.']);
+    let Some((positive, negative)) = goal.split_once(['，', ',', '；', ';']) else {
+        return false;
+    };
+    let Some(want) = positive
+        .strip_prefix("点击")
+        .or_else(|| positive.strip_prefix("请点击"))
+    else {
+        return false;
+    };
+    let Some(excluded) = negative
+        .strip_prefix("不要点击")
+        .or_else(|| negative.strip_prefix("别点击"))
+    else {
+        return false;
+    };
+    let label = |s: &str| {
+        !s.is_empty()
+            && s.chars().count() <= 32
+            && s.chars().all(char::is_alphanumeric)
+            && ![
+                "点击", "单击", "悬停", "任何", "所有", "其他", "鼠标", "一下", "它",
+            ]
+            .iter()
+            .any(|w| s.contains(w))
+    };
+    let purpose = crate::intent::normalize(purpose);
+    label(want)
+        && label(excluded)
+        && !want.contains(excluded)
+        && !excluded.contains(want)
+        && purpose.contains(want)
+        && !purpose.contains(excluded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_named_exclusion_is_not_a_global_click_prohibition() {
+        let goal = "点击确定，不要点击取消";
+        let click = Step::Click {
+            point: [1, 2],
+            modifiers: vec![],
+        };
+        assert!(click.respects_user_limit(goal, "点击确定按钮"));
+        assert!(!click.respects_user_limit(goal, "点击取消按钮"));
+        assert!(!click.respects_user_limit(goal, "选择按钮"));
+        assert!(!click.respects_user_limit("点击确定，不要点击任何位置", "点击确定"));
+        assert!(!click.respects_user_limit("点击确定，不要点击", "点击确定"));
+        assert!(
+            !Step::Press {
+                keys: "Enter".into()
+            }
+            .respects_user_limit(goal, "点击确定")
+        );
+    }
+    #[test]
+    #[cfg(windows)]
+    fn visual_scroll_preserves_explicit_modifiers_without_inventing_keys() {
+        let scroll = |keys: &[&str]| {
+            serde_json::from_value::<Step>(
+                json!({"action":"scroll","point":[400,500],"lines":-3,"modifiers":keys}),
+            )
+            .unwrap()
+            .input([800, 600], "")
+        };
+        let zoom = scroll(&["Ctrl"]).unwrap();
+        assert_eq!(zoom["modifiers"], json!(["Ctrl"]));
+        assert_eq!(zoom["scroll_y"], -3);
+        assert!(scroll(&[]).unwrap().get("modifiers").is_none());
+        assert!(scroll(&["Win"]).is_err());
+        assert!(scroll(&["Shift", "Shift"]).is_err());
+    }
     #[test]
     fn a_hover_never_includes_a_button_or_modifier() {
         let input = Step::Move { point: [220, 310] }
@@ -275,19 +362,19 @@ mod tests {
             "Hover only",
             "Move without clicking",
         ] {
-            assert!(Step::Move { point: [1, 2] }.respects_user_limit(goal));
+            assert!(Step::Move { point: [1, 2] }.respects_user_limit(goal, "移动"));
             assert!(
                 !Step::Click {
                     point: [1, 2],
                     modifiers: vec![]
                 }
-                .respects_user_limit(goal)
+                .respects_user_limit(goal, "点击")
             );
             assert!(
                 !Step::Press {
                     keys: "Enter".into()
                 }
-                .respects_user_limit(goal)
+                .respects_user_limit(goal, "按键")
             );
         }
         assert!(

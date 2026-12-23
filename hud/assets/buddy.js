@@ -380,6 +380,7 @@ function renderKeys(data){
 }
 function live(e){
  const v=e.data||{}
+ if(['live.transcript.done','live.transcript.rejected','live.interrupted'].includes(e.event))clearLiveCaption()
  switch(e.event){
    case 'live.transcript.done':log(v.text,'mine',false);responsePending=true;break
    case 'live.reply.delta':
@@ -387,11 +388,35 @@ function live(e){
      messagePart.textContent+=v.delta||'';break
    case 'live.reply.done':
      messagePart?.remove();messagePart=null;responsePending=false
+     if(v.cancelled)break
      log((v.failed?'回复失败 · ':'模型回复 · ')+(v.text||'未收到正文'),v.failed?'warn':'');break
    case 'live.transcript.rejected':responsePending=false;notice('转写未获接收，请检查会话','warn');break
    case 'live.interrupted':messagePart=null;responsePending=false;break
    default:if(e.event.includes('approval')){log('请在 CueMesh 原会话核对待批准操作','warn');notice('请在原会话核对待批准操作','warn',0)}
  }
+}
+let liveCaption,captionTimer
+function clearLiveCaption(){
+ clearTimeout(captionTimer)
+ liveCaption?.remove()
+ liveCaption=null
+}
+function showLiveCaption(text){
+ if(kind!=='rtc'||muted||page!=='chat'||!text||draft||pending)return
+ if(!liveCaption){
+   liveCaption=document.createElement('div')
+   liveCaption.className='bubble note'
+   $('intro').hidden=true
+   $('timeline').append(liveCaption)
+ }
+ liveCaption.textContent='本机预听 · '+text
+ if(following)$('timeline').scrollTop=$('timeline').scrollHeight
+ clearTimeout(captionTimer)
+ captionTimer=setTimeout(clearLiveCaption,3600)
+ const visible=liveCaption
+ requestAnimationFrame(()=>requestAnimationFrame(()=>{
+   if(liveCaption===visible&&page==='chat')dispatch('painted',{stage:'rtc_caption'})
+ }))
 }
 function key(action){
  switch(action){
@@ -405,10 +430,12 @@ function key(action){
  }
 }
 window.receive=e=>{
+ if(e.op==='rtc_caption'){showLiveCaption(e.text);return}
  if(e.op.startsWith('rtc_')){window.buddyPeer(e);return}
  const msg=e.message||''
  if(e.op==='level'){audioLevel(e);return}
  const heardLive=e.op==='live'&&e.event==='live.transcript.done'
+ if(['mute','stopped','ended','new_session'].includes(e.op))clearLiveCaption()
  if(heardLive||['starting','partial','user','result'].includes(e.op)){
    const stage=heardLive?'live_final':e.pending?'approval':e.verified?'verified':e.visual?'visual_result':e.op
    requestAnimationFrame(()=>requestAnimationFrame(()=>dispatch('painted',{stage})))

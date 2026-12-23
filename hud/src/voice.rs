@@ -14,6 +14,9 @@ use std::{
 };
 use tokio::sync::{Mutex, MutexGuard, watch};
 
+mod live_caption;
+pub(crate) use live_caption::LiveCaption;
+
 // Retain expensive model weights, never a previous stream's samples or transcript.
 static LOCAL_MODEL: Mutex<Option<Recognizer>> = Mutex::const_new(None);
 pub async fn prepare() -> Result<MutexGuard<'static, Option<Recognizer>>> {

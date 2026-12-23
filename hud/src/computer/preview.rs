@@ -6,6 +6,8 @@ use super::{Scope, cua, decision};
 use crate::{
     Emit,
     cua::{Binding, Lease, Target},
+    intent::{Action, Intent},
+    session::FieldRead,
     timing,
 };
 use anyhow::{Result, ensure};
@@ -15,22 +17,54 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
 pub struct Preview {
     binding: Binding,
-    transfer: oneshot::Sender<bool>,
-    task: JoinHandle<Result<Option<Lease>>>,
+    transfer: oneshot::Sender<()>,
+    task: JoinHandle<Result<Option<Prepared>>>,
+}
+enum Prepared {
+    Pixels(Box<Lease>),
+    Field(Box<FieldRead>),
+}
+
+// A dropped sender means the voice session stopped or was superseded.
+fn claimed(request: &mut oneshot::Receiver<()>) -> Option<bool> {
+    match request.try_recv() {
+        Ok(()) => Some(true),
+        Err(oneshot::error::TryRecvError::Empty) => Some(false),
+        Err(oneshot::error::TryRecvError::Closed) => None,
+    }
+}
+impl Prepared {
+    fn lease(&mut self) -> &mut Lease {
+        match self {
+            Self::Pixels(lease) => lease,
+            Self::Field(field) => &mut field.lease,
+        }
+    }
+}
+
+// This is a speculative read hint, never a decision. The model still has
+// to supply a complete literal edit from the matching live run.
+fn field_hint(words: &str) -> Option<Action> {
+    let (app, intent, _) = crate::mandarin::controls(words)?;
+    if !app.is_empty() || !crate::preferences::direct(&intent, true, false, false) {
+        return None;
+    }
+    let Intent::Act(edit @ Action::Fill(..)) = intent else {
+        return None;
+    };
+    Some(edit)
 }
 impl Preview {
     pub fn begin(binding: Binding, emit: Emit) -> Self {
-        let (transfer, mut request) = oneshot::channel::<bool>();
+        let (transfer, mut request) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut windows = cua::matching_windows(Some(binding)).await?;
             let target = windows
                 .pop()
                 .ok_or_else(|| anyhow::anyhow!("已限定的窗口不可见"))?;
             decision::allowed_application(&target.app_name)?;
-            let ready = match request.try_recv() {
-                Ok(false) | Err(oneshot::error::TryRecvError::Closed) => return Ok(None),
-                Ok(true) => true,
-                Err(oneshot::error::TryRecvError::Empty) => false,
+            let Some(ready) = claimed(&mut request) else {
+                return Ok(None);
             };
             let identity = format!(
                 "provider=dcc-cua runtime={} pid={} hwnd={}",
@@ -46,14 +80,9 @@ impl Preview {
                 return Err(e);
             }
             timing::mark("preview_ready_locally");
-            if ready
-                || matches!(
-                    timeout(Duration::from_secs(60), request).await,
-                    Ok(Ok(true))
-                )
-            {
+            if ready || matches!(timeout(Duration::from_secs(60), request).await, Ok(Ok(()))) {
                 timing::mark("preview_transferred");
-                return Ok(Some(lease));
+                return Ok(Some(Prepared::Pixels(Box::new(lease))));
             }
             lease.stop().await?;
             timing::mark("preview_released");
@@ -65,29 +94,126 @@ impl Preview {
             task,
         }
     }
-    pub async fn take(self, target: &Target) -> Result<Option<Lease>> {
+    /// Only called for an already scoped live call after a final transcript.
+    /// Release the pixel task before requesting the narrower field lease.
+    pub fn prepare_field(self, words: &str) -> Self {
+        let Some(action) = field_hint(words).filter(|_| cfg!(windows)) else {
+            return self;
+        };
+        let binding = self.binding;
+        let (transfer, mut request) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let Some(mut initial) = self.finish().await? else {
+                return Ok(None);
+            };
+            let target = initial.lease().target.clone();
+            initial.lease().stop().await?;
+            let Some(mut ready) = claimed(&mut request) else {
+                return Ok(None);
+            };
+            timing::mark("field_preparing");
+            let mut lease = Lease::start(target, Scope::Field).await?;
+            if !ready {
+                let Some(claim) = claimed(&mut request) else {
+                    lease.stop().await?;
+                    return Ok(None);
+                };
+                ready = claim;
+            }
+            let mut read = FieldRead::read(lease, action).await?;
+            timing::mark("field_prepared_locally");
+            if ready {
+                return Ok(Some(Prepared::Field(Box::new(read))));
+            }
+            let accepted = timeout(Duration::from_secs(20), request).await;
+            if matches!(accepted, Ok(Ok(()))) {
+                return Ok(Some(Prepared::Field(Box::new(read))));
+            }
+            read.lease.stop().await?;
+            timing::mark("field_preview_released");
+            ensure!(accepted.is_ok(), "字段预读已过期，未执行");
+            Ok(None)
+        });
+        Self {
+            binding,
+            transfer,
+            task,
+        }
+    }
+
+    async fn finish(self) -> Result<Option<Prepared>> {
+        let _ = self.transfer.send(());
+        self.task.await?
+    }
+    async fn checked(self, target: &Target) -> Result<Option<Prepared>> {
         ensure!(
             self.binding == (target.pid, target.window_id),
             "窗口预读与授权目标不同"
         );
-        let _ = self.transfer.send(true);
-        let Some(mut lease) = self.task.await?? else {
+        let Some(mut prepared) = self.finish().await? else {
             return Ok(None);
         };
-        if lease.target.title != target.title
-            || lease.target.app_name != target.app_name
-            || lease.target.class_name != target.class_name
-        {
-            lease.stop().await?;
+        if !prepared.lease().target.same_window(target) {
+            prepared.lease().stop().await?;
             anyhow::bail!("预读期间窗口已变化，未发送画面或操作");
         }
-        Ok(Some(lease))
+        Ok(Some(prepared))
     }
-    pub async fn release(self) -> Result<()> {
-        let _ = self.transfer.send(false);
-        if let Some(mut lease) = self.task.await?? {
-            lease.stop().await?
+    pub async fn take(self, target: &Target) -> Result<Option<Lease>> {
+        match self.checked(target).await? {
+            Some(Prepared::Pixels(lease)) => Ok(Some(*lease)),
+            Some(Prepared::Field(mut field)) => {
+                field.lease.stop().await?;
+                Ok(None)
+            }
+            None => Ok(None),
         }
-        Ok(())
+    }
+    pub async fn field(self, target: &Target) -> Result<Option<Box<FieldRead>>> {
+        match self.checked(target).await? {
+            Some(Prepared::Field(read)) => Ok(Some(read)),
+            Some(Prepared::Pixels(mut lease)) => {
+                lease.stop().await?;
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_caller_cannot_claim_prepared_state() {
+        let (tx, mut rx) = oneshot::channel();
+        assert_eq!(claimed(&mut rx), Some(false));
+        drop(tx);
+        assert_eq!(claimed(&mut rx), None);
+        let (tx, mut rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert_eq!(claimed(&mut rx), Some(true));
+    }
+
+    #[test]
+    fn read_hint_does_not_admit_a_target_switch_question_or_batch() {
+        assert_eq!(
+            field_hint("把标题填成白云。"),
+            Some(Action::Fill("标题".into(), "白云".into()))
+        );
+        for text in [
+            "打开画布",
+            "把标题填成白云，然后打开网格",
+            "改为高山",
+            "把密码填成白云",
+            "把标题改为白云吗",
+            "在另一个窗口里把标题填成白云",
+            "把标题填成白云\n继续",
+            "输入停止",
+            "不要了，改成别的",
+        ] {
+            assert_eq!(field_hint(text), None, "{text}");
+        }
     }
 }

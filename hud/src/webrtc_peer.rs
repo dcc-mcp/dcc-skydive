@@ -296,10 +296,9 @@ impl Peer {
         self.mic.write_sample(self.ssrc, 111, &sample, &[]).await?;
         Ok(())
     }
-    pub async fn cancel_audio(&self) -> Result<()> {
-        self.events
-            .send_text(r#"{"type":"response.cancel"}"#)
-            .await?;
+    pub async fn cancel_audio(&self, response: &str) -> Result<()> {
+        let event = serde_json::json!({"type":"response.cancel","response_id":response});
+        self.events.send_text(&event.to_string()).await?;
         Ok(())
     }
     pub async fn close(&self) {

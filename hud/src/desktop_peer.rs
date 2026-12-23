@@ -52,13 +52,17 @@ fn diagnostic(event: &str) -> Result<()> {
         "transcribed" => timing::mark("rtc_remote_transcription"),
         "rtp" => timing::mark("rtc_inbound_packets"),
         "energy" => timing::mark("rtc_inbound_energy"),
+        "cancel_idle" => timing::mark("rtc_cancel_idle"),
+        "cancel_race" => timing::mark("rtc_cancel_race"),
+        "cancel_sent" => timing::mark("rtc_cancel_sent"),
+        "cancel_unsent" => timing::mark("rtc_cancel_unsent"),
         "renderer_blocked" => timing::mark("rtc_playback_blocked"),
         "invalid_answer" => bail!("Desktop WebRTC 无法应用通话应答，请核对 CueMesh 与 Codex 版本"),
         "unsupported" => bail!("内置 WebView 不支持此 WebRTC 通话。可在设置切换 Rust 通话引擎"),
         "disconnected" => bail!("Desktop WebRTC 音频连接已断开，可切回本机识别"),
         "backlog" => bail!("通话发送队列积压，已停止，避免发出不完整指令"),
         "autoplay" => bail!("系统未允许通话音频播放，请点击语音按钮重试"),
-        "provider_error" => bail!("Codex 语音服务拒绝本次通话，请核对原会话"),
+        "provider_error" => bail!("Codex 返回了通话错误，已断开。请核对原会话"),
         _ => (),
     }
     Ok(())
@@ -188,7 +192,7 @@ impl Dial {
         let settled = Arc::new(AtomicBool::new(false));
         let reply_seen = settled.clone();
         let seen = heard.clone();
-        let notify = emit.clone();
+        let (mut captions, notify) = crate::voice::LiveCaption::start(self.agent.computer, emit);
         let events = live_call::follow(
             client.clone(),
             call.into(),
@@ -224,11 +228,13 @@ impl Dial {
                         Mode::Stop|Mode::Hangup=>break,
                         Mode::Mute|Mode::Listen=>{
                             muted=action==Mode::Mute;
+                            captions.reset();
                             emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
                             emit(json!({"op":"mute","muted":muted}));
                         }
                         Mode::Quiet|Mode::Interrupt=>{
-                            emit(json!({"op":"rtc_quiet","id":self.id}));
+                            if action==Mode::Interrupt { captions.reset(); }
+                            emit(json!({"op":"rtc_quiet","id":self.id,"interrupt":action==Mode::Interrupt}));
                             emit(json!({"op":"quiet","message":if action==Mode::Quiet{"已停止播放"}else{"已停播，正在取消任务"}}));
                             if action==Mode::Interrupt{
                                 let (c,id,notify)=(client.clone(),call.to_owned(),emit.clone());
@@ -280,6 +286,7 @@ impl Dial {
                     if !muted{
                         if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":rms(&frame)}));level=Instant::now()}
                         send_frame(emit,self.id,&frame);
+                        captions.feed(&frame);
                     }
                 }
             }

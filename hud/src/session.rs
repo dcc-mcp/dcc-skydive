@@ -13,6 +13,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod field_read;
+pub(crate) use field_read::FieldRead;
+
 pub struct Session {
     gate: Arc<Mutex<SessionGate>>,
     tx: mpsc::Sender<(Intent, String)>,
@@ -34,13 +37,22 @@ impl Drop for Session {
     }
 }
 impl Session {
-    pub fn start(target: Target, scope: Scope, emit: Emit) -> Self {
+    pub fn start(
+        target: Target,
+        scope: Scope,
+        emit: Emit,
+        prepared: Option<Box<FieldRead>>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<(Intent, String)>(1);
         let gate = Arc::new(Mutex::new(SessionGate::default()));
         let local = gate.clone();
         tokio::spawn(async move {
-            let mut host = match Lease::start(target, scope).await {
-                Ok(lease) => lease,
+            let opened = match prepared {
+                Some(field) => field.bind(&target, scope).await,
+                None => Lease::start(target, scope).await.map(|lease| (lease, None)),
+            };
+            let (mut host, read) = match opened {
+                Ok(parts) => parts,
                 Err(e) => {
                     emit(json!({"op":"lost","message":e.to_string()}));
                     emit(json!({"op":"released","ok":false}));
@@ -63,6 +75,7 @@ impl Session {
             let mut machine = Machine {
                 scope,
                 gate: local,
+                read,
                 seq: 0,
                 pending: None,
                 grid: None,
@@ -125,6 +138,7 @@ struct Pending {
 struct Machine {
     gate: Arc<Mutex<SessionGate>>,
     scope: Scope,
+    read: Option<field_read::Evidence>,
     seq: u64,
     pending: Option<Pending>,
     grid: Option<Grid>,
@@ -535,6 +549,13 @@ impl Machine {
     }
     async fn run(&mut self, lease: &mut Lease, cmd: Intent, caption: &str) -> Result<Value> {
         let pending = self.pending.take();
+        if let Some(read) = self.read.take() {
+            // A pre-read is only the comparison baseline. Confirmation below
+            // must still observe a new control token and admit it at the gate.
+            self.pending = Some(read.admit(cmd, caption)?);
+            crate::timing::mark("field_baseline_matched");
+            return Ok(json!({"pending":true,"message":caption}));
+        }
         if matches!(cmd, Intent::Clear | Intent::Cancel) {
             self.grid = None;
             return Ok(json!({"message":"已清除提示和待确认操作"}));
@@ -570,6 +591,9 @@ impl Machine {
             let now = Instant::now();
             let (s, obs) = self.observe(lease).await?;
             let observed = now.elapsed();
+            if self.scope == Scope::Field {
+                field_read::validate(&plan.action, &s, lease.target.pid)?;
+            }
             ensure!(
                 plan.at.elapsed() < Duration::from_secs(20)
                     && preview(&plan.action, &s, self.grid)? == plan.before,
@@ -610,6 +634,7 @@ impl Machine {
         }
         match &cmd {
             Intent::Act(Action::Document(op)) => return self.document(lease, op, None).await,
+            Intent::Act(Action::Fill(..)) if self.scope == Scope::Field => (),
             Intent::Act(a) => {
                 ensure!(
                     self.scope != Scope::Guide,
@@ -627,6 +652,11 @@ impl Machine {
             _ => bail!("无效指令"),
         }
         let (s, _) = self.observe(lease).await?;
+        if self.scope == Scope::Field
+            && let Intent::Act(ref action) = cmd
+        {
+            field_read::validate(action, &s, lease.target.pid)?;
+        }
         match cmd {
             Intent::Grid => {
                 let area = source(&s)?;

@@ -1,12 +1,13 @@
 import { dialVoiceCall, type VoiceDial, type PeerConnectionLike } from './desktop/peer'
+import { ResponseGate } from './responseGate'
 
-type Command = { op:string; id:number; sdp?:string; data?:string; muted?:boolean; silent?:boolean }
+type Command = { op:string; id:number; sdp?:string; data?:string; muted?:boolean; silent?:boolean; interrupt?:boolean }
 type Call = {
   id:number; context:AudioContext; transmit:MediaStreamAudioDestinationNode;
   dial?:VoiceDial; pc?:RTCPeerConnection; output:GainNode; analyser:AnalyserNode;
-  incoming?:MediaStreamAudioSourceNode; active:boolean; muted:boolean; quiet:boolean;
-  speakerOff:boolean; connected:boolean; channel:boolean; heardNew:boolean;
-  endsAt:number; scheduled:Set<AudioBufferSourceNode>; frame:number; previousResponse?:string
+  incoming?:MediaStreamAudioSourceNode; active:boolean; muted:boolean; playback:ResponseGate;
+  speakerOff:boolean; connected:boolean; channel:boolean;
+  endsAt:number; scheduled:Set<AudioBufferSourceNode>; frame:number;
   sink?:HTMLAudioElement; stats?:number
 }
 let current:Call|undefined
@@ -43,7 +44,7 @@ function outputLevel(call:Call) {
     let sum=0
     for (const sample of samples)sum+=sample*sample
     const value=Math.sqrt(sum/samples.length)
-    const audible=call.connected&&!call.speakerOff&&!call.quiet&&value>.003
+    const audible=call.connected&&!call.speakerOff&&!call.playback.quiet&&value>.003
     if(audible){
       if(!wasAudible)report(call,'output')
       window.receive({op:'level',value,output:true})
@@ -54,7 +55,7 @@ function outputLevel(call:Call) {
   poll()
 }
 function applyOutput(c:Call) {
-  c.output.gain.value=(c.speakerOff||c.quiet||!c.connected)?0:1
+  c.output.gain.value=(c.speakerOff||c.playback.quiet||!c.connected)?0:1
 }
 function ready(c:Call){
   if(c.connected||!c.active||!c.channel||c.pc?.connectionState!=='connected')return
@@ -78,8 +79,8 @@ async function open(id:number,silent:boolean){
   if(current)close(current)
   const ctx=new AudioContext({latencyHint:'interactive',sampleRate:48000})
   const c:Call={id,context:ctx,transmit:ctx.createMediaStreamDestination(),output:ctx.createGain(),
-    analyser:ctx.createAnalyser(),active:true,muted:false,quiet:false,speakerOff:silent,connected:false,
-    channel:false,heardNew:false,endsAt:0,frame:0,scheduled:new Set()}
+    analyser:ctx.createAnalyser(),active:true,muted:false,playback:new ResponseGate(),speakerOff:silent,connected:false,
+    channel:false,endsAt:0,frame:0,scheduled:new Set()}
   current=c
   c.output.gain.value=0
   c.analyser.fftSize=1024
@@ -114,15 +115,10 @@ async function open(id:number,silent:boolean){
       },
       onEventsChannelOpen:()=>{c.channel=true;ready(c)},
       onRealtimeEvent:event=>{
-        if(event.type==='input_audio_buffer.speech_started')c.heardNew=true
-        if(event.type==='response.created'){
-          const rid=(event.response as {id?:string}|undefined)?.id
-          if(rid&&rid!==c.previousResponse&&(!c.quiet||c.heardNew)){
-            c.previousResponse=rid;c.quiet=false;c.heardNew=false;applyOutput(c)
-          }
-        }
+        const outcome=c.playback.receive(event)
+        if(outcome==='admit')applyOutput(c)
+        else if(outcome)report(c,outcome)
         if(event.type==='conversation.item.input_audio_transcription.completed')report(c,'transcribed')
-        if(event.type==='error')report(c,'provider_error')
       }
     })
     if(!c.active){dial.close();return}
@@ -170,9 +166,13 @@ export function handleVoicePeer(e:Command){
       if(c.muted)clearFrames(c)
       c.dial?.setMuted(c.muted);break
     case 'rtc_output':c.speakerOff=!!e.silent;applyOutput(c);break
-    case 'rtc_quiet':
-      c.quiet=true;c.heardNew=false;applyOutput(c)
-      c.dial?.sendEvent({type:'response.cancel'});break
+    case 'rtc_quiet': {
+      const cancel=c.playback.stop(e.interrupt===true)
+      applyOutput(c)
+      if(cancel)report(c,c.dial?.sendEvent(cancel)?'cancel_sent':'cancel_unsent')
+      else if(e.interrupt)report(c,'cancel_idle')
+      break
+    }
     case 'rtc_close':close(c);break
   }
 }

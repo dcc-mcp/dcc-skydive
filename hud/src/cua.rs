@@ -70,6 +70,13 @@ pub struct Target {
 }
 
 impl Target {
+    pub fn same_window(&self, current: &Self) -> bool {
+        self.pid == current.pid
+            && self.window_id == current.window_id
+            && self.app_name == current.app_name
+            && self.class_name == current.class_name
+            && self.title == current.title
+    }
     pub fn matches(&self, obj: &Value) -> bool {
         self.pid != 0
             && self.window_id != 0
@@ -379,6 +386,15 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
             .as_str()
             .or_else(|| v["message"].as_str())
             .unwrap_or("请求未获准");
+        if v["code"] == "interactive_desktop_unavailable"
+            || reason.contains("InteractiveDesktopUnavailable")
+        {
+            crate::timing::mark("desktop_unavailable");
+            if v.pointer("/details/input_sent").and_then(Value::as_str) == Some("not_sent") {
+                bail!("暂时无法核实桌面控制权限，本次输入未发送。请回到原桌面后重新确认。")
+            }
+            bail!("暂时无法核实桌面控制权限，已暂停。请核对目标窗口的实际结果。")
+        }
         if reason.contains("TargetOccluded") {
             crate::timing::mark("target_occluded");
             let details = v.pointer("/details").unwrap_or(&v);
@@ -570,6 +586,25 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_missing_desktop_is_not_a_missing_target_or_a_retry_instruction() {
+        let mut wire = json!({"id":1,"result":{"isError":true,"structuredContent":{
+            "code":"interactive_desktop_unavailable","details":{"input_sent":"not_sent"}
+        }}});
+        assert!(
+            unwrap_result(&wire, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("未发送")
+        );
+        wire["result"]["structuredContent"]["details"] = Value::Null;
+        assert!(
+            !unwrap_result(&wire, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("未发送")
+        );
+    }
     #[test]
     fn no_cross_target_or_stale_wire() {
         let t = Target {

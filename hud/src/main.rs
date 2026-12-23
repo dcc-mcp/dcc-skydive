@@ -214,7 +214,10 @@ impl App {
         let proxy = self.proxy.clone();
         Arc::new(move |value| {
             if matches!(lane, Lane::Voice(_))
-                && matches!(value["op"].as_str(), Some("partial" | "final"))
+                && matches!(
+                    value["op"].as_str(),
+                    Some("partial" | "final" | "rtc_caption")
+                )
                 && value["text"].as_str().is_some_and(interruption::early)
             {
                 timing::mark("cut_phrase");
@@ -235,17 +238,29 @@ impl App {
         platform::overlay(&self.guide, None);
     }
     fn stop_voice(&mut self, mode: Mode) {
+        let held = self.voice_kind == "rtc"
+            && self
+                .computer_updates
+                .as_ref()
+                .is_some_and(computer::Updates::held);
         self.preview = None;
         if self.desktop_events.take().is_some() {
             self.show(json!({"op":"rtc_close","id":self.voice_epoch}))
         }
         self.live_utterance = None;
+        self.live_goal.clear();
+        self.cut_early = false;
         self.voice_epoch += 1;
         if let Some(v) = self.voice.take() {
             v.signal(mode);
         }
         self.remote = false;
         self.voice_kind = "";
+        if held {
+            // The old voice lane's ended event will be stale after hangup.
+            // No future receipt can release this pending amendment.
+            self.withdraw(true, true);
+        }
         self.show(json!({"op":"ended"}));
     }
     fn clear_draft(&mut self) {
@@ -260,7 +275,12 @@ impl App {
     }
     fn resume(&mut self, id: u64, computer_once: bool) -> Result<()> {
         ensure!(
-            !self.busy && !self.pending && (!self.remote || (self.prefs.computer && computer_once)),
+            !self.busy
+                && !self.pending
+                && (!self.remote
+                    || (self.voice_kind == "rtc"
+                        && self.prefs.computer == computer_once
+                        && (computer_once || helium::selected(&self.agent.choice)))),
             "请等待当前任务结束"
         );
         let turn = self
@@ -270,8 +290,28 @@ impl App {
             self.show(json!({"op":"draft_cleared"}))
         }
         let (text, routing) = turn?;
+        ensure!(
+            !self.remote || routing.replacement,
+            "通话中只可继续本轮改口"
+        );
         self.plan_with_permission(decision::Goal::Text(text), routing, computer_once);
         Ok(())
+    }
+    fn revoke_for_replacement(&mut self, already_stopped: bool) {
+        if self.visual_goal.is_none() && self.live_utterance.is_some() {
+            self.visual_goal = Some(self.live_goal.clone());
+        }
+        // A typed command can arrive between the interruption partial and
+        // the final replacement. It must not retain an earlier input grant.
+        if !already_stopped
+            || self.busy
+            || self.pending
+            || self.session.is_some()
+            || self.planning.is_some()
+            || self.consent.waiting()
+        {
+            self.withdraw(true, false);
+        }
     }
     fn offer_replacement(&mut self, new_request: &str, file: bool) -> Result<()> {
         let previous = self.visual_goal.take();
@@ -299,7 +339,7 @@ impl App {
         ) {
             consent::Prompt::Locked => json!({"op":"local_limit"}),
             consent::Prompt::Ask => {
-                json!({"op":"request_consent","id":self.plan_epoch,"text":words,"agent":self.agent.choice.agent,"computer":self.prefs.direct&&(!file||bound.is_some()),"replacement":true,"live":self.remote})
+                json!({"op":"request_consent","id":self.plan_epoch,"text":words,"agent":self.agent.choice.agent,"computer":self.prefs.direct&&(!file||bound.is_some())&&(!self.remote||self.prefs.computer),"replacement":true,"live":self.remote&&self.prefs.computer})
             }
         };
         self.show(event);
@@ -522,9 +562,7 @@ impl App {
                 return Ok(());
             }
             Some(Request::Replace(next)) => {
-                if !cut {
-                    self.withdraw(true, false)
-                }
+                self.revoke_for_replacement(cut);
                 timing::mark("replacement_received");
                 if self.prefs.computer || self.visual_goal.is_some() {
                     return self.offer_replacement(next, file);
@@ -680,11 +718,17 @@ impl App {
                 } else if let Some((name, cmd, caption)) = computer::spoken_edit(&goal) {
                     timing::mark("live_field_selected");
                     async {
-                        if let Some(p) = preview {
-                            p.release().await?;
+                        let mut route = decision::route(name, cmd, caption, routing, &rx).await?;
+                        if let decision::Decision::Route(t, scope, _, _, read) = &mut route {
+                            decision::allowed_application(&t.app_name)?;
+                            *scope = cua::Scope::Field;
+                            if let Some(p) = preview {
+                                *read = p.field(t).await?;
+                            }
                         }
+                        ensure!(!rx.has_changed().unwrap_or(true), "已停止，未执行字段操作");
                         ensure!(updates.seal_if_idle(), "目标有新补充，本次字段修改已暂停");
-                        decision::route(name, cmd, caption, routing, &rx).await
+                        Ok(route)
                     }
                     .await
                 } else {
@@ -740,7 +784,7 @@ impl App {
                 };
                 self.show(event);
             }
-            Ok(decision::Decision::Route(t, scope, cmd, caption)) => {
+            Ok(decision::Decision::Route(t, scope, cmd, caption, read)) => {
                 self.armed_fixture = false;
                 self.run_direct = preferences::direct(&cmd, self.run_direct, false, false);
                 ensure!(
@@ -769,6 +813,7 @@ impl App {
                     t,
                     scope,
                     self.callback(Lane::Window(self.window_epoch)),
+                    read,
                 ));
             }
             other => {
@@ -894,6 +939,7 @@ impl App {
             Command::Painted { stage } => match stage.as_str() {
                 "starting" => timing::mark("start_rendered"),
                 "partial" => timing::mark("partial_rendered"),
+                "rtc_caption" => timing::mark("rtc_caption_rendered"),
                 "user" => timing::mark("transcript_rendered"),
                 "live_final" => timing::mark("live_transcript_rendered"),
                 "visual_result" => timing::mark("visual_result_rendered"),
@@ -1142,18 +1188,25 @@ impl App {
                     Some("live.transcript.done") => {
                         let text = value["data"]["text"].as_str().unwrap_or_default();
                         use interruption::Request;
+                        let cut = std::mem::take(&mut self.cut_early);
                         match interruption::parse(text) {
                             Some(action @ (Request::Stop | Request::Pause)) => {
-                                self.withdraw(true, action == Request::Pause);
+                                if !cut {
+                                    self.withdraw(true, action == Request::Pause);
+                                }
                                 return Ok(());
                             }
                             Some(Request::Replace(next)) => {
-                                self.withdraw(true, false);
+                                self.revoke_for_replacement(cut);
                                 timing::mark("replacement_received");
                                 return self.offer_replacement(next, !self.files.is_empty());
                             }
                             Some(Request::Quiet) => return self.command(Command::Interrupt),
                             Some(Request::Hangup) => return self.command(Command::Hangup),
+                            None if cut => {
+                                self.warn("已暂停，未听清新的要求。");
+                                return Ok(());
+                            }
                             None => (),
                         }
                         let id = value["data"]["utteranceId"]
@@ -1176,6 +1229,8 @@ impl App {
                         self.live_utterance = Some(id.into());
                         if let Some(extra) = &self.computer_updates {
                             extra.hold();
+                        } else if let Some(preview) = self.preview.take() {
+                            self.preview = Some(preview.prepare_field(&self.live_goal));
                         }
                     }
                     Some("live.approval.requested") if self.prefs.computer => {
@@ -1185,6 +1240,7 @@ impl App {
                         return Ok(());
                     }
                     Some("live.interrupted" | "live.transcript.rejected") => {
+                        self.preview = None;
                         self.live_utterance = None;
                         self.live_goal.clear();
                         if self
@@ -1309,13 +1365,26 @@ impl App {
                 self.voice = None;
                 self.remote = false;
             }
-            "partial" => {
+            "partial" | "rtc_caption" => {
+                if op == "rtc_caption" {
+                    if !self.remote || !self.prefs.computer || self.voice_kind != "rtc" {
+                        return Ok(());
+                    }
+                    timing::mark("rtc_caption_received");
+                }
                 if !self.cut_early
-                    && (self.busy || self.pending || self.consent.waiting())
+                    && (self.busy
+                        || self.pending
+                        || self.consent.waiting()
+                        || self.live_utterance.is_some())
                     && value["text"].as_str().is_some_and(interruption::early)
                 {
+                    if self.visual_goal.is_none() && self.live_utterance.is_some() {
+                        self.visual_goal = Some(self.live_goal.clone());
+                    }
                     self.cut_early = true;
                     self.withdraw(true, true);
+                    return Ok(());
                 }
             }
             "final" => {

@@ -12,7 +12,15 @@ The Rust client runs independently or accepts a private Desktop handoff. 小模,
 
 ## Target and action ownership
 
-When Computer Use is enabled and a single target has already been authorized, voice startup can warm its DCC-CUA capture session locally. The capture task never activates the target or performs input during this phase. It waits at most one minute for a matching request. The local client obtains its first model image only once the goal is admitted. A semantic-only request releases the pixel task before claiming the narrower control task. An unbound voice session does no speculative desktop capture.
+When Computer Use is enabled and a single target has already been authorized, voice startup can warm its DCC-CUA capture session locally. The capture task never activates the target or performs input during this phase. It waits at most one minute for a matching request. The local client obtains its first model image only once the goal is admitted. An unbound voice session does no speculative desktop capture.
+
+For an unambiguous single-field transcript on Windows, the client can switch from the pixel task to a narrower field task during the model turn. A local hint selects a read only. The result stays in memory for at most 20 seconds. The same live run must supply a matching, complete edit with read-only agent permissions. The client checks the exact target, original field identity and prior value against a fresh observation at dispatch. The old control token is never reused. A second observation verifies the effect. Interruption releases pending work, and a changed value prevents the edit.
+
+Playback and task cancellation are separate. Stopping playback silences the local sink. Stopping work also asks CueMesh to interrupt the task. Only a still-active audio response may be cancelled on the media connection. The Desktop peer correlates the cancellation event so a concurrent response completion cannot turn an idle cancellation into a hangup.
+
+When a live call has Computer Use enabled, a bounded local decoder can show provisional text in the open chat. It reads the existing audio frames. It cannot open an input device, send a transcript, start a model task or authorize a mutation. A leading stop phrase can only revoke an active task. A generation change discards stale captions on mute, interruption, remote finalization and teardown. The remote transcript remains the input for planning. A second read-only task created by the server for a stop phrase can be cancelled only after checking the call, agent, session, utterance, source, permission and exact run identity.
+
+The planner handshake listens to a dedicated cancellation channel. Muting the microphone or stopping playback during setup leaves negotiation running. A transport error immediately requests cancellation of the planner. A rejected planning contract closes any call returned for the same session and agent.
 
 In [Computer Use mode](computer-use.md), a visual turn owns one window. DCC-CUA reads the actual pixels. The agent proposes a bounded input and checks the next frame. A named edit may use a separate, more restricted DCC-CUA task on that same window to verify the field identity, prior value and resulting value. The agent never supplies native control tokens. The older local command and document routes remain available when this mode is off.
 

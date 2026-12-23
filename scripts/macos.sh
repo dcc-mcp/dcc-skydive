@@ -60,9 +60,17 @@ DCC_BUDDY_CUA_SDK_SHA256=$(shasum -a 256 "$staged/libdcc_cua_sdk.dylib" | cut -d
 "$staged/dcc-cua" --version
 mesh_rev=fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
 if [[ ! -e .work/cuemesh-source ]]; then
-  git init -q .work/cuemesh-source
-  git -C .work/cuemesh-source fetch -q --depth=1 "$github/dcc-mcp/cuemesh.git" "$mesh_rev"
-  git -C .work/cuemesh-source checkout --detach -q FETCH_HEAD
+  (
+    stage=$(mktemp -d "$PWD/.work/cuemesh-checkout.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    git init -q "$stage"
+    git -C "$stage" fetch -q --depth=1 "$github/dcc-mcp/cuemesh.git" "$mesh_rev"
+    git -C "$stage" checkout --detach -q FETCH_HEAD
+    test "$(git -C "$stage" rev-parse HEAD)" = "$mesh_rev"
+    test ! -e .work/cuemesh-source
+    mv "$stage" .work/cuemesh-source
+    trap - EXIT
+  )
 fi
 test "$(git -C .work/cuemesh-source rev-parse HEAD)" = "$mesh_rev"
 test -z "$(git -C .work/cuemesh-source status --porcelain --untracked-files=no)"

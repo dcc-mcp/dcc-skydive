@@ -17,6 +17,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod setup;
+
 #[derive(Clone, Default)]
 pub struct Conversation {
     pub host: crate::host::Host,
@@ -74,6 +76,7 @@ struct PlaybackGate {
     interrupted: bool,
     heard_new_speech: bool,
     last_response: Option<String>,
+    generating: bool,
 }
 
 impl PlaybackGate {
@@ -81,11 +84,25 @@ impl PlaybackGate {
         self.interrupted = true;
         self.heard_new_speech = false;
     }
+    fn cancel_target(&mut self) -> Option<&str> {
+        if !std::mem::take(&mut self.generating) {
+            return None;
+        }
+        self.last_response.as_deref()
+    }
     fn admit(&mut self, event: &Value) -> bool {
         match event["type"].as_str() {
             Some("input_audio_buffer.speech_started") => self.heard_new_speech = true,
+            Some("response.done")
+                if self.last_response.as_deref() == event["response"]["id"].as_str() =>
+            {
+                self.generating = false;
+            }
             Some("response.created") => {
-                let Some(id) = event["response"]["id"].as_str() else {
+                let Some(id) = event["response"]["id"]
+                    .as_str()
+                    .filter(|v| !v.is_empty() && v.len() <= 256)
+                else {
                     return false;
                 };
                 if self.last_response.as_deref() == Some(id)
@@ -94,6 +111,7 @@ impl PlaybackGate {
                     return false;
                 }
                 self.last_response = Some(id.to_owned());
+                self.generating = true;
                 self.interrupted = false;
                 self.heard_new_speech = false;
                 return true;
@@ -302,12 +320,19 @@ impl Conversation {
             .as_str()
             .context("缺少通话会话")?
             .to_owned();
-        let (ready, answer) = tokio::join!(self.prepare_role(&session, mode, emit), async {
-            let answer = client.negotiate(body).await?;
-            crate::timing::mark("voice_service_answer");
-            Ok::<_, anyhow::Error>(answer)
-        });
-        let answer = answer?;
+        let agent = self.clone();
+        let sid = session.clone();
+        let notify = emit.clone();
+        let (answer, ready) = setup::connect(
+            mode.clone(),
+            async {
+                let answer = client.negotiate(body).await?;
+                crate::timing::mark("voice_service_answer");
+                Ok(answer)
+            },
+            move |mut stop| async move { agent.prepare_role(&sid, &mut stop, &notify).await },
+        )
+        .await?;
         if let Err(e) = ready {
             if answer["sessionId"] == session
                 && answer["agentId"] == self.choice.agent
@@ -420,7 +445,8 @@ impl Conversation {
                 let mut tick=tokio::time::interval(Duration::from_millis(200));
                 let mut meter=tokio::time::interval(Duration::from_millis(25));
                 meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let events=follow(client.clone(),call.to_owned(),session.clone(),self.choice.clone(),self.computer,emit.clone());
+                let (mut captions,notify)=crate::voice::LiveCaption::start(self.computer,emit);
+                let events=follow(client.clone(),call.to_owned(),session.clone(),self.choice.clone(),self.computer,notify);
                 tokio::pin!(events);
                 loop{
                     tokio::select!{
@@ -431,16 +457,19 @@ impl Conversation {
                             match action{
                                 Mode::Stop|Mode::Hangup=>break,
                                 Mode::Release=>(),
-                                Mode::Mute|Mode::Listen=>{muted=action==Mode::Mute;emit(json!({"op":"mute","muted":muted}));}
+                                Mode::Mute|Mode::Listen=>{muted=action==Mode::Mute;captions.reset();emit(json!({"op":"mute","muted":muted}));}
                                 Mode::Quiet|Mode::Interrupt=>{
                                     playback.interrupt();
                                     speaker=None;
                                     while peer.audio.try_recv().is_ok(){}
                                     emit(json!({"op":"quiet","message":if action==Mode::Quiet{"已停止播放，任务保持原状态"}else{"已停止播放，正在请求取消任务"}}));
-                                    let _=timeout(Duration::from_millis(120),peer.cancel_audio()).await;
                                     if action==Mode::Interrupt{
+                                        captions.reset();
                                         let c=client.clone();let id=call.to_owned();let notify=emit.clone();
                                         tokio::spawn(async move{interrupt(&c,&id,&notify).await;});
+                                        if let Some(response)=playback.cancel_target(){
+                                            let _=timeout(Duration::from_millis(120),peer.cancel_audio(response)).await;
+                                        }
                                     }
                                 }
                             }
@@ -469,6 +498,7 @@ impl Conversation {
                                     emit(json!({"op":"level","value":rms(&pcm)}));last_level=Instant::now()
                                 }
                                 timeout(Duration::from_millis(400),peer.send(&pcm)).await??;
+                                captions.feed(&pcm);
                             }
                         }
                         pcm=peer.audio.recv()=>{
@@ -534,11 +564,9 @@ pub(super) async fn finish(
 
 pub(super) async fn interrupt(c: &Client, id: &str, emit: &Emit) {
     let message = match c.end_call(id, true).await {
-        Ok(v) if v["accepted"] == true && v["interrupted"] == true => {
-            format!("CueMesh 已响应打断 · {}", v["runId"].as_str().unwrap_or(""))
-        }
-        Ok(v) if v["accepted"] == true => "CueMesh 当前没有可打断任务".into(),
-        _ => "未收到取消回执，请在原会话核对".into(),
+        Ok(v) if v["accepted"] == true && v["interrupted"] == true => "已收到 CueMesh 的停止回执",
+        Ok(v) if v["accepted"] == true => "CueMesh 当前没有可打断任务",
+        _ => "未收到取消回执，请在原会话核对",
     };
     emit(json!({"op":"backend","message":message}));
 }
@@ -573,15 +601,78 @@ pub fn take_matching(pending: &mut Option<String>, receipt: &Value) -> bool {
     false
 }
 
-fn valid_live_run(run: &Value, session: &str, call: &str, run_id: &str, agent: &str) -> bool {
+fn belongs_to_call(run: &Value, session: &str, call: &str, run_id: &str, agent: &str) -> bool {
     run["session_id"] == session
         && run["agent_id"] == agent
         && run["id"] == run_id
         && run["source"] == "live"
-        && run["status"] == "completed"
         && run["needs_reconciliation"] == false
         && run["context"]["attrs"]["call_id"] == call
         && run["context"]["attrs"]["input_modality"] == "voice_live_call"
+}
+fn valid_live_run(run: &Value, session: &str, call: &str, run_id: &str, agent: &str) -> bool {
+    run["status"] == "completed" && belongs_to_call(run, session, call, run_id, agent)
+}
+
+// A local stop can beat the final transcript. If CueMesh then enqueues the
+// stop phrase itself as another task, it has no desktop work to plan.
+fn stop_utterance(data: &Value) -> Option<String> {
+    use crate::interruption::{Request, parse};
+    if !matches!(
+        parse(data["text"].as_str()?),
+        Some(Request::Stop | Request::Pause)
+    ) {
+        return None;
+    }
+    data["utteranceId"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .map(str::to_owned)
+}
+
+fn cancel_control_turn(
+    client: Client,
+    session: String,
+    call: String,
+    agent: String,
+    run_id: String,
+    utterance: String,
+) {
+    // A read timeout must not stall incoming audio or a new user request.
+    tokio::spawn(async move {
+        let Ok(run) = client.get::<Value>(&format!("/api/v1/runs/{run_id}")).await else {
+            return;
+        };
+        if belongs_to_call(&run, &session, &call, &run_id, &agent)
+            && run["context"]["attrs"]["speech"]["utterance_id"] == utterance
+            && matches!(
+                run["status"].as_str(),
+                Some("pending" | "queued" | "running")
+            )
+            && run["options"]["permission_mode"] == "read-only"
+            && client.cancel_run(&run_id).await.is_ok()
+        {
+            crate::timing::mark("stop_turn_cancel_requested");
+        }
+    });
+}
+/// A negotiated model is a request. CueMesh can omit unsupported options
+/// when enqueuing a turn. Never apply a Codex decision from such a fallback.
+fn check_live_options(run: &Value, choice: &crate::host::Choice) -> Result<()> {
+    let options = &run["options"];
+    ensure!(
+        options["permission_mode"] == "read-only",
+        "未确认本轮智能体只读权限，未执行"
+    );
+    if choice.agent == "codex" {
+        for (key, requested) in [("model", &choice.model), ("effort", &choice.effort)] {
+            ensure!(
+                requested.is_empty() || options[key] == *requested,
+                "本轮决策与所选模型或推理力度不一致，未执行"
+            );
+        }
+    }
+    Ok(())
 }
 pub(super) async fn follow(
     client: Client,
@@ -592,6 +683,7 @@ pub(super) async fn follow(
     emit: Emit,
 ) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
+    let mut stop_id = None;
     let mut cursor = 0;
     let mut failures = 0;
     loop {
@@ -636,6 +728,25 @@ pub(super) async fn follow(
                         }
                         if event["event"] == "live.transcript.done" {
                             crate::timing::mark("live_final_received");
+                            if computer {
+                                stop_id = stop_utterance(&event["data"]);
+                            }
+                        }
+                        if event["event"] == "live.run.progress"
+                            && event["data"]["stage"] == "started"
+                            && let Some(run_id) = event["data"]["runId"]
+                                .as_str()
+                                .filter(|s| checked_id(s).is_ok())
+                            && let Some(utterance) = stop_id.take()
+                        {
+                            cancel_control_turn(
+                                client.clone(),
+                                session.clone(),
+                                id.clone(),
+                                choice.agent.clone(),
+                                run_id.to_owned(),
+                                utterance,
+                            );
                         }
                         match event["event"].as_str() {
                             Some("live.run.progress") => crate::timing::mark("live_run_progress"),
@@ -670,6 +781,7 @@ pub(super) async fn follow(
                                 valid_live_run(&run, &session, &id, &run_id, &choice.agent),
                                 "实时任务归属异常，未执行"
                             );
+                            check_live_options(&run, &choice)?;
                             let utterance = run["context"]["attrs"]["speech"]["utterance_id"]
                                 .as_str()
                                 .context("缺少语音回执")?;
@@ -752,6 +864,64 @@ mod tests {
         assert!(!valid_live_run(&run, "s", "old", "r", "model"));
         assert!(!valid_live_run(&run, "s", "c", "other", "model"));
         assert!(!valid_live_run(&run, "other", "c", "r", "model"));
+    }
+    #[test]
+    fn cancel_only_a_stop_phrase_with_its_own_identity() {
+        let phrase = |text| stop_utterance(&json!({"text":text,"utteranceId":"a"}));
+        assert_eq!(phrase("不要了").as_deref(), Some("a"));
+        assert_eq!(phrase("暂停执行").as_deref(), Some("a"));
+        assert!(phrase("输入停止").is_none());
+        assert!(phrase("不要了，改成五个").is_none());
+        assert!(stop_utterance(&json!({"text":"停止"})).is_none());
+        let r = json!({"session_id":"s","id":"r","source":"live","agent_id":"a","status":"running",
+            "needs_reconciliation":false,"context":{"attrs":{"call_id":"c","input_modality":"voice_live_call"}}});
+        assert!(belongs_to_call(&r, "s", "c", "r", "a"));
+        assert!(!belongs_to_call(&r, "s", "c", "later", "a"));
+        assert!(!belongs_to_call(&r, "s", "other", "r", "a"));
+        assert!(!valid_live_run(&r, "s", "c", "r", "a"));
+    }
+    #[test]
+    fn live_execution_cannot_accept_a_different_model_or_permission() {
+        let choice = crate::host::Choice {
+            agent: "codex".into(),
+            model: "gpt-6.1-terra".into(),
+            effort: "low".into(),
+            tier: String::new(),
+        };
+        let actual = json!({"options": {"model":"gpt-6.1-terra","effort":"low","permission_mode":"read-only"}});
+        assert!(check_live_options(&actual, &choice).is_ok());
+        for (key, wrong) in [
+            ("model", "another"),
+            ("effort", "high"),
+            ("permission_mode", "auto"),
+        ] {
+            let mut r = actual.clone();
+            r["options"][key] = json!(wrong);
+            assert!(check_live_options(&r, &choice).is_err());
+            r["options"].as_object_mut().unwrap().remove(key);
+            assert!(check_live_options(&r, &choice).is_err());
+        }
+        // The ACP runtime acknowledges its own model on session setup.
+        assert!(
+            check_live_options(
+                &json!({"options":{"permission_mode":"read-only"}}),
+                &crate::helium::choice()
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn playback_cancellation_is_scoped_to_one_active_response() {
+        let mut gate = PlaybackGate::default();
+        assert_eq!(gate.cancel_target(), None);
+        assert!(gate.admit(&json!({"type":"response.created","response":{"id":"first"}})));
+        gate.admit(&json!({"type":"response.done","response":{"id":"first"}}));
+        assert_eq!(gate.cancel_target(), None);
+        assert!(gate.admit(&json!({"type":"response.created","response":{"id":"second"}})));
+        gate.admit(&json!({"type":"response.done","response":{"id":"first"}}));
+        gate.interrupt();
+        assert_eq!(gate.cancel_target(), Some("second"));
+        assert_eq!(gate.cancel_target(), None);
     }
     #[test]
     fn queued_responses_cannot_restart_interrupted_audio() {
