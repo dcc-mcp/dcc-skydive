@@ -32,17 +32,22 @@ lipo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp" -thin arm64 -output "$SHERPA_ONNX_ARCHIVE
 codesign --force -s - "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64"
 DCC_BUDDY_MCP_SHA256=$(shasum -a 256 "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64" | cut -d' ' -f1)
 export DCC_BUDDY_MCP_SHA256
-# Refresh native libraries even when a Rust dependency cache hit omits them.
+# Use the verified libraries even if a restored cache has an empty native directory.
+speech=sherpa-onnx-v2.0.4-osx-arm64-shared-lib
+tar -xjf "$SHERPA_ONNX_ARCHIVE_DIR/$speech.tar.bz2" -C "$SHERPA_ONNX_ARCHIVE_DIR"
+export SHERPA_ONNX_LIB_DIR="$SHERPA_ONNX_ARCHIVE_DIR/$speech/lib"
+test -s "$SHERPA_ONNX_LIB_DIR/libsherpa-onnx-c-api.dylib"
+test -s "$SHERPA_ONNX_LIB_DIR/libonnxruntime.dylib"
 cargo clean --release -p sherpa-onnx-sys --manifest-path hud/Cargo.toml
 cargo build --release --manifest-path hud/Cargo.toml --locked
-cargo test --release --manifest-path hud/Cargo.toml --locked
+DYLD_FALLBACK_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR" cargo test --release --manifest-path hud/Cargo.toml --locked
 app="$PWD/dist/DCC Buddy Voice.app"
 bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
 helpers="$app/Contents/Helpers"
 mkdir -p "$bin" "$helpers" "$resources/model" "$resources/notices"
 cp target/release/dcc-buddy-voice "$bin/"
-cp -L target/release/*.dylib "$bin/"
+cp -L "$SHERPA_ONNX_LIB_DIR/"*.dylib "$bin/"
 cp notices/*.txt hud/assets/selector.js.LEGAL.txt "$resources/notices/"
 cp README.md LICENSE "$resources/"
 tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/dcc-cua-1.35.0-aarch64-apple-darwin.tar.gz" -C "$helpers" dcc-cua libdcc_cua_sdk.dylib

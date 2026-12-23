@@ -8,6 +8,7 @@ Windows x64, stable Rust MSVC, Visual Studio C++ Build Tools, CMake, Node 22 or 
 $env:CMAKE_POLICY_VERSION_MINIMUM = '3.5'
 $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
 ./scripts/dependencies.ps1
+# The script also pins SHERPA_ONNX_LIB_DIR to the extracted import libraries.
 $env:SHERPA_ONNX_ARCHIVE_DIR = (Resolve-Path .work/vendor).Path
 ./scripts/verify-artwork.ps1
 git clone --no-checkout https://github.com/dcc-mcp/dcc-cua.git .work/cua-source

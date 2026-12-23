@@ -31,6 +31,18 @@ foreach ($item in $archives) {
         'dcc-cua-*.zip' { Expand-CheckedArchive $path 'cua' @('dcc-cua.exe','dcc-cua-uia.exe','dcc_cua_sdk.dll') }
         'dccmcp-*.zip' { Expand-CheckedArchive $path 'tools' @('dccmcp.exe') }
         'cuemesh-*.zip' { Expand-CheckedArchive $path 'tools' @('cuemesh.exe') }
+        'sherpa-onnx-v*-win-*-shared-*.tar.bz2' {
+            # Keep linker inputs out of target/. A cached native directory can
+            # exist even when its import libraries were omitted from the cache.
+            Expand-CheckedArchive $path '.' @()
+            $native = Join-Path $root ($file.Replace('.tar.bz2','') + '/lib')
+            foreach ($library in 'sherpa-onnx-c-api.lib','onnxruntime.lib','sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll') {
+                if (!(Test-Path -LiteralPath (Join-Path $native $library) -PathType Leaf)) {
+                    throw "Verified archive is missing $library"
+                }
+            }
+            $env:SHERPA_ONNX_LIB_DIR = (Resolve-Path -LiteralPath $native).Path
+        }
         '*x-asr-*.tar.bz2' { Expand-CheckedArchive $path '.' @() }
         '*.nupkg' { Expand-CheckedArchive $path '.' @('lib/net20/Microsoft.Office.Interop.PowerPoint.dll') }
         'wix*.zip' { Expand-CheckedArchive $path 'wix' @() }
