@@ -5,3 +5,5 @@
 /hud/assets/selector.js*
 /hud/target/
 /dist/
+__pycache__/
+*.pyc

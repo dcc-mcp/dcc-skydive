@@ -6,6 +6,8 @@ Speak a complete goal or type it in DCC Buddy. The client resolves the app, chec
 
 ## Setup
 
+See the [cross-project analysis](docs/computer-use-comparison.zh-CN.md) and [reproducible voice measurements](benchmarks/windows-voice/README.md) for how to distinguish an input acknowledgement from an independently verified result.
+
 1. Download the MSI or extract the entire ZIP. Verify SHA-256 using `SHA256SUMS`. This preview is unsigned. The MSI installs in the current user's profile, with a Start menu entry. The portable client is `dcc-buddy-voice.exe`. Keep the model, DLLs and tools together.
 2. Windows requires WebView2 and .NET Framework 4.8. Standalone startup leaves the microphone off. The three controls below 小模 open a new chat, start the selected voice mode and show recent messages. A new Codex profile starts a live call when you press voice. That call can share the selected window with the planner and perform ordinary actions directly. Existing preferences are preserved. To stay offline, choose **本机识别** before speaking or launch with `DCC_BUDDY_LOCAL_ONLY=1`.
 3. Local X-ASR works offline. When the client needs a planner it shows the unexecuted request. **仅发送本次文字** sends that text once to the selected runtime. Discarding, stopping, switching conversations or changing targets invalidates the request. It also expires after 90 seconds. Set `DCC_BUDDY_LOCAL_ONLY=1` to disable remote planning and live calls entirely.

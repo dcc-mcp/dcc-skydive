@@ -30,6 +30,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable test --locked
+      - name: Verify historical timing records and failure handling
+        run: python -m unittest discover -s scripts -p test_voice_benchmark.py
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
 
   cua:
@@ -161,6 +163,10 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  linux:
+    name: Linux
+    uses: ./.github/workflows/native-linux.yml
+
   apple:
     name: Apple Silicon
     uses: ./.github/workflows/native-mac.yml
@@ -217,9 +223,34 @@ jobs:
     with:
       arch: x64
 
+  preview-linux:
+    needs: [preview, linux]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DCC-Buddy-Linux-x64
+          path: dist
+      - name: Attach verified Linux preview to the same commit
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
+          name="dcc-buddy-voice-${BASH_REMATCH[1]}-linux-x64.tar.gz"
+          test "$(sha256sum "$name")" = "$(cat SHA256SUMS-linux-x64)"
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$name" SHA256SUMS-linux-x64
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
-    needs: [core, windows, apple, intel]
+    needs: [core, windows, apple, intel, linux]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -242,7 +273,8 @@ jobs:
           base="dcc-buddy-voice-$version"
           test -s "$base-windows-x64.msi" && test -s "$base-windows-x64.zip"
           test -s "$base-macos-arm64.zip" && test -s "$base-macos-x64.zip"
-          cat SHA256SUMS-mac-arm64 SHA256SUMS-mac-x64 >> SHA256SUMS
+          test -s "$base-linux-x64.tar.gz"
+          cat SHA256SUMS-mac-arm64 SHA256SUMS-mac-x64 SHA256SUMS-linux-x64 >> SHA256SUMS
           sha256sum -c SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DCC Buddy Voice $TAG" --notes "Windows x64, Apple Silicon and Intel Mac. See README for setup, sharing permissions and validation limits." "$base-windows-x64.msi" "$base-windows-x64.zip" "$base-macos-arm64.zip" "$base-macos-x64.zip" SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DCC Buddy Voice $TAG" --notes "Windows x64, Apple Silicon, Intel Mac and Linux x64. See README for setup, sharing permissions and validation limits." "$base-windows-x64.msi" "$base-windows-x64.zip" "$base-macos-arm64.zip" "$base-macos-x64.zip" "$base-linux-x64.tar.gz" SHA256SUMS

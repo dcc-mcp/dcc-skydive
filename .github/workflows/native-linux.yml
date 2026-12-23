@@ -1,0 +1,58 @@
+name: Native Linux build
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Linux x64 client and X11 driver
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      DCC_CUA_NO_UPDATE_CHECK: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dcc-mcp/dcc-cua
+          ref: 00e77920c9673b92c2eab593cbc46f0ae82f8e13
+          path: .work/cua-source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dcc-mcp/cuemesh
+          ref: fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+          path: .work/cuemesh-source
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libasound2-dev libx11-dev libxi-dev libxtst-dev libxdo-dev libssl-dev libopus-dev patchelf
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: buddy-native-linux-v1
+          workspaces: |
+            hud -> target
+            .work/cua-source -> target
+            .work/cuemesh-source -> target
+      - name: Fetch checksum-pinned Linux libraries and models
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/linux.sh fetch
+      - run: bash scripts/linux.sh build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DCC-Buddy-Linux-x64
+          path: |
+            dist/*-linux-x64.tar.gz
+            dist/SHA256SUMS-linux-x64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

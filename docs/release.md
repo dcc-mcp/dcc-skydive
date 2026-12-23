@@ -2,6 +2,12 @@
 
 ## Build
 
+### Linux x64
+
+The Linux preview targets Ubuntu 24.04, GTK 3, WebKitGTK 4.1 and ALSA. The workflow builds the client, CueMesh and DCC-CUA from pinned sources, checks the X11 capability manifest and tests the extracted archive without opening a microphone. Use the same source checkouts as Windows below, then run `bash scripts/linux.sh fetch` and `bash scripts/linux.sh build` on Linux. The fetch step uses an authenticated local GitHub CLI. The exact-window input backend requires local, uncomposited X11. It refuses Wayland, XWayland and unverified targets. The GTK surface building on Wayland does not imply that desktop input is supported there.
+
+### Windows x64
+
 Windows uses a fixed upgrade family and compares the three MSI version fields. Bump the package version for a changed Windows release, including a revised preview. The smoke test opens the MSI read-only and verifies the upgrade table, package labels and CLI version before accepting the artifacts. It does not install over the user's working environment.
 
 Windows x64, stable Rust MSVC, Visual Studio C++ Build Tools, CMake, Node 22 or 24, npm, Git and PowerShell 7 are required. Run from the checkout with vx. CI builds the pinned Windows keyboard implementation and embeds the digest of that executable.
