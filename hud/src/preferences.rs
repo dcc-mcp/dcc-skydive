@@ -105,6 +105,9 @@ impl Preferences {
         if fresh && !locked && prefs.choice.agent == "codex" {
             prefs.speech = Speech::Codex;
             prefs.call_control = true;
+            if cfg!(target_os = "linux") {
+                prefs.media = Media::Rust;
+            }
         }
         if locked {
             prefs.speech = Speech::Local;

@@ -19,13 +19,34 @@ pub(super) struct Evidence {
 }
 
 pub(super) fn validate(action: &Action, tree: &Value, pid: u32) -> Result<()> {
-    let Action::Fill(label, _) = action else {
-        anyhow::bail!("字段授权仅允许核对单个文字字段")
+    let (label, role) = match action {
+        Action::Batch(steps) => {
+            FieldRead::scope(action)?;
+            let mut names = std::collections::HashSet::new();
+            let mut identities = std::collections::HashSet::new();
+            for step in steps {
+                let label = step.label().ok_or_else(|| anyhow::anyhow!("缺少控件名"))?;
+                validate(step, tree, pid)?;
+                let id = pick(tree, label)?["element_identity"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("控件身份不可核实"))?;
+                ensure!(
+                    names.insert(super::normalize(label)) && identities.insert(id),
+                    "控件重复或指向同一项，未继续"
+                );
+            }
+            return Ok(());
+        }
+        Action::Fill(label, _) => (label, "Edit"),
+        Action::Check(label, _) => (label, "CheckBox"),
+        _ => anyhow::bail!("只允许核对文字字段或明确的复选框状态"),
     };
     let field = pick(tree, label)?;
     ensure!(
-        field["role"] == "Edit"
+        field["role"] == role
             && field["process_id"] == pid
+            && field["policy_tier"] == "task_grant"
             && field["bounds_coordinate_mismatch"] == false,
         "未能核实可编辑字段与授权窗口的对应关系"
     );
@@ -60,6 +81,21 @@ impl Evidence {
 }
 
 impl FieldRead {
+    pub(crate) fn scope(action: &Action) -> Result<Scope> {
+        match action {
+            Action::Fill(..) => Ok(Scope::Field),
+            Action::Batch(steps)
+                if (2..=8).contains(&steps.len())
+                    && steps
+                        .iter()
+                        .all(|step| matches!(step, Action::Fill(..) | Action::Check(..))) =>
+            {
+                Ok(Scope::Form)
+            }
+            _ => anyhow::bail!("此请求无法使用表单权限"),
+        }
+    }
+
     pub(crate) async fn read(mut lease: Lease, action: Action) -> Result<Self> {
         // The read-only observer sees the target and field label, never
         // the requested text, input token or input permission.
@@ -87,7 +123,7 @@ impl FieldRead {
         target: &Target,
         scope: Scope,
     ) -> Result<(Lease, Option<Evidence>)> {
-        if scope != Scope::Field || !self.lease.target.same_window(target) {
+        if Self::scope(&self.evidence.action)? != scope || !self.lease.target.same_window(target) {
             self.lease.stop().await?;
             anyhow::bail!("字段授权与当前窗口不符，未执行")
         }
@@ -98,6 +134,45 @@ impl FieldRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forms_need_distinct_same_process_controls_and_never_grant_click() {
+        let action = Action::Batch(vec![
+            Action::Fill("标题".into(), "蓝天".into()),
+            Action::Check("网格".into(), true),
+        ]);
+        let mut before = tree("白云");
+        before["root"]["elements"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name":"网格","role":"CheckBox","process_id":9,"enabled":true,
+                "offscreen":false,"is_password":false,"checked":false,
+                "bounds_coordinate_mismatch":false,"policy_tier":"task_grant",
+                "element_identity":"grid-id","element_token":"grid-current"
+            }));
+        assert!(validate(&action, &before, 9).is_ok());
+        assert_eq!(FieldRead::scope(&action).unwrap(), Scope::Form);
+        assert!(!Scope::Form.actions().to_string().contains("click"));
+        for (key, value) in [
+            ("element_identity", json!("id")),
+            ("process_id", json!(10)),
+            ("role", json!("Button")),
+            ("is_password", json!(true)),
+            ("bounds_coordinate_mismatch", json!(true)),
+        ] {
+            let mut bad = before.clone();
+            bad["root"]["elements"][1][key] = value;
+            assert!(validate(&action, &bad, 9).is_err());
+        }
+        assert!(
+            FieldRead::scope(&Action::Batch(vec![
+                Action::Fill("标题".into(), "蓝天".into()),
+                Action::Click("提交".into())
+            ]))
+            .is_err()
+        );
+    }
 
     fn tree(value: &str) -> Value {
         json!({"root":{"accessibility_available":true,"elements":[{

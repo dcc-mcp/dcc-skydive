@@ -370,6 +370,19 @@ pub fn verify_bundle() -> Result<PathBuf> {
     crate::cua::verified_exe(name, hash)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn xdg_home(variable: &str, fallback: &str) -> Result<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(fallback))
+        })
+        .context("找不到 Linux 用户目录")
+}
 fn service_home() -> Result<PathBuf> {
     #[cfg(windows)]
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本机应用目录")?)
@@ -377,6 +390,8 @@ fn service_home() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     let home = PathBuf::from(std::env::var_os("HOME").context("找不到用户目录")?)
         .join("Library/Application Support/DccBuddy/Voice/CueMesh");
+    #[cfg(target_os = "linux")]
+    let home = xdg_home("XDG_STATE_HOME", ".local/state")?.join("DccBuddy/Voice/CueMesh");
     Ok(home)
 }
 async fn owned(native: bool) -> Result<Client> {

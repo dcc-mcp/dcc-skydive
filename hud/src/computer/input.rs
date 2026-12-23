@@ -78,7 +78,7 @@ fn modifier_keys(words: &[String]) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     ensure!(
-        !cfg!(target_os = "macos")
+        cfg!(windows)
             && words.len() <= 3
             && words.iter().all(|item| matches!(
                 item.to_ascii_lowercase().as_str(),
@@ -256,7 +256,7 @@ impl Step {
                             )),
                     "此键可能离开窗口或产生不可逆操作，请手动确认"
                 );
-                if cfg!(target_os = "macos") {
+                if !cfg!(windows) {
                     json!({"action":"key_sequence","keys":[chord.join("+")]})
                 } else {
                     json!({"action":if chord.len()==1{"keypress"}else{"keyboard_shortcut"},"keys":chord})

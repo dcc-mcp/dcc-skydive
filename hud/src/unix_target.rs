@@ -1,4 +1,4 @@
-//! macOS only touches this application's own native windows.
+//! macOS and Linux only touch this application's own native windows.
 use tao::{
     dpi::{PhysicalPosition, PhysicalSize},
     window::Window,

@@ -124,6 +124,8 @@ pub(crate) fn settings_dir() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     let base = PathBuf::from(std::env::var_os("HOME").context("未找到用户目录")?)
         .join("Library/Application Support");
+    #[cfg(target_os = "linux")]
+    let base = crate::host::xdg_home("XDG_CONFIG_HOME", ".config")?;
     Ok(base.join("DccBuddy/Voice/Settings"))
 }
 fn file() -> Result<PathBuf> {

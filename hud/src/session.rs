@@ -372,7 +372,7 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
         a["delivery_mode"] = json!("foreground");
         match action {
             Action::Type(t) => a["text"] = json!(t),
-            Action::Keys(k) if cfg!(target_os = "macos") => {
+            Action::Keys(k) if !cfg!(windows) => {
                 a["action"] = json!("key_sequence");
                 a["keys"] = json!([k.join("+")]);
             }
@@ -594,7 +594,7 @@ impl Machine {
             let now = Instant::now();
             let (s, obs) = self.observe(lease).await?;
             let observed = now.elapsed();
-            if self.scope == Scope::Field {
+            if matches!(self.scope, Scope::Field | Scope::Form) {
                 field_read::validate(&plan.action, &s, lease.target.pid)?;
             }
             ensure!(
@@ -650,7 +650,12 @@ impl Machine {
         }
         match &cmd {
             Intent::Act(Action::Document(op)) => return self.document(lease, op, None).await,
-            Intent::Act(Action::Fill(..)) if self.scope == Scope::Field => (),
+            Intent::Act(a) if matches!(self.scope, Scope::Field | Scope::Form) => {
+                ensure!(
+                    FieldRead::scope(a)? == self.scope,
+                    "本次请求与控件授权不一致"
+                );
+            }
             Intent::Act(a) => {
                 ensure!(
                     self.scope != Scope::Guide,
@@ -668,7 +673,7 @@ impl Machine {
             _ => bail!("无效指令"),
         }
         let (s, _) = self.observe(lease).await?;
-        if self.scope == Scope::Field
+        if matches!(self.scope, Scope::Field | Scope::Form)
             && let Intent::Act(ref action) = cmd
         {
             field_read::validate(action, &s, lease.target.pid)?;
@@ -730,6 +735,9 @@ impl Machine {
         let started = Instant::now();
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
+            if self.scope == Scope::Form {
+                field_read::validate(step, &tree, host.target.pid)?;
+            }
             ensure!(
                 preview(step, &tree, None)? == before[i],
                 "第 {} 步前控件已变化，后续步骤已取消",
@@ -756,6 +764,9 @@ impl Machine {
             );
             crate::timing::mark("dispatch_ack");
             let (after, next) = self.observe(host).await?;
+            if self.scope == Scope::Form {
+                field_read::validate(step, &after, host.target.pid)?;
+            }
             let (ok, message) = verify(step, &tree, &after)?;
             if ok {
                 crate::timing::mark("step_verified")
@@ -770,7 +781,14 @@ impl Machine {
         }
         // A later control can reset an earlier edit. Verify the entire requested
         // state once more in the last independent observation.
-        for step in steps {
+        for (index, step) in steps.iter().enumerate() {
+            if self.scope == Scope::Form {
+                field_read::validate(step, &tree, host.target.pid)?;
+                ensure!(
+                    preview(step, &tree, None)?[0] == before[index][0],
+                    "最终控件身份已变化，请核对窗口"
+                );
+            }
             if matches!(step, Action::Fill(..) | Action::Check(..)) {
                 ensure!(
                     satisfied(step, &tree)?,
@@ -778,6 +796,7 @@ impl Machine {
                 );
             }
         }
+        crate::timing::mark("form_readback_verified");
         Ok(
             json!({"message":results.join(" / "),"verified":true,"batch_ms":started.elapsed().as_millis()}),
         )

@@ -35,7 +35,7 @@ pub fn validate(choice: &Choice) -> Result<()> {
 fn executable() -> Option<PathBuf> {
     #[cfg(windows)]
     let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("agy/bin/agy.exe");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let path = PathBuf::from(std::env::var_os("HOME")?).join(".local/bin/agy");
     if path.is_absolute() && path.is_file() {
         return Some(path);

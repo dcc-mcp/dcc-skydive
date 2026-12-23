@@ -17,8 +17,8 @@ mod mandarin;
 #[cfg(windows)]
 #[path = "win_target.rs"]
 mod platform;
-#[cfg(target_os = "macos")]
-#[path = "mac_target.rs"]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "unix_target.rs"]
 mod platform;
 mod preferences;
 mod recognizer;
@@ -54,6 +54,8 @@ use tao::{
     window::Icon,
 };
 use wry::{WebView, WebViewBuilder};
+#[cfg(target_os = "linux")]
+use {tao::platform::unix::WindowExtUnix, wry::WebViewBuilderExtUnix};
 
 type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 const TOKENS: &str = include_str!("../assets/tokens.css");
@@ -743,9 +745,14 @@ impl App {
                     timing::mark("live_field_selected");
                     async {
                         let mut route = decision::route(name, cmd, caption, routing, &rx).await?;
-                        if let decision::Decision::Route(t, scope, _, _, read) = &mut route {
+                        if let decision::Decision::Route(t, scope, Intent::Act(action), _, read) =
+                            &mut route
+                        {
                             decision::allowed_application(&t.app_name)?;
-                            *scope = cua::Scope::Field;
+                            *scope = session::FieldRead::scope(action)?;
+                            if *scope == cua::Scope::Form {
+                                timing::mark("live_form_selected");
+                            }
                             if let Some(p) = preview {
                                 *read = p.field(t).await?;
                             }
@@ -1537,6 +1544,9 @@ fn main() -> Result<()> {
     runtime.spawn(async {
         drop(voice::prepare().await);
     });
+    if computer::exchange::enabled() {
+        runtime.spawn(computer::exchange::prepare_catalog());
+    }
     let event_loop = EventLoopBuilder::<EventMsg>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     if desktop.is_some() {
@@ -1627,13 +1637,19 @@ fn main() -> Result<()> {
             {
                 let _ = ipc.send_event(EventMsg::Ui(c));
             }
-        })
-        .build(&panel)?;
+        });
+    #[cfg(not(target_os = "linux"))]
+    let hud = hud.build(&panel)?;
+    #[cfg(target_os = "linux")]
+    let hud = hud.build_gtk(panel.default_vbox().context("缺少 GTK 窗口容器")?)?;
     let overlay = WebViewBuilder::new()
         .with_html(include_str!("../assets/overlay.html").replace("__TOKENS__", TOKENS))
         .with_transparent(true)
-        .with_devtools(false)
-        .build(&guide)?;
+        .with_devtools(false);
+    #[cfg(not(target_os = "linux"))]
+    let overlay = overlay.build(&guide)?;
+    #[cfg(target_os = "linux")]
+    let overlay = overlay.build_gtk(guide.default_vbox().context("缺少 GTK 指引容器")?)?;
     platform::show_without_activation(&panel);
     let mut agent = live_call::Conversation::default();
     let start_listening = desktop.as_ref().is_some_and(|d| d.listen);

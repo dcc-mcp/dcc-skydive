@@ -19,7 +19,7 @@ pub fn model_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("executable location");
     #[cfg(target_os = "macos")]
     return exe.with_file_name("../Resources/model");
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     exe.with_file_name("model")
 }
 impl Recognizer {

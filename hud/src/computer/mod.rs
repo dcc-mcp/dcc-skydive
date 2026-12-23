@@ -3,6 +3,7 @@
 //! not evidence that the rest of a user's goal was completed.
 pub(crate) mod exchange;
 mod field;
+mod form;
 mod frame;
 mod input;
 mod preview;
@@ -27,10 +28,12 @@ use std::{
 use tokio::{sync::watch, time::sleep};
 
 pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol.
-For subsequent turns whose source metadata identifies a live voice call (voice_live_call), you ONLY interpret the request. The host's authorized DCC-CUA loop is the sole executor and will send the next screen to this conversation. Do not perform the task yourself. Do not call tools, inspect files, read the desktop, use a shell, request approvals, delegate, or claim any result. Reply only with a single JSON object:
-{"app":"spoken application name, empty for the current window","launch":false,"goal":"the full spoken request, keeping ALL clauses, spelling and numbers","ask":""}.
-For a SINGLE ordinary text field edit with both label and literal new value explicitly spoken, include "edit":{"label":"the exact spoken field name","value":"the exact spoken text","complete":true} and copy the entire transcript verbatim in goal. Omit edit for compound tasks, uncertain labels, questions, passwords, commands and all other actions. The host can edit and independently verify an accessible field without another vision turn.
-For an explicit export/import between apps, name the source in app, preserve both applications and ALL stages of the request in goal, and omit edit. Set launch true only if the user explicitly asked to start the app. For a question, ambiguity, or an unsafe request, return a brief answer or clarification in ask, and empty goal. Any later COMPUTER_USE screen turn uses the step schema provided with that image. This protocol does not apply to ordinary text conversations."#;
+For subsequent live voice turns (voice_live_call), return ONLY one JSON object. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. Use the following routes in order.
+1. If unsafe, ambiguous, a question, a password or a permission request: {"ask":"short answer or clarification"}.
+2. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order.
+3. For ONE spoken field and explicit literal value: {"app":"","goal":"verbatim transcript","edit":{"label":"exact spoken label","value":"exact new text","complete":true}}.
+4. For visual tasks, including creating and transferring objects: {"app":"spoken source application, or empty","launch":false,"goal":"entire original transcript","ask":""}. Set launch true only for explicit requests to start that app. Never discard later steps.
+Keep app empty unless explicitly named. For any later COMPUTER_USE screen turn follow the schema with the image. This protocol does not apply to ordinary text conversations."#;
 
 pub fn acknowledged(raw: &str) -> bool {
     parse::<serde_json::Value>(raw).is_ok_and(|v| v == json!({"ready":true}))
@@ -70,6 +73,8 @@ struct Destination {
     ask: String,
     #[serde(default)]
     edit: Option<SpokenEdit>,
+    #[serde(default)]
+    controls: Vec<form::Change>,
 }
 
 #[derive(Deserialize)]
@@ -80,18 +85,27 @@ struct SpokenEdit {
     complete: bool,
 }
 
-/// Only a model-selected literal edit from a verified live run can use
-/// the semantic fast path. Missing or compound requests stay in the visual loop.
+/// Require agreement with the verified live run before choosing the control route.
 pub fn spoken_edit(input: &Goal) -> Option<(String, crate::intent::Intent, String)> {
     use crate::intent::{Action, Intent};
     let Goal::VisualCall { text, route } = input else {
         return None;
     };
     let dest: Destination = parse(route).ok()?;
-    let Some(edit) = dest.edit else {
+    if !dest.controls.is_empty() {
+        return form::agreed(dest, text);
+    }
+    if form::hint(text).is_some() {
+        // Never turn the last clause into an isolated edit.
+        return None;
+    }
+    let Some(mut edit) = dest.edit else {
         timing::mark("live_no_literal_edit");
         return None;
     };
+    // Only the signed-off speech route strips spacing inserted by dictation.
+    // Do not rewrite typed text or whitespace inside the spoken value.
+    edit.value = edit.value.trim_matches(' ').to_owned();
     let words = text.trim().trim_end_matches(['。', '！', '!', '.']);
     let Some(literal) = literal_prefix(words, &edit.value) else {
         timing::mark("live_literal_mismatch");
@@ -124,7 +138,7 @@ pub fn spoken_edit(input: &Goal) -> Option<(String, crate::intent::Intent, Strin
 }
 
 // Speech punctuation may surround the value with matching quotation marks.
-// Only unwrap one *balanced* pair at the very end. Preserve the literal itself.
+// Only unwrap one balanced pair. Some engines add a space before the closing quote.
 const SPOKEN_QUOTES: [(char, char); 5] = [
     ('“', '”'),
     ('‘', '’'),
@@ -137,6 +151,7 @@ fn unquote_hint(raw: &str) -> &str {
     SPOKEN_QUOTES
         .iter()
         .find_map(|&(open, close)| raw.strip_prefix(open)?.strip_suffix(close))
+        .map(|value| value.trim_matches(' '))
         .unwrap_or(raw)
 }
 
@@ -146,15 +161,15 @@ fn literal_prefix<'a>(sentence: &'a str, value: &str) -> Option<&'a str> {
     }
     let s = sentence.trim().trim_end_matches(['。', '！', '!', '.']);
     if let Some(head) = s.strip_suffix(value) {
-        return Some(head.trim_end());
+        let head = head.trim_end();
+        return (!SPOKEN_QUOTES
+            .iter()
+            .any(|&(open, close)| head.ends_with([open, close])))
+        .then_some(head);
     }
     SPOKEN_QUOTES.iter().find_map(|&(open, close)| {
-        Some(
-            s.strip_suffix(close)?
-                .strip_suffix(value)?
-                .strip_suffix(open)?
-                .trim_end(),
-        )
+        let (head, inside) = s.strip_suffix(close)?.rsplit_once(open)?;
+        (inside.trim_matches(' ') == value).then_some(head.trim_end())
     })
 }
 pub struct Outcome {
@@ -323,6 +338,7 @@ impl Turn<'_> {
                 self.goal = transcript;
                 self.opening_wave = Some(wave);
                 Destination {
+                    controls: Vec::new(),
                     edit: None,
                     app: String::new(),
                     launch: false,
@@ -354,6 +370,7 @@ impl Turn<'_> {
                 self.goal = text;
                 if routing.only.is_some() {
                     Destination {
+                        controls: Vec::new(),
                         edit: None,
                         app: String::new(),
                         launch: false,
@@ -461,6 +478,10 @@ impl Turn<'_> {
             "请还原目标窗口"
         );
         if state["state"]["foreground"] != true {
+            ensure!(
+                !cfg!(target_os = "linux"),
+                "请将授权的 X11 窗口置于前台，当前版本不能代为激活"
+            );
             running(self.mode)?;
             lease
                 .call("change_window_state", json!({"operation":"activate"}))

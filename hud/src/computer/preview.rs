@@ -104,7 +104,10 @@ impl Preview {
     /// Only called for an already scoped live call after a final transcript.
     /// Release the pixel task before requesting the narrower field lease.
     pub fn prepare_field(self, words: &str) -> Self {
-        let Some(action) = field_hint(words).filter(|_| cfg!(windows)) else {
+        let Some(action) = field_hint(words)
+            .or_else(|| super::form::hint(words))
+            .filter(|_| cfg!(windows))
+        else {
             return self;
         };
         let binding = self.binding;
@@ -119,7 +122,7 @@ impl Preview {
                 return Ok(None);
             };
             timing::mark("field_preparing");
-            let mut lease = Lease::start(target, Scope::Field).await?;
+            let mut lease = Lease::start(target, FieldRead::scope(&action)?).await?;
             if !ready {
                 let Some(claim) = claimed(&mut request) else {
                     lease.stop().await?;
@@ -194,6 +197,11 @@ mod tests {
 
     #[test]
     fn transcription_quotes_and_the_agent_agree_on_one_literal() {
+        assert_eq!(
+            field_hint("把标题填成‘蓝天 ’。"),
+            Some(Action::Fill("标题".into(), "蓝天".into()))
+        );
+        assert!(super::super::literal_prefix("把标题填成‘蓝天", "蓝天").is_none());
         for (open, close) in super::super::SPOKEN_QUOTES {
             let text = format!("把标题填成{open}白云{close}。");
             let hint = field_hint(&text).unwrap();

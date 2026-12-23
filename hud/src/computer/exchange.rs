@@ -18,7 +18,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+    sync::{OnceCell, watch},
+    time::sleep,
+};
 use uuid::Uuid;
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -26,6 +29,7 @@ static CLAIMED: AtomicBool = AtomicBool::new(false);
 
 struct Policy {
     apps: [String; 2],
+    programs: OnceCell<[cua::ExchangeProgram; 2]>,
     file: PathBuf,
     gate: Option<PathBuf>,
 }
@@ -101,6 +105,7 @@ pub(crate) fn configure(source: &str, destination: &str, file: &str, fixture: bo
     POLICY
         .set(Policy {
             apps: [source.into(), destination.into()],
+            programs: OnceCell::new(),
             file,
             gate,
         })
@@ -109,6 +114,22 @@ pub(crate) fn configure(source: &str, destination: &str, file: &str, fixture: bo
 
 pub(crate) fn enabled() -> bool {
     POLICY.get().is_some()
+}
+
+impl Policy {
+    async fn programs(&self) -> Result<&[cua::ExchangeProgram; 2]> {
+        self.programs
+            .get_or_try_init(|| cua::exchange_programs(&self.apps))
+            .await
+    }
+}
+
+/// Resolve only the explicitly supplied pair during startup. No process is
+/// launched, foregrounded or observed until an admitted voice task arrives.
+pub(crate) async fn prepare_catalog() {
+    if let Some(policy) = POLICY.get() {
+        let _ = policy.programs().await;
+    }
 }
 pub(crate) fn description() -> Option<String> {
     let p = POLICY.get()?;
@@ -138,6 +159,7 @@ fn validate_request(apps: &[String; 2], text: &str, dest: &Destination) -> Resul
             && dest.launch
             && dest.ask.is_empty()
             && dest.edit.is_none()
+            && dest.controls.is_empty()
             && [first.as_str(), crate::intent::normalize(&apps[0]).as_str()]
                 .contains(&decision::process(&dest.app).as_str())
             && ["导出", "传到", "转到", "export", "transfer"]
@@ -373,14 +395,32 @@ impl Stage {
     }
 }
 
-async fn new_window(app: &str, mode: &mut watch::Receiver<Mode>, emit: &Emit) -> Result<Target> {
+fn looks_like_startup_window(app: &str, target: &Target) -> bool {
+    // Some toolkits reuse the same native class for a splash window and
+    // the editor. A bare hyphenated product/version caption can postpone
+    // admission, never authorize a different application or window.
+    let title = target.title.trim();
+    let folded = |s: &str| crate::intent::normalize(&s.replace('-', " "));
+    target.class_name.to_lowercase().contains("splash")
+        || (title.contains('-')
+            && title.chars().any(|c| c.is_ascii_digit())
+            && !title.eq_ignore_ascii_case(app)
+            && folded(title) == folded(app))
+}
+
+async fn new_window(
+    app: &str,
+    program: &cua::ExchangeProgram,
+    mode: &mut watch::Receiver<Mode>,
+    emit: &Emit,
+) -> Result<Target> {
     running(mode)?;
     status(emit, &format!("正在打开新实例 · {app}"));
-    timing::mark("exchange_launch_requested");
-    let pid = cua::launch_exchange(app).await?;
+    let pid = cua::launch_exchange(program).await?;
     timing::mark("exchange_launch_accepted");
     let clock = Instant::now();
     let mut stable = None;
+    let mut startup = false;
     while clock.elapsed() < Duration::from_secs(150) {
         running(mode)?;
         let windows = cua::for_process(pid).await?;
@@ -390,7 +430,7 @@ async fn new_window(app: &str, mode: &mut watch::Receiver<Mode>, emit: &Emit) ->
                     .as_ref()
                     .is_some_and(|b| b.width >= 720 && b.height >= 500)
                 && decision::process(&t.app_name) == decision::process(app_base(app))
-                && !t.class_name.to_lowercase().contains("splash")
+                && !looks_like_startup_window(app, t)
         });
         if let Some(t) = eligible.next()
             && eligible.next().is_none()
@@ -401,9 +441,16 @@ async fn new_window(app: &str, mode: &mut watch::Receiver<Mode>, emit: &Emit) ->
             }
             stable = Some(t.window_id);
         } else {
-            stable = None
+            if !startup {
+                timing::mark("exchange_waiting_for_editor");
+                startup = true;
+            }
+            stable = None;
         }
-        sleep(Duration::from_millis(550)).await;
+        tokio::select! {
+            _ = mode.changed() => bail!("已停止等待应用"),
+            _ = sleep(Duration::from_millis(if stable.is_some() { 160 } else { 450 })) => {}
+        }
     }
     bail!("未能核实新启动的独立窗口，未转用其他实例")
 }
@@ -444,13 +491,18 @@ pub(crate) async fn run(
     };
     let mut total = 0;
     let mut report = Vec::new();
+    let programs = tokio::select! {
+        biased;
+        _ = turn.mode.changed() => bail!("已停止，未启动应用"),
+        resolved = policy.programs() => resolved?,
+    };
     for (i, app) in policy.apps.iter().enumerate() {
         turn.updates.wait(turn.mode).await?;
         ensure!(
             !turn.updates.merge(&mut turn.goal),
             "指令发生变化，请重新核对传输目标"
         );
-        let target = new_window(app, turn.mode, emit).await?;
+        let target = new_window(app, &programs[i], turn.mode, emit).await?;
         turn.input_attempted = false;
         let mut stage = Stage {
             policy,
@@ -516,6 +568,17 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn splash_caption_cannot_be_mistaken_for_the_document_window() {
+        let mut window: Target = serde_json::from_value(json!({"pid":2,"window_id":11,"app_name":"Studio.exe","class_name":"QtWindow","title":"Studio-2025"})).unwrap();
+        assert!(looks_like_startup_window("Studio 2025", &window));
+        window.title = "Untitled - Studio 2025".into();
+        assert!(!looks_like_startup_window("Studio 2025", &window));
+        window.title = "Studio 2025".into();
+        assert!(!looks_like_startup_window("Studio 2025", &window));
+        window.class_name = "WindowSplashScreen".into();
+        assert!(looks_like_startup_window("Studio 2025", &window));
+    }
     #[test]
     fn startup_successor_must_be_the_only_new_root_before_any_input() {
         let old:Target=serde_json::from_value(json!({"pid":11,"window_id":1,"app_name":"Tool.exe","class_name":"Qt","title":"Tool","bounds":{"width":1000,"height":680}})).unwrap();
