@@ -7,9 +7,9 @@ Speak a complete goal or type it in DCC Buddy. The client resolves the app, chec
 ## Setup
 
 1. Download the MSI or extract the entire ZIP. Verify SHA-256 using `SHA256SUMS`. This preview is unsigned. The MSI installs in the current user's profile, with a Start menu entry. The portable client is `dcc-buddy-voice.exe`. Keep the model, DLLs and tools together.
-2. Windows requires WebView2 and .NET Framework 4.8. Standalone startup leaves the microphone off. The three controls below 小模 open a new chat, start local voice, and show recent messages. Right-click the cat or use the chat settings to select an input device, model or shortcuts.
+2. Windows requires WebView2 and .NET Framework 4.8. Standalone startup leaves the microphone off. The three controls below 小模 open a new chat, start the selected voice mode and show recent messages. A new Codex profile starts a live call when you press voice. That call can share the selected window with the planner and perform ordinary actions directly. Existing preferences are preserved. To stay offline, choose **本机识别** before speaking or launch with `DCC_BUDDY_LOCAL_ONLY=1`.
 3. Local X-ASR works offline. When the client needs a planner it shows the unexecuted request. **仅发送本次文字** sends that text once to the selected runtime. Discarding, stopping, switching conversations or changing targets invalidates the request. It also expires after 90 seconds. Set `DCC_BUDDY_LOCAL_ONLY=1` to disable remote planning and live calls entirely.
-4. To use Computer Use, open **语音与执行** from the chat, select the voice source and decision model, enable **电脑操作** and save. This grants the selected runtime access to your request and images of the target window. The agent can make ordinary changes directly. Use disposable documents and keep the target visible. The first unhandled local request also offers a one-time grant when direct execution is enabled.
+4. To change the voice source or decision model, open **语音与执行** from the chat. A new standalone call prefers GPT‑6.1 Terra at low reasoning effort when it is listed locally and no model has been selected. The call setting does not send typed requests or local dictation. Enabling **电脑操作** also grants the selected runtime access to those requests and target window images. Use disposable documents and keep the target visible.
 5. **Ctrl+Alt+Esc** stops further steps and **Ctrl+Alt+Space** opens the chat when those shortcuts are available. Settings supports per-action shortcuts, including push-to-talk and a hardware preset using F13–F24. A stop preserves the conversation. Check any in-flight edit before retrying.
 
 Set `DCC_BUDDY_DISABLE_MICROPHONE=1` for a process that should never access audio input. The Desktop handoff opens text input in this mode. Explicit test files can still be played.
@@ -49,7 +49,9 @@ Desktop integration uses the MSI path and a native pipe. A compatible Desktop vo
 
 ## Keyboard capability API
 
-Run `dcc-buddy-cli keyboard` for the pinned Windows catalog or `dcc-buddy-cli keyboard --chord "Ctrl+Alt+Shift+Win+F24"` for a single parse. Neither command sends input or requires CueMesh credentials. DCC-CUA publishes the same vocabulary as `runtime.keyboard` in `dcc-cua manifest`. See [the native input contract](https://github.com/dcc-mcp/dcc-cua/blob/1d9f62ef28b1bf816a012dc03b0a1c068a89cc3b/docs/windows-keyboard.md).
+Run `dcc-buddy-cli keyboard` for the pinned Windows catalog or `dcc-buddy-cli keyboard --chord "Ctrl+Alt+Shift+Win+F24"` for a single parse. Neither command sends input or requires CueMesh credentials. DCC-CUA publishes the same vocabulary as `runtime.keyboard` in `dcc-cua manifest`. See [the native input contract](https://github.com/dcc-mcp/dcc-cua/blob/00e77920c9673b92c2eab593cbc46f0ae82f8e13/docs/windows-keyboard.md).
+
+Windows builds include [the overlay routing fix](https://github.com/dcc-mcp/dcc-cua/pull/654). A disabled pass-through layer can coexist with verified input. An interactive overlay, an ambiguous recipient or a changed target still blocks delivery. The client never disables an overlay or replays a refused edit automatically.
 
 The Windows matrix tests 134 base keys across 192 modifier selections. OS-reserved chords, volume and media keys can be recognized without being authorized for exact-window execution. Firmware-only Fn combinations depend on the device. Held keypresses support movement keys with optional Shift. Use text input for layout-independent characters.
 

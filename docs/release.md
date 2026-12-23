@@ -17,10 +17,11 @@ git clone --no-checkout https://github.com/dcc-mcp/cuemesh.git .work/cuemesh-sou
 git -C .work/cuemesh-source checkout --detach fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
 ./scripts/build-cuemesh.ps1
 git clone --no-checkout https://github.com/dcc-mcp/dcc-cua.git .work/cua-source
-git -C .work/cua-source checkout --detach 1d9f62ef28b1bf816a012dc03b0a1c068a89cc3b
+git -C .work/cua-source checkout --detach 00e77920c9673b92c2eab593cbc46f0ae82f8e13
 vx cargo build --manifest-path .work/cua-source/Cargo.toml --release --locked --bin dcc-cua
+vx cargo build --manifest-path .work/cua-source/Cargo.toml --release --locked -p dcc-cua-uia -p dcc-cua-sdk
 $cua = (Resolve-Path target/release/dcc-cua.exe).Path
-$env:DCC_BUDDY_CUA_SHA256 = (Get-FileHash $cua).Hash.ToLowerInvariant()
+./scripts/use-cua.ps1 -Directory target/release
 vx npm@24.15.0 ci --prefix hud/web
 vx npm@24.15.0 run build --prefix hud/web
 vx cargo test --locked
@@ -37,7 +38,7 @@ $env:BUDDY_TEST_VOICE = (Resolve-Path .work/voice).Path
 
 Run the extracted client. The build tree alone lacks the packaged model and helper files. Each self-test accepts one PCM WAV and an expected command. It runs the production decoder without sending input and exits nonzero on mismatch. For interactive acceptance use `--target PID HWND --voice-files` with disposable windows and synthetic WAV paths. The file mode disables microphone access. To authorize the next direct edit use **授权下一条**. An audio file cannot approve itself. Test calls and ordinary file playback have separate controls. Only distribute the reviewed exact-window recordings and anonymous timestamps.
 
-CI builds the DCC-CUA CLI from [1d9f62ef](https://github.com/dcc-mcp/dcc-cua/commit/1d9f62ef28b1bf816a012dc03b0a1c068a89cc3b) and uses the published 1.35.0 UIA worker and SDK. The smoke test compares the keyboard catalog to the native executable. Pull requests produce downloadable artifacts. A release candidate tag publishes the Windows artifacts only after the core, Windows and package tests pass. Each native Mac job appends its own matching ZIP and checksum after verification. A stable version requires all three platforms before publication.
+CI builds the Windows DCC-CUA CLI, UIA worker and SDK from [00e77920](https://github.com/dcc-mcp/dcc-cua/commit/00e77920c9673b92c2eab593cbc46f0ae82f8e13). The client embeds all three SHA-256 digests. This integration contains the extended input and overlay fixes and still reports 1.35.0. CI checks the overlay test names and the smoke test compares the keyboard catalog to the native executable. Pull requests produce downloadable artifacts. A release candidate tag publishes the Windows artifacts only after the core, Windows and package tests pass. Each native Mac job appends its own matching ZIP and checksum after verification. A stable version requires all three platforms before publication.
 
 For real-time paced tests, set `DCC_BUDDY_TIMING_PATH` to a new CSV path before launching with `--voice-files`. Only stage names and monotonic millisecond timestamps are recorded. The last voiced frame uses an RMS threshold of 0.005 on 20 ms blocks. Frame notifications use two WebView render callbacks. Dispatch time is the client request boundary. Record human review time separately from execution. For a meter check, provide one 48 kHz mono WAV and press **试听本地样本**. The input pass reads the waveform locally. The playback pass uses the device output callback. Neither creates a command or captures the microphone.
 

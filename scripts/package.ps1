@@ -3,7 +3,7 @@ param(
     [string]$Directory = "$PSScriptRoot/../.work/vendor",
     [string]$Output = "$PSScriptRoot/../dist",
     [string]$Version,
-    [string]$Cua,
+    [Parameter(Mandatory)][string]$Cua,
     [string]$CueMesh
 )
 $ErrorActionPreference = 'Stop'
@@ -26,12 +26,20 @@ try {
     }
     Copy-Item -LiteralPath $CueMesh -Destination "$files/cuemesh.exe"
     Copy-Item -LiteralPath "$vendor/tools/dccmcp.exe" -Destination $files
-    Copy-Item -LiteralPath "$vendor/cua/dcc-cua-uia.exe","$vendor/cua/dcc_cua_sdk.dll" -Destination "$files/cua"
-    if (!$Cua) { $Cua = "$vendor/cua/dcc-cua.exe" }
-    if (!$env:DCC_BUDDY_CUA_SHA256 -or (Get-FileHash -LiteralPath $Cua).Hash -ne $env:DCC_BUDDY_CUA_SHA256) {
-        throw 'DCC-CUA is missing or differs from the pinned client build.'
+    $driver = Split-Path -Parent (Resolve-Path -LiteralPath $Cua).Path
+    if ((Split-Path -Leaf $Cua) -ne 'dcc-cua.exe') { throw 'Expected the DCC-CUA executable' }
+    $pins = @{
+        'dcc-cua.exe'=$env:DCC_BUDDY_CUA_SHA256
+        'dcc-cua-uia.exe'=$env:DCC_BUDDY_CUA_UIA_SHA256
+        'dcc_cua_sdk.dll'=$env:DCC_BUDDY_CUA_SDK_SHA256
     }
-    Copy-Item -LiteralPath $Cua -Destination "$files/cua/dcc-cua.exe"
+    foreach ($pair in $pins.GetEnumerator()) {
+        $dest = Join-Path "$files/cua" $pair.Key
+        Copy-Item -LiteralPath (Join-Path $driver $pair.Key) -Destination $dest
+        if (!$pair.Value -or (Get-FileHash -LiteralPath $dest).Hash -ne $pair.Value) {
+            throw "The packaged $($pair.Key) differs from the pinned client build."
+        }
+    }
     $model = "$vendor/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05"
     Copy-Item -LiteralPath "$model/tokens.txt","$model/encoder.int8.onnx","$model/decoder.onnx","$model/joiner.int8.onnx" -Destination "$files/model"
     Copy-Item "$PSScriptRoot/../notices/*.txt","$PSScriptRoot/../hud/assets/selector.js.LEGAL.txt" -Destination "$files/notices"

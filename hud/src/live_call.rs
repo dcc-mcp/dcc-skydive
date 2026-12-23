@@ -28,8 +28,13 @@ pub struct Conversation {
     // account and session while delegating all physical input to one CUA loop.
     pub computer: bool,
     contract: Arc<Mutex<Option<(String, crate::host::Choice)>>>,
-    session: Arc<Mutex<Option<(String, String)>>>,
+    session: Arc<Mutex<Option<BoundSession>>>,
     fresh: bool,
+}
+struct BoundSession {
+    id: String,
+    account: String,
+    client: Client,
 }
 
 pub(crate) fn one_instance(data: &Value, pid: u32) -> Result<Value> {
@@ -145,7 +150,14 @@ impl Conversation {
         emit: &Emit,
     ) -> Result<(Client, String, Option<Value>)> {
         let mut slot = self.session.lock().await;
-        let client = self.host.connect().await?;
+        let client = match slot.as_ref() {
+            Some(active) => active.client.clone(),
+            None => {
+                self.host
+                    .start_conversation(&self.choice, self.computer && pid.is_none())
+                    .await?
+            }
+        };
         let identity = client.handshake().await?;
         if crate::helium::selected(&self.choice) {
             crate::helium::register(&client).await?;
@@ -154,9 +166,9 @@ impl Conversation {
             "{}:{}",
             identity.account.account_id, identity.account.subject_id
         );
-        let id = if let Some((id, who)) = slot.as_ref() {
-            ensure!(who == &account, "账号已改变，请重启应用");
-            id.clone()
+        let id = if let Some(active) = slot.as_ref() {
+            ensure!(active.account == account, "账号已改变，请重启应用");
+            active.id.clone()
         } else {
             let agent = self.choice.agent.clone();
             let requested = if self.fresh {
@@ -185,7 +197,11 @@ impl Conversation {
                 requested.is_none_or(|s| s == session.id),
                 "返回的会话不匹配"
             );
-            *slot = Some((session.id.clone(), account));
+            *slot = Some(BoundSession {
+                id: session.id.clone(),
+                account,
+                client: client.clone(),
+            });
             session.id
         };
         if crate::helium::selected(&self.choice) {
@@ -404,10 +420,10 @@ impl Conversation {
         emit: &Emit,
         output_muted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        let (client, session, target) = self.attach(pid, emit).await?;
         let mut peer = Peer::new().await?;
         let result=async {
-            let body=self.offer(&session,peer.offer().await?,&target,false);
+            let (sdp,(client,session,target))=tokio::try_join!(peer.offer(),self.attach(pid,emit))?;
+            let body=self.offer(&session,sdp,&target,false);
             if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
             let answer=self.negotiate(&client,body,&mut mode,emit).await?;
             let call=checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;

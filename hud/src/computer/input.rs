@@ -45,6 +45,9 @@ pub(super) enum Step {
         text: String,
     },
     SetField(super::field::Edit),
+    ExchangePath {
+        part: super::exchange::PathPart,
+    },
     Wait,
     Done {
         evidence: String,
@@ -89,6 +92,19 @@ fn modifier_keys(words: &[String]) -> Result<Vec<String>> {
 fn pixel(n: u16, len: u32) -> Result<u32> {
     ensure!(n < 1000 && len >= 2, "模型返回越界位置，已拒绝");
     Ok(((n as u64 * len as u64 + 500) / 1000).min(u64::from(len - 1)) as u32)
+}
+
+pub(super) fn literal_allowed(text: &str, goal: &str) -> bool {
+    let numeric = text.len() <= 48
+        && text
+            .chars()
+            .all(|c| c.is_ascii_digit() || " -+.,".contains(c));
+    (numeric || goal.contains(text))
+        && !text.trim().is_empty()
+        && text.len() <= 512
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || " .,-_+".contains(c))
 }
 
 impl Next {
@@ -247,18 +263,8 @@ impl Step {
                 }
             }
             Self::Type { text } => {
-                let numeric = text.len() <= 48
-                    && text
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || " -+.,".contains(c));
                 ensure!(
-                    cfg!(windows)
-                        && (numeric || goal.contains(text))
-                        && !text.trim().is_empty()
-                        && text.len() <= 512
-                        && text
-                            .chars()
-                            .all(|c| c.is_alphanumeric() || " .,-_+".contains(c)),
+                    cfg!(windows) && literal_allowed(text, goal),
                     "仅允许输入目标原文或普通数字，不输入代码"
                 );
                 json!({"action":"type","text":text})

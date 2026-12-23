@@ -1,6 +1,8 @@
 # DCC Buddy Voice
 
-The Rust client runs independently or accepts a private Desktop handoff. 小模, the local launcher, has three resting actions. A new conversation opens the text panel, voice enables the local input, and the bell opens recent messages. Model, approval, interruption and target state belong to the Rust process. The WebView sends commands and renders receipts. It never receives service credentials.
+The Rust client runs independently or accepts a private Desktop handoff. 小模 has three resting actions. A new conversation opens the text panel, voice starts the selected audio route and the bell opens recent messages. Model, approval, interruption and target state belong to the Rust process. The WebView sends commands and renders receipts. It never receives service credentials.
+
+Only a genuinely new, unlocked Codex profile defaults to direct Computer Use during an explicitly started call. Local speech, typing, shared sessions and saved choices keep their own permissions. A new standalone Codex planner can use a private CueMesh Team manifest with scheduling tools disabled. The catalog connection stays separate from this single call conversation. An existing Desktop or externally selected session keeps its original service and agent.
 
 ## Voice and decisions
 

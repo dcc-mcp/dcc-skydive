@@ -11,38 +11,30 @@ use tokio::{
 };
 
 pub const VERSION: &str = "1.35.0";
-#[cfg(windows)]
-const CUA_SHA: &str = match option_env!("DCC_BUDDY_CUA_SHA256") {
-    Some(built) => built,
-    None => "84e54915170333ab2cfbf7eb01d88ff952f65679aeb0bf4908d39a75eefd6d56",
-};
+const fn digest(value: Option<&'static str>) -> &'static str {
+    match value {
+        Some(hash) => hash,
+        None => "",
+    }
+}
 #[cfg(windows)]
 const BINARIES: [(&str, &str); 3] = [
-    ("dcc-cua.exe", CUA_SHA),
+    ("dcc-cua.exe", digest(option_env!("DCC_BUDDY_CUA_SHA256"))),
     (
         "dcc-cua-uia.exe",
-        "a7c838d569275c6c3600d635af9e0d11af33183514eaa06c6ad5985cb846ed72",
+        digest(option_env!("DCC_BUDDY_CUA_UIA_SHA256")),
     ),
     (
         "dcc_cua_sdk.dll",
-        "26e2aba04256445a8ca1acb06912b890c7e61d881576a5f6e7aeb443b7722fb0",
+        digest(option_env!("DCC_BUDDY_CUA_SDK_SHA256")),
     ),
 ];
 #[cfg(target_os = "macos")]
 const BINARIES: [(&str, &str); 2] = [
-    (
-        "dcc-cua",
-        match option_env!("DCC_BUDDY_CUA_SHA256") {
-            Some(digest) => digest,
-            None => "",
-        },
-    ),
+    ("dcc-cua", digest(option_env!("DCC_BUDDY_CUA_SHA256"))),
     (
         "libdcc_cua_sdk.dylib",
-        match option_env!("DCC_BUDDY_CUA_SDK_SHA256") {
-            Some(digest) => digest,
-            None => "",
-        },
+        digest(option_env!("DCC_BUDDY_CUA_SDK_SHA256")),
     ),
 ];
 
@@ -63,10 +55,20 @@ pub struct Target {
     pub app_name: String,
     #[serde(default)]
     pub class_name: String,
+    #[serde(default)]
+    pub owner_window_id: Option<u64>,
+    #[serde(default)]
+    pub bounds: Option<WindowBounds>,
     #[serde(default, alias = "active", alias = "is_focused")]
     pub is_foreground: bool,
     #[serde(default)]
     pub minimized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowBounds {
+    pub width: u32,
+    pub height: u32,
 }
 
 impl Target {
@@ -295,6 +297,72 @@ pub async fn launch_for_task(item: &Value) -> Result<u32> {
     let output = timeout(
         Duration::from_secs(24),
         command()?.args(["launch", option, argument]).output(),
+    )
+    .await??;
+    launch_receipt(&output)
+}
+
+/// Launch a new, explicitly selected catalog application for an exchange.
+/// The planner cannot supply a program path, flags or URLs.
+pub async fn launch_exchange(label: &str) -> Result<u32> {
+    crate::decision::allowed_application(label)?;
+    let apps = apps().await?;
+    let mut matching = apps
+        .iter()
+        .filter(|item| item["kind"] == "desktop" && item["name"] == label);
+    let item = matching.next().context("未找到已授权的桌面程序")?;
+    ensure!(matching.next().is_none(), "目录中有同名程序，未启动");
+    let path = std::path::Path::new(item["launch_path"].as_str().context("目录缺少安装路径")?);
+    ensure!(
+        cfg!(windows)
+            && path.is_absolute()
+            && path.is_file()
+            && path
+                .extension()
+                .is_some_and(|v| v.eq_ignore_ascii_case("exe")),
+        "需要已安装的 Windows 桌面应用"
+    );
+    let name = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .context("程序名无效")?;
+    // A launcher may exit immediately. A same-directory application with
+    // the catalog's exact base name provides a verifiable window-owning PID.
+    let path = match name.strip_suffix("-launcher") {
+        Some(stem)
+            if label
+                .split_whitespace()
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(stem)) =>
+        {
+            let direct = path.with_file_name(format!("{stem}.exe"));
+            ensure!(
+                direct.is_file() && !direct.is_symlink(),
+                "无法核实应用主程序"
+            );
+            direct
+        }
+        _ => path.to_owned(),
+    };
+    let program = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .context("无效程序名")?;
+    crate::decision::allowed_application(program)?;
+    ensure!(
+        label
+            .split_whitespace()
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case(program)),
+        "需要与目录应用名称相符的程序"
+    );
+    let output = timeout(
+        Duration::from_secs(30),
+        command()?
+            .args(["launch", "--path"])
+            .arg(path)
+            .arg("--new-instance")
+            .output(),
     )
     .await??;
     launch_receipt(&output)
@@ -609,6 +677,8 @@ mod tests {
     fn no_cross_target_or_stale_wire() {
         let t = Target {
             pid: 1,
+            owner_window_id: None,
+            bounds: None,
             window_id: 10,
             title: "".into(),
             app_name: "".into(),

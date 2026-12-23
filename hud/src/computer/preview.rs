@@ -49,10 +49,17 @@ fn field_hint(words: &str) -> Option<Action> {
     if !app.is_empty() || !crate::preferences::direct(&intent, true, false, false) {
         return None;
     }
-    let Intent::Act(edit @ Action::Fill(..)) = intent else {
+    let Intent::Act(Action::Fill(label, value)) = intent else {
         return None;
     };
-    Some(edit)
+    let literal = super::unquote_hint(&value);
+    // Use the same literal check as the live agent decision. Ambiguous
+    // punctuation should never create a baseline for a different value.
+    super::literal_prefix(words, literal)?;
+    if !super::input::literal_allowed(literal, words) {
+        return None;
+    }
+    Some(Action::Fill(label, literal.into()))
 }
 impl Preview {
     pub fn begin(binding: Binding, emit: Emit) -> Self {
@@ -184,6 +191,23 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcription_quotes_and_the_agent_agree_on_one_literal() {
+        for (open, close) in super::super::SPOKEN_QUOTES {
+            let text = format!("把标题填成{open}白云{close}。");
+            let hint = field_hint(&text).unwrap();
+            assert_eq!(hint, Action::Fill("标题".into(), "白云".into()));
+            if cfg!(windows) {
+                let route=json!({"app":"","goal":"把标题填成白云","edit":{"label":"标题","value":"白云","complete":true}}).to_string();
+                let query = crate::decision::Goal::VisualCall { text, route };
+                let (_, decision, _) = super::super::spoken_edit(&query).unwrap();
+                assert_eq!(decision, Intent::Act(hint));
+            }
+        }
+        assert!(field_hint("把标题填成“白云」").is_none());
+        assert!(field_hint("把标题填成“白云”然后打开网格").is_none());
+    }
 
     #[test]
     fn a_stopped_caller_cannot_claim_prepared_state() {

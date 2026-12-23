@@ -50,6 +50,11 @@ fn diagnostic(event: &str) -> Result<()> {
         "track" => timing::mark("rtc_remote_track"),
         "output" => timing::mark("rtc_decoded_output"),
         "transcribed" => timing::mark("rtc_remote_transcription"),
+        "speech_started" => timing::mark("rtc_speech_started"),
+        "speech_stopped" => timing::mark("rtc_speech_stopped"),
+        "audio_committed" => timing::mark("rtc_audio_committed"),
+        "semantic_vad" => timing::mark("rtc_semantic_vad"),
+        "server_vad" => timing::mark("rtc_server_vad"),
         "rtp" => timing::mark("rtc_inbound_packets"),
         "energy" => timing::mark("rtc_inbound_energy"),
         "cancel_idle" => timing::mark("rtc_cancel_idle"),
@@ -82,26 +87,34 @@ impl Dial {
         result
     }
     async fn negotiate(&mut self, mode: &mut watch::Receiver<Mode>, emit: &Emit) -> Result<()> {
-        let offer = timeout(Duration::from_secs(10), self.events.recv())
-            .await
-            .context("等待 Desktop WebRTC 初始化超时")?
-            .context("通话窗口已关闭")?;
-        diagnostic(&offer.state)?;
-        let sdp = offer
-            .sdp
-            .filter(|s| {
-                offer.state == "offer"
-                    && s.starts_with("v=0")
-                    && s.contains("m=audio")
-                    && s.contains("m=application")
-                    && !s.contains("m=video")
-            })
-            .context("缺少 Desktop 音频或事件通道")?;
-        timing::mark("desktop_offer");
         if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
             return Ok(());
         }
-        let (client, session, target) = self.agent.attach(self.pid, emit).await?;
+        // Prepare the silent offer while the local service checks the
+        // session. The microphone still waits for both gates to succeed.
+        let events = &mut self.events;
+        let local_offer = async {
+            let offer = timeout(Duration::from_secs(10), events.recv())
+                .await
+                .context("等待 Desktop WebRTC 初始化超时")?
+                .context("通话窗口已关闭")?;
+            diagnostic(&offer.state)?;
+            let sdp = offer
+                .sdp
+                .filter(|s| {
+                    offer.state == "offer"
+                        && s.starts_with("v=0")
+                        && s.contains("m=audio")
+                        && s.contains("m=application")
+                        && !s.contains("m=video")
+                })
+                .context("缺少 Desktop 音频或事件通道")?;
+            timing::mark("desktop_offer");
+            Ok::<_, anyhow::Error>(sdp)
+        };
+        let (sdp, (client, session, target)) =
+            tokio::try_join!(local_offer, self.agent.attach(self.pid, emit))?;
+        timing::mark("call_identity_ready");
         if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
             return Ok(());
         }
@@ -264,7 +277,8 @@ impl Dial {
                         if index == samples.len() {timing::mark("rtc_sample_end")}
                         let tail=index.saturating_sub(samples.len());
                         let complete=settled.load(Ordering::Acquire)&&output&&tail>=RATE as usize*3;
-                        if (complete && !self.agent.computer) || tail>=RATE as usize*100 {
+                        let max_tail=if crate::computer::exchange::enabled(){1800}else{100};
+                        if (complete && !self.agent.computer) || tail>=RATE as usize*max_tail {
                             if !complete {timing::mark("rtc_fixture_timeout")}
                             Ok(None)
                         }else{

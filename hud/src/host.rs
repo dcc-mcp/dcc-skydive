@@ -12,6 +12,8 @@ use std::{
 use tokio::{sync::Mutex, time::sleep};
 use uuid::Uuid;
 
+mod voice_profile;
+
 pub fn local_only() -> bool {
     std::env::var("DCC_BUDDY_LOCAL_ONLY").is_ok_and(|v| {
         matches!(
@@ -35,7 +37,10 @@ impl Choice {
     pub fn initial() -> Self {
         let from = |k: &str| std::env::var(k).unwrap_or_default();
         Self {
-            agent: std::env::var("DCC_BUDDY_AGENT").unwrap_or_else(|_| "codex".into()),
+            agent: std::env::var("DCC_BUDDY_AGENT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "codex".into()),
             model: from("DCC_BUDDY_MODEL"),
             effort: from("DCC_BUDDY_EFFORT"),
             tier: from("DCC_BUDDY_TIER"),
@@ -85,11 +90,11 @@ pub struct DesktopTarget {
 
 #[derive(Serialize, Deserialize)]
 pub struct Model {
-    value: String,
-    label: String,
+    pub(crate) value: String,
+    pub(crate) label: String,
 }
 /// Only public catalog fields are deserialized. Do not open credential or config files.
-fn local_models() -> Vec<Model> {
+pub(crate) fn local_models() -> Vec<Model> {
     #[derive(Deserialize)]
     struct Cache {
         models: Vec<Entry>,
@@ -177,9 +182,36 @@ impl Desktop {
 #[derive(Default, Clone)]
 pub struct Host {
     client: Arc<Mutex<Option<Client>>>,
+    voice_client: Arc<Mutex<Option<Client>>>,
     pub desktop: Option<Arc<Desktop>>,
 }
 impl Host {
+    /// Only a new standalone Codex Computer Use session can select the
+    /// narrow profile. Desktop, existing sessions and external services
+    /// keep the endpoint and settings that authorized the conversation.
+    pub async fn start_conversation(&self, choice: &Choice, computer: bool) -> Result<Client> {
+        ensure!(!local_only(), "仅限本机，未连接 CueMesh");
+        let explicit = [
+            "CUEMESH_API_URL",
+            "CUEMESH_TOKEN",
+            "DCC_BUDDY_SESSION",
+            "CUEMESH_DIR",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some());
+        if !voice_profile::eligible(&choice.agent, computer, self.desktop.is_some(), explicit)
+            || !voice_profile::unconfigured(&service_home()?)
+        {
+            return self.connect().await;
+        }
+        let mut primary = self.voice_client.lock().await;
+        if let Some(c) = primary.as_ref() {
+            return Ok(c.clone());
+        }
+        let c = owned(true).await?;
+        *primary = Some(c.clone());
+        Ok(c)
+    }
     pub async fn connect(&self) -> Result<Client> {
         ensure!(!local_only(), "仅限本机，未连接 CueMesh");
         let mut guard = self.client.lock().await;
@@ -198,7 +230,7 @@ impl Host {
                 Err(_) if std::env::var_os("CUEMESH_TOKEN").is_some() => {
                     Client::new("http://127.0.0.1:7474", std::env::var("CUEMESH_TOKEN")?)?
                 }
-                Err(_) => owned().await?,
+                Err(_) => owned(false).await?,
             }
         };
         ensure!(client.is_loopback(), "仅支持本机 CueMesh");
@@ -338,19 +370,30 @@ pub fn verify_bundle() -> Result<PathBuf> {
     crate::cua::verified_exe(name, hash)
 }
 
-async fn owned() -> Result<Client> {
-    let exe = verify_bundle()?;
+fn service_home() -> Result<PathBuf> {
     #[cfg(windows)]
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本机应用目录")?)
         .join("DccBuddy/Voice/CueMesh");
     #[cfg(target_os = "macos")]
     let home = PathBuf::from(std::env::var_os("HOME").context("找不到用户目录")?)
         .join("Library/Application Support/DccBuddy/Voice/CueMesh");
+    Ok(home)
+}
+async fn owned(native: bool) -> Result<Client> {
+    let exe = verify_bundle()?;
+    let mut home = service_home()?;
+    let mut command = crate::cua::child_process(exe);
+    command.arg("serve");
+    if native {
+        home = home.join("native-voice");
+        let profile = voice_profile::Profile::create(&home)?;
+        command.arg("--dir").arg(&profile.dir);
+        crate::timing::mark("native_call_profile");
+    }
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let owner = std::process::id();
-    let mut child = crate::cua::child_process(exe)
+    let mut child = command
         .args([
-            "serve",
             "--mode",
             "local",
             "--bind",

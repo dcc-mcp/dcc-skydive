@@ -796,6 +796,8 @@ mod tests {
     fn ambiguous_is_not_first_match() {
         let sample = |n| Target {
             pid: n,
+            owner_window_id: None,
+            bounds: None,
             window_id: n as u64,
             title: format!("deck {n}"),
             app_name: "POWERPNT.EXE".into(),

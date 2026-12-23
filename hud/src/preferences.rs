@@ -30,6 +30,9 @@ pub struct Preferences {
     pub media: Media,
     pub direct: bool,
     pub computer: bool,
+    /// Direct Computer Use during an explicitly started Codex call only.
+    /// Never extend a voice choice to local dictation or typed text.
+    pub call_control: bool,
     pub share_text: bool,
     pub sounds: bool,
     pub choice: Choice,
@@ -41,6 +44,7 @@ impl Default for Preferences {
             media: Media::Desktop,
             direct: true,
             computer: false,
+            call_control: false,
             share_text: false,
             sounds: true,
             choice: Choice::initial(),
@@ -52,41 +56,87 @@ impl Preferences {
         Ok(crate::hotkeys::settings_dir()?.join("voice.json"))
     }
     pub fn load(desktop: Option<&crate::host::Desktop>, locked: bool) -> Self {
-        let mut prefs = Self::path()
-            .ok()
-            .and_then(|p| fs::read(p).ok())
+        let choice = desktop.map(|ctx| ctx.choice.clone()).or_else(|| {
+            std::env::var("DCC_BUDDY_AGENT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|_| Choice::initial())
+        });
+        let saved = Self::path().ok().map(fs::read);
+        let standalone = choice.is_none() && std::env::var_os("DCC_BUDDY_SESSION").is_none();
+        let fresh = matches!(&saved, Some(Err(e)) if e.kind()==std::io::ErrorKind::NotFound);
+        let mut prefs = Self::resolve(saved, choice, locked);
+        if fresh && standalone && prefs.call_control && prefs.choice.model.is_empty() {
+            let models = crate::host::local_models();
+            prefs.prefer_terra(&models);
+        }
+        prefs
+    }
+    fn prefer_terra(&mut self, models: &[crate::host::Model]) {
+        const TERRA: &str = "gpt-6.1-terra";
+        if self.choice.agent == "codex"
+            && self.choice.model.is_empty()
+            && models.iter().any(|item| item.value == TERRA)
+        {
+            self.choice.model = TERRA.into();
+            if self.choice.effort.is_empty() {
+                self.choice.effort = "low".into();
+            }
+        }
+    }
+
+    fn resolve(
+        saved: Option<std::io::Result<Vec<u8>>>,
+        choice: Option<Choice>,
+        locked: bool,
+    ) -> Self {
+        // An unreadable, malformed or older local preference must never
+        // become a network opt-in. Only a genuinely new profile starts here.
+        let fresh = matches!(&saved, Some(Err(e)) if e.kind()==std::io::ErrorKind::NotFound);
+        let mut prefs = saved
+            .and_then(Result::ok)
             .filter(|v| v.len() < 8192)
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
             .filter(|v| v.validate().is_ok())
             .unwrap_or_default();
-        if let Some(ctx) = desktop {
-            if prefs.choice.agent != ctx.choice.agent {
-                prefs.computer = false;
-                prefs.share_text = false;
-            }
-            prefs.choice = ctx.choice.clone();
-            if prefs.speech == Speech::Helium && !crate::helium::selected(&prefs.choice) {
-                prefs.speech = Speech::Local;
-            }
-        } else if std::env::var_os("DCC_BUDDY_AGENT").is_some() {
-            if prefs.choice.agent != Choice::initial().agent {
-                prefs.computer = false;
-                prefs.share_text = false;
-            }
-            prefs.choice = Choice::initial();
-            if prefs.speech == Speech::Helium && !crate::helium::selected(&prefs.choice) {
-                prefs.speech = Speech::Local;
-            }
+        if let Some(choice) = choice {
+            prefs.select_context(choice);
+        }
+        if fresh && !locked && prefs.choice.agent == "codex" {
+            prefs.speech = Speech::Codex;
+            prefs.call_control = true;
         }
         if locked {
             prefs.speech = Speech::Local;
             prefs.share_text = false;
             prefs.computer = false;
+            prefs.call_control = false;
         }
         prefs
     }
+    pub fn select_context(&mut self, choice: Choice) {
+        if self.choice.agent != choice.agent {
+            self.computer = false;
+            self.share_text = false;
+            if self.call_control {
+                self.call_control = false;
+                self.speech = Speech::Local;
+            }
+        }
+        self.choice = choice;
+        if self.speech == Speech::Helium && !crate::helium::selected(&self.choice) {
+            self.speech = Speech::Local;
+        }
+    }
+    pub fn controls_call(&self) -> bool {
+        self.computer || (self.call_control && self.speech == Speech::Codex && self.direct)
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.computer || self.direct, "电脑操作需要开启直接执行");
+        ensure!(
+            !self.call_control || (self.direct && self.speech == Speech::Codex && !self.computer),
+            "通话直接操作需要选择 Codex 通话"
+        );
         dcc_skydive::cuemesh::checked_id(&self.choice.agent)?;
         for s in [&self.choice.model, &self.choice.effort, &self.choice.tier] {
             ensure!(
@@ -182,6 +232,75 @@ pub fn direct(intent: &Intent, enabled: bool, recorded: bool, fixture_authorized
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terra_default_requires_a_catalog_entry_and_preserves_explicit_models() {
+        let mut p = Preferences {
+            choice: Choice {
+                agent: "codex".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        p.prefer_terra(&[]);
+        assert!(p.choice.model.is_empty());
+        let catalog = [crate::host::Model {
+            value: "gpt-6.1-terra".into(),
+            label: "Terra".into(),
+        }];
+        p.prefer_terra(&catalog);
+        assert_eq!(p.choice.model, "gpt-6.1-terra");
+        assert_eq!(p.choice.effort, "low");
+        p.choice.model = "explicit".into();
+        p.prefer_terra(&catalog);
+        assert_eq!(p.choice.model, "explicit");
+    }
+    #[test]
+    fn native_first_use_is_call_only_and_keeps_the_selected_model() {
+        let missing = || Some(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        let choice = Choice {
+            agent: "codex".into(),
+            model: "gpt-6.1-terra".into(),
+            effort: "low".into(),
+            tier: String::new(),
+        };
+        let mut p = Preferences::resolve(missing(), Some(choice.clone()), false);
+        assert_eq!(p.speech, Speech::Codex);
+        assert_eq!(p.choice, choice);
+        assert!(p.direct && p.controls_call());
+        assert!(!p.computer && !p.share_text);
+        assert!(p.validate().is_ok());
+        p.select_context(Choice {
+            agent: "another".into(),
+            ..Default::default()
+        });
+        assert!(!p.controls_call());
+        assert_eq!(p.speech, Speech::Local);
+        let locked = Preferences::resolve(missing(), Some(choice), true);
+        assert!(!locked.controls_call());
+        assert_eq!(locked.speech, Speech::Local);
+    }
+    #[test]
+    fn local_saved_or_unreadable_settings_never_enable_native_calls() {
+        let choice = Choice {
+            agent: "codex".into(),
+            ..Default::default()
+        };
+        for source in [
+            None,
+            Some(Ok(Vec::new())),
+            Some(Ok(b"{}".to_vec())),
+            Some(Ok(
+                br#"{"speech":"local","direct":true,"computer":false}"#.to_vec()
+            )),
+            Some(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            ))),
+        ] {
+            let p = Preferences::resolve(source, Some(choice.clone()), false);
+            assert_eq!(p.speech, Speech::Local);
+            assert!(!p.controls_call() && !p.share_text);
+        }
+    }
     #[test]
     fn only_verifiable_operations_can_run_without_an_extra_click() {
         let edit = Intent::Act(Action::Fill("标题".into(), "蓝天".into()));

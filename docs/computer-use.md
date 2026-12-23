@@ -18,6 +18,10 @@ Explicitly scoped windows can combine an original audio clip and the initial ima
 
 ## Preview evidence and limits
 
+The experimental Windows `--exchange "Source App" "Destination App" NEW_FILE` mode limits one transfer to two fresh instances and one new geometry file. It accepts a verified live request naming the applications in order. A pinned target or Desktop context cannot expand into this mode. Each owned file dialog gets a new lease. Existing files, other processes, unexpected windows and unverified results stop the turn. Test recordings also require a separate one-use grant. The model can propose GUI input and the host supplies a file path only to the authorized file dialog. A menu or custom field may still prevent progress.
+
+A Windows test with an active NVIDIA overlay demonstrated physical mouse and keyboard input to a disposable counter, refusal of an interactive cover, and creation and undo through the Maya shelf. A separate ten-object Maya to Blender transfer needed supervised intervention after the first automated click was blocked. All ten locations were checked through Blender's UI. This does not establish autonomous completion or human-speed operation.
+
 On Windows a synthetic Mandarin request for three spheres in an already open, disposable Maya scene produced 13 acknowledged keyboard and mouse operations. An independent exact-window observation showed three separate spheres and three entries in the Outliner. The client used no Maya plugin, shell command or scene script. The initial run took about 146 seconds after speech ended, including about 119 seconds awaiting model responses. This was a functional test, with no comparison to another product's latency.
 
 The visual path is experimental. Ambiguity, sensitive steps, occlusion, focus loss, window changes, unsupported actions or missing evidence can stop it. A stop cannot undo an input already sent. A separate window, popup or other application requires its own authorization. Do not use this preview for unattended high-impact tasks.

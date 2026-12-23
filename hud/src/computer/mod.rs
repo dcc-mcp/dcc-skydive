@@ -1,6 +1,7 @@
 //! An observed, single-window desktop turn. App-specific skills, shell commands
 //! and generated macros never cross this boundary. A launch is one observation,
 //! not evidence that the rest of a user's goal was completed.
+pub(crate) mod exchange;
 mod field;
 mod frame;
 mod input;
@@ -29,7 +30,7 @@ pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is 
 For subsequent turns whose source metadata identifies a live voice call (voice_live_call), you ONLY interpret the request. The host's authorized DCC-CUA loop is the sole executor and will send the next screen to this conversation. Do not perform the task yourself. Do not call tools, inspect files, read the desktop, use a shell, request approvals, delegate, or claim any result. Reply only with a single JSON object:
 {"app":"spoken application name, empty for the current window","launch":false,"goal":"the full spoken request, keeping ALL clauses, spelling and numbers","ask":""}.
 For a SINGLE ordinary text field edit with both label and literal new value explicitly spoken, include "edit":{"label":"the exact spoken field name","value":"the exact spoken text","complete":true} and copy the entire transcript verbatim in goal. Omit edit for compound tasks, uncertain labels, questions, passwords, commands and all other actions. The host can edit and independently verify an accessible field without another vision turn.
-Set launch true only if the user explicitly asked to start the app. For a question, ambiguity, or an unsafe request, return a brief answer or clarification in ask, and empty goal. Any later COMPUTER_USE screen turn uses the step schema provided with that image. This protocol does not apply to ordinary text conversations."#;
+For an explicit export/import between apps, name the source in app, preserve both applications and ALL stages of the request in goal, and omit edit. Set launch true only if the user explicitly asked to start the app. For a question, ambiguity, or an unsafe request, return a brief answer or clarification in ask, and empty goal. Any later COMPUTER_USE screen turn uses the step schema provided with that image. This protocol does not apply to ordinary text conversations."#;
 
 pub fn acknowledged(raw: &str) -> bool {
     parse::<serde_json::Value>(raw).is_ok_and(|v| v == json!({"ready":true}))
@@ -124,6 +125,21 @@ pub fn spoken_edit(input: &Goal) -> Option<(String, crate::intent::Intent, Strin
 
 // Speech punctuation may surround the value with matching quotation marks.
 // Only unwrap one *balanced* pair at the very end. Preserve the literal itself.
+const SPOKEN_QUOTES: [(char, char); 5] = [
+    ('“', '”'),
+    ('‘', '’'),
+    ('「', '」'),
+    ('『', '』'),
+    ('"', '"'),
+];
+
+fn unquote_hint(raw: &str) -> &str {
+    SPOKEN_QUOTES
+        .iter()
+        .find_map(|&(open, close)| raw.strip_prefix(open)?.strip_suffix(close))
+        .unwrap_or(raw)
+}
+
 fn literal_prefix<'a>(sentence: &'a str, value: &str) -> Option<&'a str> {
     if value.is_empty() {
         return None;
@@ -132,15 +148,7 @@ fn literal_prefix<'a>(sentence: &'a str, value: &str) -> Option<&'a str> {
     if let Some(head) = s.strip_suffix(value) {
         return Some(head.trim_end());
     }
-    [
-        ('“', '”'),
-        ('‘', '’'),
-        ('「', '」'),
-        ('『', '』'),
-        ('"', '"'),
-    ]
-    .iter()
-    .find_map(|&(open, close)| {
+    SPOKEN_QUOTES.iter().find_map(|&(open, close)| {
         Some(
             s.strip_suffix(close)?
                 .strip_suffix(value)?
@@ -290,6 +298,7 @@ struct Turn<'a> {
     opening_wave: Option<String>,
     input_attempted: bool,
     goal: String,
+    exchange: Option<exchange::Stage>,
 }
 impl Turn<'_> {
     async fn think(&mut self, prompt: &str, frame: Option<&str>) -> Result<String> {
@@ -469,15 +478,34 @@ impl Turn<'_> {
         let mut unchanged = 0;
         let mut last_action = None;
         let started = Instant::now();
-        for i in 1..=30 {
+        let limit = if self.exchange.is_some() { 80 } else { 30 };
+        for i in 1..=limit {
             running(self.mode)?;
             self.updates.wait(self.mode).await?;
             ensure!(
-                started.elapsed() < Duration::from_secs(360),
+                started.elapsed()
+                    < Duration::from_secs(if self.exchange.is_some() { 1200 } else { 360 }),
                 "已达到本轮时间上限，停止后续输入"
             );
             self.updates.merge(&mut self.goal);
             ensure!(self.goal.len() <= 8192, "本轮指令过长，已停止");
+            if let Some(stage) = self.exchange.as_mut()
+                && stage
+                    .follow(
+                        lease,
+                        self.mode,
+                        self.emit,
+                        *actions == 0 && !self.input_attempted,
+                    )
+                    .await?
+            {
+                after_input = None;
+                previous = None;
+                changed = true;
+                unchanged = 0;
+                last_action = None;
+                history.push("Switched to the exact, authorized application window or its file dialog. Reinspect.".to_owned());
+            }
             let frame = match after_input.take() {
                 Some(frame) => frame,
                 None => Frame::read(lease).await?,
@@ -513,6 +541,9 @@ impl Turn<'_> {
                 }
             }
             status(self.emit, &format!("正在查看窗口 · 第 {i} 步"));
+            if let Some(stage) = &self.exchange {
+                stage.instruct(&mut prompt, &lease.target)?;
+            }
             let jpeg = frame.jpeg()?;
             timing::mark("frame_ready");
             let reply = self.think(&prompt, Some(&jpeg)).await?;
@@ -549,7 +580,9 @@ impl Turn<'_> {
                 );
                 let latest = frame.refresh(lease).await?;
                 running(self.mode)?;
-                if !frame.same_surface(&latest) || !self.updates.seal_if_idle() {
+                if !frame.same_surface(&latest)
+                    || (self.exchange.is_none() && !self.updates.seal_if_idle())
+                {
                     history.push("Window changed during assessment, verify again.".into());
                     continue;
                 }
@@ -573,6 +606,7 @@ impl Turn<'_> {
                 "这一步超出仅移动指针的要求，未执行"
             );
             if let Step::SetField(edit) = &next.step {
+                ensure!(self.exchange.is_none(), "跨应用传输只接受可见的键鼠操作");
                 let mut target = lease.target.clone();
                 target.title = frame.title.clone();
                 status(self.emit, &next.purpose);
@@ -593,7 +627,15 @@ impl Turn<'_> {
                 }
                 continue;
             }
-            let action = next.step.input(frame.size, &self.goal)?;
+            let action = match (&next.step, &mut self.exchange) {
+                (Step::ExchangePath { part }, Some(stage)) => {
+                    stage.path_input(*part, &lease.target)?
+                }
+                (Step::Type { text }, Some(stage)) if stage.format_filter(text) => {
+                    next.step.input(frame.size, text)?
+                }
+                _ => next.step.input(frame.size, &self.goal)?,
+            };
             if unchanged > 0 && last_action.as_ref() == Some(&action) {
                 bail!("界面未变化，已阻止重复输入")
             }
@@ -615,23 +657,46 @@ impl Turn<'_> {
             }
             (self.emit)(json!({"op":"computer_dispatch"}));
             timing::mark("dispatch_requested");
-            let receipt = lease
-                .input_with_frame(&fresh.id, &action)
-                .await
-                .map_err(|e| anyhow::anyhow!("本次输入未获回执，不会重试 · {e}"))?;
+            let receipt = if self.exchange.is_some() {
+                lease
+                    .call(
+                        "execute_action",
+                        json!({"observation_id":fresh.id,"action":action}),
+                    )
+                    .await
+            } else {
+                lease.input_with_frame(&fresh.id, &action).await
+            }
+            .map_err(|e| anyhow::anyhow!("本次输入未获回执，不会重试 · {e}"))?;
             ensure!(
                 receipt["success"] == true && receipt["status"] == "succeeded",
                 "此次输入未获确认，已停止"
             );
-            timing::mark("dispatch_with_frame_ack");
+            if self.exchange.is_some() {
+                timing::mark("dispatch_ack")
+            } else {
+                timing::mark("dispatch_with_frame_ack")
+            };
+            if let Some(stage) = &mut self.exchange
+                && matches!(next.step, Step::ExchangePath { .. })
+            {
+                stage.note_location();
+            }
             drop(clear);
             *actions += 1;
             running(self.mode)?;
-            after_input = Some(Frame::after(lease, receipt, &fresh).await?);
-            history.push(format!("Step {i}: {}. {}", next.purpose, action));
+            if self.exchange.is_none() {
+                after_input = Some(Frame::after(lease, receipt, &fresh).await?);
+            }
+            let recorded = if matches!(next.step, Step::ExchangePath { .. }) {
+                "authorized file location".into()
+            } else {
+                action.to_string()
+            };
+            history.push(format!("Step {i}: {}. {}", next.purpose, recorded));
             previous = Some(fresh);
         }
-        bail!("已达到 30 步操作上限，结果待核实")
+        bail!("已达到 {limit} 步操作上限，结果待核实")
     }
 }
 pub async fn run(
@@ -653,6 +718,7 @@ pub async fn run(
         opening_wave: None,
         input_attempted: false,
         goal: String::new(),
+        exchange: None,
     };
     status(emit, "正在确定应用和完整目标");
     let (mut target, mut started) = turn.select(goal, routing).await?;

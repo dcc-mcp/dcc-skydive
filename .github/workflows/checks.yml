@@ -44,19 +44,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dcc-mcp/dcc-cua
-          ref: 1d9f62ef28b1bf816a012dc03b0a1c068a89cc3b
+          ref: 00e77920c9673b92c2eab593cbc46f0ae82f8e13
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: buddy-cua-d36e2e62
+          shared-key: buddy-cua-00e77920
       - run: cargo build --release --locked --bin dcc-cua
+      - run: cargo build --release --locked -p dcc-cua-uia -p dcc-cua-sdk
+      - name: Check overlay routing and refusal cases
+        shell: pwsh
+        run: |
+          $output = cargo test --release --locked -p dcc-cua-platform-windows --lib visible_capture::pointer_route::tests
+          if ($LASTEXITCODE -or !($output -match 'disabled_overlay_proof_is_scoped_to_physical_input')) {
+            $output
+            throw 'The pinned driver must pass the disabled overlay and recipient tests'
+          }
+          $output
       - run: cargo test --release --locked -p dcc-cua-platform-windows --lib windows_modifier_uses_the_extended
       - run: cargo test --release --locked -p dcc-cua-platform-windows --lib every_windows_keyboard_chord -- --nocapture
       - run: cargo test --release --locked -p dcc-cua-platform-windows --lib hover_only
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verified-cua
-          path: target/release/dcc-cua.exe
+          path: |
+            target/release/dcc-cua.exe
+            target/release/dcc-cua-uia.exe
+            target/release/dcc_cua_sdk.dll
           if-no-files-found: error
           retention-days: 2
 
@@ -92,8 +105,7 @@ jobs:
       - name: Check artwork, build Desktop selector and verify dependencies
         shell: pwsh
         run: |
-          $cuaHash=(Get-FileHash .work/pinned/dcc-cua.exe).Hash.ToLowerInvariant()
-          "DCC_BUDDY_CUA_SHA256=$cuaHash" >> $env:GITHUB_ENV
+          ./scripts/use-cua.ps1 -Directory .work/pinned
           ./scripts/verify-artwork.ps1
           npm ci --prefix hud/web --no-fund --no-audit
           if ($LASTEXITCODE) { exit 1 }
@@ -187,7 +199,7 @@ jobs:
           test -s "$base.zip" && test -s "$base.msi"
           sha256sum -c SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "DCC Buddy Voice $TAG" --notes "Windows x64 preview. Start with the MSI or unpack the entire ZIP. Local speech is the default. Enable Computer Use to share the target window with the selected model. Use disposable documents. Visual steps can be slow and may need review. Windows packages are unsigned. Each Mac preview and its separate checksum are attached only after its native checks pass. Mac builds are ad hoc signed and have not been notarized or interactively verified." "$base.msi" "$base.zip" SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "DCC Buddy Voice $TAG" --notes "Windows x64 preview. Start with the MSI or unpack the entire ZIP. On a new Codex profile, pressing voice starts a live call with direct actions and target-window sharing. Choose local speech first for offline dictation. Existing preferences are preserved. Use disposable documents. Visual steps can be slow and may need review. Windows packages are unsigned. Each Mac preview and its separate checksum are attached only after its native checks pass. Mac builds are ad hoc signed and have not been notarized or interactively verified." "$base.msi" "$base.zip" SHA256SUMS
 
   preview-apple:
     needs: [preview, apple]

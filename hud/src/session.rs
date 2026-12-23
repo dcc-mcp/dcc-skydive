@@ -14,6 +14,7 @@ use std::{
 use tokio::sync::mpsc;
 
 mod field_read;
+mod verifier;
 pub(crate) use field_read::FieldRead;
 
 pub struct Session {
@@ -134,6 +135,7 @@ struct Pending {
     before: Value,
     at: Instant,
     caption: String,
+    verifier: Option<verifier::Readback>,
 }
 struct Machine {
     gate: Arc<Mutex<SessionGate>>,
@@ -520,6 +522,7 @@ impl Machine {
         let caption = op.caption();
         self.pending = Some(Pending {
             action: Action::Document(op.clone()),
+            verifier: None,
             before: evidence,
             at: Instant::now(),
             caption: caption.clone(),
@@ -561,7 +564,7 @@ impl Machine {
             return Ok(json!({"message":"已清除提示和待确认操作"}));
         }
         if cmd == Intent::Confirm {
-            let plan = pending.context("没有等待确认的操作")?;
+            let mut plan = pending.context("没有等待确认的操作")?;
             let fence = Fence(self.gate.clone(), self.gate.lock().unwrap().generation());
             fence.check()?;
             if let Action::Document(op) = &plan.action {
@@ -608,6 +611,10 @@ impl Machine {
                 );
             }
             let body = params(&plan.action, &s, self.grid)?;
+            let verifier = match plan.verifier.take() {
+                Some(verifier) => verifier.claim(&plan.before)?,
+                None => None,
+            };
             self.grid = None;
             ensure!(self.gate.lock().unwrap().admit(obs), "已停止，操作未发送");
             let start = Instant::now();
@@ -620,13 +627,22 @@ impl Machine {
                 receipt["success"] == true && receipt["status"] == "succeeded",
                 "执行结果不确定，请手动核对"
             );
+            crate::timing::mark("dispatch_ack");
             let dispatch = start.elapsed();
             let read = Instant::now();
-            let (after, _) = self
-                .observe(lease)
-                .await
-                .context("已发出操作，回读失败。请手动核对")?;
+            let after = match verifier {
+                Some(ready) => ready.observe().await,
+                None => self.observe(lease).await.map(|(tree, _)| tree),
+            }
+            .context("已发出操作，回读失败。请手动核对")?;
+            fence.check()?;
+            if self.scope == Scope::Field {
+                field_read::validate(&plan.action, &after, lease.target.pid)?;
+            }
             let (verified, message) = verify(&plan.action, &s, &after)?;
+            if verified {
+                crate::timing::mark("control_readback_verified");
+            }
             return Ok(
                 json!({"message":message,"verified":verified,"warning":!verified,"action":plan.caption,
                 "timing":[observed.as_millis(),dispatch.as_millis(),read.elapsed().as_millis()]}),
@@ -693,6 +709,7 @@ impl Machine {
                     before,
                     at: Instant::now(),
                     caption: caption.to_owned(),
+                    verifier: None,
                 });
                 Ok(
                     json!({"pending":true,"message":format!("「{caption}」 · 请在 20 秒内说“确认”或“取消”")}),

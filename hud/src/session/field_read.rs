@@ -15,6 +15,7 @@ pub(super) struct Evidence {
     action: Action,
     before: Value,
     at: Instant,
+    verifier: Option<super::verifier::Readback>,
 }
 
 pub(super) fn validate(action: &Action, tree: &Value, pid: u32) -> Result<()> {
@@ -38,6 +39,7 @@ impl Evidence {
             before: preview(&action, tree, None)?,
             action,
             at: Instant::now(),
+            verifier: None,
         })
     }
 
@@ -52,18 +54,27 @@ impl Evidence {
             before: self.before,
             at: self.at,
             caption: caption.to_owned(),
+            verifier: self.verifier,
         })
     }
 }
 
 impl FieldRead {
     pub(crate) async fn read(mut lease: Lease, action: Action) -> Result<Self> {
+        // The read-only observer sees the target and field label, never
+        // the requested text, input token or input permission.
+        let verifier = action
+            .label()
+            .map(|name| super::verifier::Readback::start(lease.target.clone(), name.to_owned()));
         let result = lease
             .call("accessibility_snapshot", json!({"disable_diff":true}))
             .await
             .and_then(|tree| Evidence::observe(action, &tree, lease.target.pid));
         match result {
-            Ok(evidence) => Ok(Self { lease, evidence }),
+            Ok(mut evidence) => {
+                evidence.verifier = verifier;
+                Ok(Self { lease, evidence })
+            }
             Err(e) => {
                 lease.stop().await?;
                 Err(e)

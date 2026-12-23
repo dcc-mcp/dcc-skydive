@@ -26,7 +26,7 @@ function icon(button,name){
 document.querySelectorAll('[data-icon]').forEach(b=>{if(!b.textContent.trim())b.ariaLabel=b.title;icon(b,b.dataset.icon)})
 const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fields}))
 
-let page='', kind='', ready=false, listening=false, muted=false, silent=false
+let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=false, exchange=''
 let busy=false, pending=false, online=false, localOnly=false, speaking=false
 let draft=null, localHint=false, reviewId=0
 const heliumAgent='dcc-buddy-helium'
@@ -42,8 +42,13 @@ function computerChoice(enabled){
  describeRoute()
 }
 const sound=name=>{if(prefs.sounds)window.playBuddySound(name)}
-function chooseRoute(next){
+function chooseRoute(next,selected=false){
+ const previous=route
  route=next
+ if(selected&&previous!==next){
+   if(next==='codex')computerChoice(true)
+   else if(previous==='codex'&&!prefs.computer)computerChoice(false)
+ }
  for(const b of $('sources').children)b.setAttribute('aria-pressed',String(b.dataset.route===route))
  $('shareRow').hidden=route!=='local'||computer
  $('callEngine').hidden=route!=='codex'
@@ -123,7 +128,7 @@ function panel(next=''){
    requested=choice.agent
    $('media').value=prefs.media
    $('shareText').checked=prefs.share_text
-   computerChoice(prefs.computer)
+   computerChoice(prefs.computer||prefs.call_control)
    chooseRoute(prefs.speech)
    requestCatalog(choice.agent)
  }
@@ -228,7 +233,8 @@ function refresh(){
  $('stop').hidden=!locked&&kind!=='rtc'&&kind!=='sample'
  $('stop').disabled=false
  $('voice').hidden=voiceOn
- label('voice',voiceOn?'挂断语音':'开启语音')
+ const nativeControl=prefs.speech==='codex'&&(prefs.call_control||prefs.computer)
+ label('voice',voiceOn?'挂断语音':nativeControl?'Codex 通话并操作目标窗口':'开启语音')
  $('voice').setAttribute('aria-pressed',String(voiceOn))
  $('voice').disabled=!voiceOn&&!!kind
  $('mic').disabled=kind==='ptt'
@@ -253,16 +259,17 @@ function refresh(){
  const brain=choice.agent===heliumAgent?'Helium '+choice.effort:(choice.model||choice.agent||'codex')
  $('picker').textContent=speechName[prefs.speech]+' → '+brain
  $('picker').ariaLabel='语音与执行设置'
- $('voice').title=voiceOn?'挂断语音':prefs.speech==='codex'?'拨打 Codex 通话 · '+brain:prefs.speech==='helium'?'向 Helium 发送原声指令':'开启本机语音'
+ $('voice').title=voiceOn?'挂断语音':nativeControl?'Codex 通话 · '+brain+' 决策，按需共享目标窗口并直接操作':prefs.speech==='codex'?'拨打 Codex 通话 · '+brain:prefs.speech==='helium'?'向 Helium 发送原声指令':'开启本机语音'
  $('direct').textContent=prefs.direct?'直接执行 · 开':'逐条确认'
  $('sounds').textContent=prefs.sounds?'按钮音效 · 开':'按钮音效 · 关'
  $('direct').setAttribute('aria-pressed',String(prefs.direct))
  $('sounds').setAttribute('aria-pressed',String(prefs.sounds))
- $('applyHint').textContent=prefs.computer?'电脑操作已开启，模型可看目标窗口并操作键鼠。切换至逐条确认将关闭电脑操作。':prefs.direct?'可回读的表单、字体和建模直接执行。点击、键鼠与敏感操作先确认。':'每次修改前显示计划，由你确认。'
+ $('applyHint').textContent=prefs.call_control?'Codex 通话期间可按需共享目标窗口并直接操作。输入文字不会自动共享画面。':prefs.computer?'电脑操作已开启，模型可看目标窗口并操作键鼠。切换至逐条确认将关闭电脑操作。':prefs.direct?'可回读的表单、字体和建模直接执行。点击、键鼠与敏感操作先确认。':'每次修改前显示计划，由你确认。'
  showArmed()
  $('picker').title=$('picker').textContent
  $('picker').hidden=$('configure').hidden=$('remoteTools').hidden=localOnly
- $('privacy').textContent=localOnly?'仅限本机 · 不连接模型':prefs.computer?'电脑操作 · 仅目标窗口':(prefs.direct?'直接执行':'逐条确认')+(prefs.speech==='local'&&!prefs.share_text?' · 发送前询问':'')
+ $('privacy').textContent=localOnly?'仅限本机 · 不连接模型':exchange||(prefs.call_control?'通话直接操作 · 仅目标窗口':prefs.computer?'电脑操作 · 仅目标窗口':(prefs.direct?'直接执行':'逐条确认')+(prefs.speech==='local'&&!prefs.share_text?' · 发送前询问':''))
+ $('privacy').title=$('privacy').textContent
  for(const b of $('recordings').children)b.disabled=!!kind
  shape()
 }
@@ -443,7 +450,7 @@ window.receive=e=>{
  switch(e.op){
    case 'ready':
      if(navigator.platform.startsWith('Mac'))$('preset').textContent='填入 F13–F20 组合'
-     online=e.online;ready=e.available&&e.inputs.length>0
+     online=e.online;ready=e.inputs.length>0;localDecoder=e.available;exchange=e.exchange||''
      choice=e.choice;localOnly=e.localOnly;limit=e.only;hotkeys=e.hotkeys
      prefs=e.prefs;installed=e.heliumInstalled;canArm=e.canArm
      $('device').add(new Option(e.inputs.length?'系统默认输入':'没有可用输入',''))
@@ -591,7 +598,7 @@ document.oncontextmenu=e=>{e.preventDefault();if(e.target.closest('#pet,#tools')
 $('editor').onclick=()=>dispatch('new_chat')
 $('voice').onclick=()=>{
  if(!$('island').hidden){dispatch('hangup');return}
- if(!ready){panel('chat');notice($('testFiles').hidden?'麦克风或语音模型不可用，可以输入文字':'录音回放 · 麦克风已禁用');return}
+ if(!ready||(prefs.speech!=='codex'&&!localDecoder)){panel('chat');notice($('testFiles').hidden?'麦克风或语音模型不可用，可以输入文字':'录音回放 · 麦克风已禁用');return}
  dispatch('listen',{device:$('device').value})
 }
 $('bell').onclick=()=>panel(page==='messages'?'':'messages')
@@ -613,9 +620,9 @@ $('preset').onclick=()=>{
 }
 $('arm').onclick=()=>dispatch('arm_fixture')
 $('computer').onclick=()=>computerChoice(!computer)
-$('direct').onclick=()=>applySettings({direct:!prefs.direct,computer:false})
+$('direct').onclick=()=>applySettings({direct:!prefs.direct,computer:false,call_control:false})
 $('sounds').onclick=()=>applySettings({sounds:!prefs.sounds})
-for(const b of $('sources').children)b.onclick=()=>chooseRoute(b.dataset.route)
+for(const b of $('sources').children)b.onclick=()=>chooseRoute(b.dataset.route,true)
 $('pickHelium').onclick=()=>requestCatalog(heliumAgent)
 $('pickClaude').onclick=()=>requestCatalog('claude-code')
 $('pickCodex').onclick=()=>requestCatalog('codex')
@@ -633,7 +640,8 @@ $('runtime').onchange=()=>requestCatalog($('runtime').value)
 $('reload').onclick=()=>requestCatalog($('runtime').value||choice.agent)
 $('done').onclick=()=>{
  if(!catalog||catalog.choice.agent!==requested)return
- applySettings({choice:{...catalog.choice,effort:$('effort').value,tier:$('tier').value},speech:route,media:$('media').value,share_text:$('shareText').checked,computer,direct:computer||prefs.direct})
+ const callOnly=computer&&route==='codex'&&!prefs.computer
+ applySettings({choice:{...catalog.choice,effort:$('effort').value,tier:$('tier').value},speech:route,media:$('media').value,share_text:$('shareText').checked,computer:computer&&!callOnly,call_control:callOnly,direct:computer||prefs.direct})
 }
 function resumeDraft(computer){
  if(!draft||localOnly)return
@@ -645,7 +653,7 @@ $('allowComputer').onclick=()=>resumeDraft(true)
 $('dismiss').onclick=()=>{if(draft)dispatch('dismiss',{id:draft})}
 $('help').onclick=()=>{
  panel('chat')
- log('试试“打开 PowerPoint”“在 Blender 里做一个马克杯”或“按下 Ctrl 加 Shift 加 S”。先核对修改再说“确认”。说“停止”可阻止后续操作。','note')
+ log('说出完整目标，比如“打开 Maya，在里面创建三个小球”。直接模式会执行明确的常规操作。说“停止”可阻止后续步骤，挂断会结束通话。','note')
 }
 $('list').onclick=()=>{panel('chat');submit('显示控件')}
 $('confirm').onclick=()=>{if(pending)dispatch('review',{id:reviewId,approve:true})}

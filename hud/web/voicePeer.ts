@@ -115,6 +115,14 @@ async function open(id:number,silent:boolean){
       },
       onEventsChannelOpen:()=>{c.channel=true;ready(c)},
       onRealtimeEvent:event=>{
+        if(event.type==='input_audio_buffer.speech_started')report(c,'speech_started')
+        if(event.type==='input_audio_buffer.speech_stopped')report(c,'speech_stopped')
+        if(event.type==='input_audio_buffer.committed')report(c,'audio_committed')
+        if(event.type==='session.created'||event.type==='session.updated'){
+          const session=event.session as {audio?:{input?:{turn_detection?:{type?:string}}}}|undefined
+          const kind=session?.audio?.input?.turn_detection?.type
+          if(kind==='server_vad'||kind==='semantic_vad')report(c,kind)
+        }
         const outcome=c.playback.receive(event)
         if(outcome==='admit')applyOutput(c)
         else if(outcome)report(c,outcome)

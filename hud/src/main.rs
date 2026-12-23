@@ -199,6 +199,16 @@ struct App {
 }
 
 impl App {
+    fn fixture_scoped(&self) -> bool {
+        self.only.is_some() || computer::exchange::enabled()
+    }
+    fn computer_active(&self) -> bool {
+        if self.voice_kind == "rtc" {
+            self.prefs.controls_call()
+        } else {
+            self.prefs.computer
+        }
+    }
     fn reveal_panel(&self) {
         if self.panel.is_minimized() {
             self.panel.set_minimized(false);
@@ -279,7 +289,7 @@ impl App {
                 && !self.pending
                 && (!self.remote
                     || (self.voice_kind == "rtc"
-                        && self.prefs.computer == computer_once
+                        && self.computer_active() == computer_once
                         && (computer_once || helium::selected(&self.agent.choice)))),
             "请等待当前任务结束"
         );
@@ -339,7 +349,7 @@ impl App {
         ) {
             consent::Prompt::Locked => json!({"op":"local_limit"}),
             consent::Prompt::Ask => {
-                json!({"op":"request_consent","id":self.plan_epoch,"text":words,"agent":self.agent.choice.agent,"computer":self.prefs.direct&&(!file||bound.is_some())&&(!self.remote||self.prefs.computer),"replacement":true,"live":self.remote&&self.prefs.computer})
+                json!({"op":"request_consent","id":self.plan_epoch,"text":words,"agent":self.agent.choice.agent,"computer":self.prefs.direct&&(!file||bound.is_some())&&(!self.remote||self.computer_active()),"replacement":true,"live":self.remote&&self.computer_active()})
             }
         };
         self.show(event);
@@ -444,7 +454,7 @@ impl App {
         };
         self.voice_kind = kind;
         if let Some(binding) = self.only
-            && self.prefs.computer
+            && self.computer_active()
             && !self.consent.locked()
             && !self.busy
             && self.session.is_none()
@@ -502,9 +512,13 @@ impl App {
     fn dial(&mut self, device: String, sample: Option<PathBuf>) -> Result<()> {
         self.consent.require_network()?;
         let target = self.agent_target()?;
-        let target = if self.prefs.computer { None } else { target };
+        let target = if self.prefs.controls_call() {
+            None
+        } else {
+            target
+        };
         let mut agent = self.agent.clone();
-        agent.computer = self.prefs.computer;
+        agent.computer = self.prefs.controls_call();
         self.live_utterance = None;
         if self.prefs.media == preferences::Media::Rust && sample.is_none() {
             return self.start(Source::Live(agent, target, device));
@@ -676,7 +690,9 @@ impl App {
             && (!routing.replacement || computer_once)
             && (!routing.from_file
                 || ((self.armed_fixture || (computer_once && routing.replacement))
-                    && self.only.is_some()));
+                    && (self.only.is_some()
+                        || (computer::exchange::enabled()
+                            && matches!(&goal, decision::Goal::VisualCall { .. })))));
         if routing.from_file && routing.allow_model || !matches!(goal, decision::Goal::Text(_)) {
             self.armed_fixture = false;
             self.show(json!({"op":"armed","value":false}));
@@ -690,7 +706,10 @@ impl App {
         let proxy = self.proxy.clone();
         let speak = self.callback(Lane::Plan(epoch));
         let agent = self.agent.clone();
-        let visual = (self.prefs.computer || computer_once) && !self.consent.locked();
+        let visual = (self.prefs.computer
+            || computer_once
+            || (matches!(&goal, decision::Goal::VisualCall { .. }) && self.computer_active()))
+            && !self.consent.locked();
         self.visual_goal = visual.then(|| match &goal {
             decision::Goal::Text(words)
             | decision::Goal::VisualCall { text: words, .. }
@@ -715,6 +734,11 @@ impl App {
             let result = if let Some(updates) = updates {
                 if !authorized {
                     Err(anyhow::anyhow!("本轮未获键鼠操作许可，未发送画面或执行"))
+                } else if computer::exchange::enabled() {
+                    let mut rx = rx;
+                    computer::exchange::run(goal, routing, &agent, updates, &mut rx, &speak)
+                        .await
+                        .map(decision::Decision::Computer)
                 } else if let Some((name, cmd, caption)) = computer::spoken_edit(&goal) {
                     timing::mark("live_field_selected");
                     async {
@@ -964,7 +988,8 @@ impl App {
                     json!({"op":"ready","inputs":inputs,"files":names,"hotkeys":self.shortcuts.info(),
                     "available":recognizer::model_dir().join("tokens.txt").is_file(),
                     "choice":self.agent.choice,"prefs":self.prefs,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only,
-                    "heliumInstalled":helium::installed(),"canArm":!self.files.is_empty()&&self.only.is_some()}),
+                    "heliumInstalled":helium::installed(),"canArm":!self.files.is_empty()&&self.fixture_scoped(),
+                    "exchange":computer::exchange::description()}),
                 );
                 if std::mem::take(&mut self.start_listening) {
                     if inputs.is_empty() {
@@ -999,7 +1024,7 @@ impl App {
             }
             Command::ArmFixture => {
                 ensure!(
-                    self.only.is_some()
+                    self.fixture_scoped()
                         && !self.files.is_empty()
                         && self.prefs.direct
                         && (!self.busy || self.computer_updates.is_some())
@@ -1020,6 +1045,7 @@ impl App {
                     ensure!(
                         prefs.speech == preferences::Speech::Local
                             && !prefs.computer
+                            && !prefs.call_control
                             && !prefs.share_text
                             && prefs.choice == self.agent.choice,
                         "仅限本机，不能启用远程服务"
@@ -1182,7 +1208,8 @@ impl App {
                 }
             }
             "live"
-                if self.remote && (helium::selected(&self.agent.choice) || self.prefs.computer) =>
+                if self.remote
+                    && (helium::selected(&self.agent.choice) || self.computer_active()) =>
             {
                 match value["event"].as_str() {
                     Some("live.transcript.done") => {
@@ -1216,7 +1243,7 @@ impl App {
                         if self.live_utterance.as_deref() == Some(id) {
                             return Ok(());
                         }
-                        if self.prefs.computer && self.live_utterance.is_some() {
+                        if self.computer_active() && self.live_utterance.is_some() {
                             ensure!(
                                 self.live_goal.len() + text.len() <= 4096,
                                 "指令过长，暂停本轮任务"
@@ -1233,7 +1260,7 @@ impl App {
                             self.preview = Some(preview.prepare_field(&self.live_goal));
                         }
                     }
-                    Some("live.approval.requested") if self.prefs.computer => {
+                    Some("live.approval.requested") if self.computer_active() => {
                         timing::mark("voice_approval_required");
                         self.withdraw(true, true);
                         self.warn("智能体请求额外权限，本地电脑操作已暂停。请在原会话核对。");
@@ -1273,7 +1300,8 @@ impl App {
                             return extra.accept(&std::mem::take(&mut self.live_goal));
                         }
                         ensure!(!self.pending && !self.busy, "已有操作在执行，此轮未排队");
-                        if !self.files.is_empty() && !(self.armed_fixture && self.only.is_some()) {
+                        if !self.files.is_empty() && !(self.armed_fixture && self.fixture_scoped())
+                        {
                             self.show(json!({"op":"status","message":"测试通话已收到智能体回复，未操作窗口"}));
                             return Ok(());
                         }
@@ -1281,7 +1309,7 @@ impl App {
                             .as_str()
                             .context("实时任务没有决定")?
                             .to_owned();
-                        let input = if self.prefs.computer {
+                        let input = if self.computer_active() {
                             decision::Goal::VisualCall {
                                 text: std::mem::take(&mut self.live_goal),
                                 route: proposal,
@@ -1367,7 +1395,7 @@ impl App {
             }
             "partial" | "rtc_caption" => {
                 if op == "rtc_caption" {
-                    if !self.remote || !self.prefs.computer || self.voice_kind != "rtc" {
+                    if !self.remote || !self.computer_active() || self.voice_kind != "rtc" {
                         return Ok(());
                     }
                     timing::mark("rtc_caption_received");
@@ -1445,6 +1473,14 @@ fn smoke(args: &[String]) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--exchange") {
+        ensure!(
+            args.len() >= 4 && (args.len() == 4 || (args.len() == 6 && args[4] == "--voice-files")),
+            "--exchange SOURCE DESTINATION NEW_FILE [--voice-files WAV]"
+        );
+        computer::exchange::configure(&args[1], &args[2], &args[3], args.len() == 6)?;
+        args.drain(0..4);
+    }
     let only = if args.first().is_some_and(|arg| arg == "--target") {
         ensure!(args.len() >= 3, "--target PID WINDOW_ID");
         let pid = args[1].parse::<u32>()?;
@@ -1682,17 +1718,8 @@ fn main() -> Result<()> {
                         app.prior = None;
                         app.show(json!({"op":"new_session","only":app.only}));
                     }
-                    if app.prefs.choice.agent != context.choice.agent {
-                        app.prefs.computer = false;
-                        app.prefs.share_text = false;
-                    }
                     app.agent.choose(context.choice.clone());
-                    app.prefs.choice = context.choice.clone();
-                    if app.prefs.speech == preferences::Speech::Helium
-                        && !helium::selected(&context.choice)
-                    {
-                        app.prefs.speech = preferences::Speech::Local;
-                    }
+                    app.prefs.select_context(context.choice.clone());
                     app.agent.host.desktop = Some(context.clone());
                     app.show(json!({"op":"configured","choice":context.choice,"prefs":app.prefs}));
                     if context.listen && audio_io::disabled() {
