@@ -93,11 +93,23 @@ jobs:
           npm run build --prefix hud/web
           if ($LASTEXITCODE) { exit 1 }
           ./scripts/dependencies.ps1
+          "SHERPA_ONNX_LIB_DIR=$env:SHERPA_ONNX_LIB_DIR" >> $env:GITHUB_ENV
+          "LIB=$env:SHERPA_ONNX_LIB_DIR;$env:LIB" >> $env:GITHUB_ENV
           ./scripts/build-office.ps1 ./target/release
           ./scripts/voice-fixtures.ps1 .work/voice
       - run: cargo +stable fmt --manifest-path hud/Cargo.toml -- --check
       - run: cargo +stable build --locked --release
+      # Cargo fingerprints can survive a cache restore without the import
+      # library and runtime DLLs extracted by this dependency's build script.
+      - name: Re-extract the verified speech libraries on this runner
+        run: cargo +stable clean --manifest-path hud/Cargo.toml --release -p sherpa-onnx-sys
       - run: cargo +stable build --manifest-path hud/Cargo.toml --release --locked
+      - name: Place pinned speech DLLs beside the client
+        shell: pwsh
+        run: |
+          foreach ($dll in 'sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll') {
+            Copy-Item -LiteralPath (Join-Path $env:SHERPA_ONNX_LIB_DIR $dll) -Destination ./target/release -Force
+          }
       - run: cargo +stable clippy --manifest-path hud/Cargo.toml --all-targets --release --locked -- -D warnings
       - name: Verify two real WebRTC peers and speech recognition
         run: |
@@ -178,4 +190,4 @@ jobs:
           sha256sum -c SHA256SUMS
           flags=()
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" --title "DCC Buddy Voice $TAG" --notes "Windows x64 and Apple Silicon preview. Includes offline recognition and pinned DCC-CUA. Windows packages are unsigned. The Mac app is ad hoc signed and has not been notarized or interactively validated. See README for limits." ./*.msi ./*.zip SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" --title "DCC Buddy Voice $TAG" --notes "Windows x64 and Apple Silicon preview. Local speech recognition, reviewed control actions, and optional text planning through CueMesh. Native Codex audio is experimental. End-to-end media connectivity remains unverified. Windows packages are unsigned. The Mac app is ad hoc signed and has not been notarized or interactively validated. See README for limits." ./*.msi ./*.zip SHA256SUMS

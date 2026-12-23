@@ -32,6 +32,8 @@ lipo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp" -thin arm64 -output "$SHERPA_ONNX_ARCHIVE
 codesign --force -s - "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64"
 DCC_BUDDY_MCP_SHA256=$(shasum -a 256 "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64" | cut -d' ' -f1)
 export DCC_BUDDY_MCP_SHA256
+# Refresh native libraries even when a Rust dependency cache hit omits them.
+cargo clean --release -p sherpa-onnx-sys --manifest-path hud/Cargo.toml
 cargo build --release --manifest-path hud/Cargo.toml --locked
 cargo test --release --manifest-path hud/Cargo.toml --locked
 app="$PWD/dist/DCC Buddy Voice.app"

@@ -729,6 +729,64 @@ impl Machine {
 mod tests {
     use super::*;
     #[test]
+    fn withdrawing_a_batch_rejects_delayed_receipts_and_requires_new_authority() {
+        // Exercise the production Session drop path at the boundary between a
+        // committed title edit and a pending checkbox step. No native input.
+        let gate = Arc::new(Mutex::new(SessionGate::default()));
+        gate.lock().unwrap().enter_control();
+        let generation = gate.lock().unwrap().generation();
+        let obs = |sequence| Observation {
+            generation,
+            sequence,
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let lease = Session {
+            gate: gate.clone(),
+            tx,
+        };
+        let fence = Fence(gate.clone(), generation);
+        assert!(gate.lock().unwrap().observe(obs(1)));
+        assert!(gate.lock().unwrap().admit(obs(1)));
+        let mut title = "蓝天".to_owned();
+        let mut grid = false;
+        let correction = "OK，我不需要了，改成把标题填成白云";
+        assert!(crate::interruption::early("OK 我不需要了"));
+        drop(lease);
+        assert!(fence.check().is_err());
+        let mut guard = gate.lock().unwrap();
+        assert!(!guard.observe(obs(2)));
+        if guard.admit(obs(2)) {
+            grid = true
+        }
+        assert!(!grid);
+        let Some(crate::interruption::Request::Replace(next)) =
+            crate::interruption::parse(correction)
+        else {
+            panic!("no replacement")
+        };
+        let (_, Intent::Act(Action::Fill(label, value)), _) =
+            crate::mandarin::controls(next).unwrap()
+        else {
+            panic!("unexpected plan")
+        };
+        assert_eq!(label, "标题");
+        assert_eq!(title, "蓝天");
+        guard.resume_guidance();
+        assert!(!guard.admit(obs(1)));
+        guard.enter_control();
+        assert!(!guard.admit(obs(2)));
+        let fresh = Observation {
+            generation: guard.generation(),
+            sequence: 1,
+        };
+        assert!(guard.observe(fresh));
+        assert!(guard.admit(fresh));
+        title = value;
+        assert_eq!(title, "白云");
+        assert!(!grid);
+        assert!(!guard.admit(fresh));
+    }
+    #[test]
     fn explicit_check_never_inverts_an_already_enabled_control() {
         let tree = |checked| json!({"root":{"accessibility_available":true,"elements":[{"role":"CheckBox","name":"网格","checked":checked,"enabled":true,"offscreen":false,"is_password":false,"element_identity":"control"}]}});
         let step = Action::Check("网格".into(), true);
