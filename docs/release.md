@@ -43,6 +43,8 @@ Run `bash scripts/macos.sh` on the intended native Mac. It accepts Apple Silicon
 
 ## Evidence boundaries
 
+Mac builds verify the downloaded driver archive, sign any unsigned nested helper, then pin its post-signature digest in the client. The final bundle is verified recursively and includes a component receipt at `Contents/Resources/notices/native-components.sha256`. Missing hashes or changed files fail the bundle check.
+
 - The [X-ASR model](https://huggingface.co/GilgameshWind/X-ASR-zh-en) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) run locally. Only final utterances become commands. SAPI generates local test recordings. Real microphone quality requires separate measurement.
 - [webrtc-rs](https://github.com/webrtc-rs/webrtc) transports 48 kHz mono Opus in 20 ms frames. Measure loopback separately from negotiation, recognition, scheduling, dispatch and readback.
 - DCC-CUA validates each window, task and observation. Record native assistant and target separately using StageCut exact-window recordings. Review timing and content before sharing. Never capture unrelated user data.

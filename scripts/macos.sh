@@ -41,6 +41,23 @@ model=sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-
 fetch "$github/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" 14919f03b74d9001fc8f2689c2ab1ea42c436db269e8c809144492f41612bfff
 fetch "$github/dcc-mcp/dcc-cua/releases/download/v1.35.0/$cua" "$cua_sha"
 fetch "$github/dcc-mcp/dcc-mcp-cli/releases/download/v0.23.4/dccmcp-0.23.4-macos-universal2.zip" c1f65c10732577b36855e4dcc205583e7f623c73a5d4b4b123ff713ea2396ab1
+# The Intel upstream helpers can be unsigned. Verify the archive above,
+# sign nested code inside-out, then pin the bytes that will actually ship.
+staged="$SHERPA_ONNX_ARCHIVE_DIR/helpers-$arch"
+mkdir -p "$staged"
+tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/$cua" -C "$staged" dcc-cua libdcc_cua_sdk.dylib
+chmod +x "$staged/dcc-cua"
+for file in "$staged/libdcc_cua_sdk.dylib" "$staged/dcc-cua"; do
+  lipo "$file" -verify_arch "$native"
+  if ! codesign --verify --strict "$file" 2>/dev/null; then
+    codesign --force --timestamp=none --sign - "$file"
+  fi
+  codesign --verify --strict "$file"
+done
+export DCC_BUDDY_CUA_SHA256 DCC_BUDDY_CUA_SDK_SHA256
+DCC_BUDDY_CUA_SHA256=$(shasum -a 256 "$staged/dcc-cua" | cut -d' ' -f1)
+DCC_BUDDY_CUA_SDK_SHA256=$(shasum -a 256 "$staged/libdcc_cua_sdk.dylib" | cut -d' ' -f1)
+"$staged/dcc-cua" --version
 mesh_rev=fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
 if [[ ! -e .work/cuemesh-source ]]; then
   git init -q .work/cuemesh-source
@@ -81,7 +98,7 @@ cp target/release/dcc-buddy-voice "$bin/"
 cp -L "$SHERPA_ONNX_LIB_DIR/"*.dylib "$bin/"
 cp notices/*.txt hud/assets/selector.js.LEGAL.txt "$resources/notices/"
 cp README.md LICENSE "$resources/"
-tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/$cua" -C "$helpers" dcc-cua libdcc_cua_sdk.dylib
+cp "$staged/dcc-cua" "$staged/libdcc_cua_sdk.dylib" "$helpers/"
 cp "$mesh" "$bin/cuemesh"
 cp "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch" "$bin/dccmcp"
 tar -xjf "$SHERPA_ONNX_ARCHIVE_DIR/$model.tar.bz2" -C "$SHERPA_ONNX_ARCHIVE_DIR"
@@ -93,8 +110,10 @@ plutil -lint "$app/Contents/Info.plist"
 for lib in "$bin"/*.dylib; do
   codesign --force -s - "$lib"
 done
+(cd "$app/Contents" && shasum -a 256 Helpers/dcc-cua Helpers/libdcc_cua_sdk.dylib MacOS/cuemesh MacOS/dccmcp > Resources/notices/native-components.sha256)
 codesign --force -s - "$app"
-codesign --verify "$app"
+codesign --verify --deep --strict "$app"
+(cd "$app/Contents" && shasum -a 256 -c Resources/notices/native-components.sha256)
 otool -L "$bin/dcc-buddy-voice"
 otool -l "$bin/dcc-buddy-voice" | grep 'path @executable_path (offset'
 "$helpers/dcc-cua" --version
