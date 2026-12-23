@@ -12,6 +12,15 @@ use std::{
 use tokio::{sync::Mutex, time::sleep};
 use uuid::Uuid;
 
+pub fn local_only() -> bool {
+    std::env::var("DCC_BUDDY_LOCAL_ONLY").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Choice {
     pub agent: String,
@@ -127,6 +136,7 @@ pub struct Host {
 }
 impl Host {
     pub async fn connect(&self) -> Result<Client> {
+        ensure!(!local_only(), "仅限本机，未连接 CueMesh");
         let mut guard = self.client.lock().await;
         if let Some(client) = guard.as_ref() {
             return Ok(client.clone());

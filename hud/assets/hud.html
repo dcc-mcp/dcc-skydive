@@ -4,326 +4,92 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>DCC Buddy</title>
-<style>__STYLES__</style></head>
-<body class="compact">
-<main>
-<div id="top" title="拖动语音岛"><span id="appName">DCC Buddy</span><img id="cat" src="data:image/png;base64,__CAT__" draggable="false" alt="白猫"><button id="exit" class="icon" title="关闭 DCC Buddy" aria-label="关闭" data-icon="close"></button></div>
-<header id="tools">
-<button class="icon" id="editor" title="文字输入" aria-label="文字输入" data-icon="edit"></button>
-<button class="icon" id="mic" title="开启本地语音" aria-label="开启本地语音" data-icon="mute"></button>
-<span class="divider"></span>
-<button class="icon" id="orb" aria-label="开始聆听" title="开始聆听"></button>
-<span class="divider"></span>
-<button class="icon" id="speaker" aria-label="关闭语音输出" title="关闭语音输出" data-icon="volume"></button>
-<button class="icon" id="expand" title="展开" aria-label="展开" data-icon="down"></button>
-</header>
-<div id="stack">
-<div id="receipt">
-<button class="story" id="story" title="展开会话"><span id="subject">DCC Buddy</span><span id="summary" role="status" aria-live="polite">轻点蓝色圆球，告诉我你想做什么</span></button>
-<button class="icon" id="clear" title="清除指引" aria-label="清除指引" data-icon="close" hidden></button>
-<div id="confirmation" hidden><span id="pending"></span><button id="cancel">取消</button><button id="confirm">确认</button></div>
-<button class="icon" id="stop" title="停止 · Esc" aria-label="停止" data-icon="stop" hidden></button>
-</div></div>
-<section id="details">
-<div class="row" id="targetRow">
-<button id="picker" class="grow" title="运行器和模型">使用默认模型</button>
-<button id="ai" aria-pressed="false" title="允许把复杂任务的文字发送给 CueMesh">本地模式</button>
-<button id="gear" class="icon" title="语音和智能任务" aria-label="语音和智能任务" data-icon="tune"></button>
-</div>
-<div id="modelsPanel" hidden>
-<div class="row"><label for="runtime">运行器</label><select id="runtime" class="grow"></select><button class="icon" id="reload" title="刷新运行器" aria-label="刷新运行器" data-icon="refresh"></button></div>
-<div id="models"></div>
-<div class="row"><select id="effort" class="grow" aria-label="推理力度"></select><select id="tier" class="grow" aria-label="速度"></select><button id="done">完成</button></div>
-</div>
-<div id="testFiles" hidden></div>
-<small id="route" hidden></small>
-<div id="timeline" role="log" aria-label="会话记录"><div id="intro"><p>“把 PPT 这页标题改成微软雅黑”</p><p>“在 Blender 里做一个马克杯”</p><small>直接说出目标，修改前会请你确认。</small></div></div>
-<div id="settings" hidden>
-<div class="row"><label for="device">麦克风</label><select class="grow" id="device"></select></div>
-<small>实时通话会向 CueMesh 语音服务发送音频。开始后将释放本地操作权限。</small>
-<div class="row"><button id="call" data-icon="call">实时通话</button><button id="ask">发送文字给 CueMesh</button></div>
-<div class="row"><button hidden id="hangup" data-icon="hangup">挂断</button><button hidden id="interrupt" data-icon="break">打断回复</button></div>
-<small id="session"></small><small id="shortcuts"></small>
-</div>
-<div id="question" class="flex"><textarea id="entry" class="grow" aria-label="任务" placeholder="输入你想做的事…" rows="1" maxlength="2048"></textarea><button id="send" data-icon="send" title="提交指令" aria-label="提交指令"></button></div>
-<footer id="actions"><small id="targetName" class="grow">自动识别应用</small><button id="help">指令示例</button><button id="list">显示控件</button></footer>
-</section></main>
-<script>__SELECTOR__</script><script>
-'use strict'
-const $=id=>document.getElementById(id)
-const icons={
- edit:'<path d="M12 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-5M15.5 4.5l4 4M9 11l8.4-8.4a1.9 1.9 0 0 1 2.7 0l1.3 1.3a1.9 1.9 0 0 1 0 2.7L13 15l-5 1z"/>',
- down:'<path d="m5 9 7 7 7-7"/>',
- volume:'<path d="M3 9h4l5-5v16l-5-5H3zM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14"/>',
- silent:'<path d="M3 9h4l5-5v16l-5-5H3zM16 9l6 6m0-6-6 6"/>',
- mic:'<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
- mute:'<path d="M3 3l18 18M9 5a3 3 0 0 1 6 1v5M5 11a7 7 0 0 0 11 6M12 18v3"/>',
- stop:'<rect x="4" y="4" width="16" height="16" rx="3"/>',
- up:'<path d="m6 15 6-6 6 6"/>',close:'<path d="m6 6 12 12M18 6 6 18"/>',
- tune:'<path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>',
- send:'<path d="M12 19V5M5 12l7-7 7 7"/>',refresh:'<path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/>',
- call:'<path d="M6 3h3l2 6-3 2q1 3 5 5l2-3 6 2v3q0 3-3 3A17 17 0 0 1 3 6q0-3 3-3Z"/>',
- hangup:'<path d="M3 16Q1 14 3 12q9-8 18 0 2 2 0 4l-4 1-1-4q-4-2-8 0l-1 4z"/>',
- break:'<path d="M5 10v4M10 5v14M15 8v8M20 10v4"/>'
-}
-function icon(button,name){
- const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
- svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true')
- svg.innerHTML=icons[name];button.querySelector('svg')?.remove();button.prepend(svg)
-}
-document.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon))
-const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fields}))
-let choice={agent:'codex',model:'',effort:'',tier:''},catalog=null,ai=false,requestedAgent='',chooser=false;let expanded=false,bound=false,kind='',muted=false,ready=false,online=false,active=false,busy=false;document.body.classList.add('compact')
-let selected='',pendingTimer,levelTimer,partial
-let outputMuted=false,taskName='',micState='麦克风关闭'
-function headline(text){
- $('subject').textContent=text
- $('story').title=text+' · '+$('summary').textContent
-}
-function state(text){
- micState=text
- if(!busy&&!bound&&!taskName){
-   headline(text==='麦克风关闭'?'DCC Buddy':text)
-   status(text==='麦克风关闭'?'轻点蓝色圆球，告诉我你想做什么':text==='本地聆听中'?'正在聆听 · 点圆球停止':text.includes('回放')?'展开后选择一段测试语音':text)
- }
-}
-function status(text,style=''){
- const el=$('summary')
- el.textContent=text;el.title=text;el.className=style
-}
-let followLatest=true
-$('timeline').addEventListener('wheel',e=>{
- const box=$('timeline')
- followLatest=e.deltaY>=0 && box.scrollTop+box.clientHeight+e.deltaY>=box.scrollHeight-30
-})
-function log(msg,style=''){
- if(!msg)return
- $('intro').hidden=true
- const box=$('timeline')
- const p=document.createElement('div');p.className='bubble '+style;p.textContent=msg;box.append(p)
- if(followLatest)box.scrollTop=box.scrollHeight
- return p
-}
-function settings(open){if(chooser)showModels(false);
- $('settings').hidden=!open;$('timeline').hidden=open;$('gear').classList.toggle('active',open)
-}
-function resize(open=!expanded){
- if(open===expanded)return
- expanded=open
- $('editor').setAttribute('aria-pressed',String(open))
- $('story').title=open?'收起会话':'展开会话'
- document.body.classList.toggle('compact',!expanded)
- $('expand').ariaLabel=$('expand').title=expanded?'收起':'展开'
- dispatch('resize',{expanded})
-}
-function pending(text=''){
- clearTimeout(pendingTimer);$('confirmation').hidden=!text;$('pending').textContent=text
- if(text)pendingTimer=setTimeout(()=>{pending();status('确认已过期，未执行','warn')},20000)
-}
-function refreshButtons(){
- const rtc=kind==='rtc',locked=rtc||kind==='text',unavailable=!ready
- $('list').disabled=locked||busy
- $('picker').disabled=locked||busy
- $('ai').disabled=locked||busy
- document.querySelectorAll('#testFiles button').forEach(b=>b.disabled=!!kind||busy)
- $('targetName').textContent=selected||'自动识别应用'
- $('targetName').title=selected
- $('mic').disabled=!!kind&&!['mic','rtc'].includes(kind)||(!kind&&unavailable)
- $('mic').title=$('mic').ariaLabel=rtc?(muted?'解除静音':'静音'):kind==='mic'?'关闭本地麦克风':unavailable?'设备或语音模型不可用':'开启本地语音'
- $('mic').setAttribute('aria-pressed',String(active&&!muted))
- $('mic').disabled=$('mic').disabled||(rtc&&!active)
- $('orb').classList.toggle('live',active&&!muted)
- const stopping=!!kind||busy||bound||!$('confirmation').hidden
- $('stop').hidden=!stopping
- $('orb').ariaLabel=$('orb').title=stopping?'停止语音和操作':ready?'开始聆听':'展开文字输入'
- if(stopping)icon($('orb'),'stop');else $('orb').replaceChildren()
- icon($('mic'),muted||!active?'mute':'mic')
- $('interrupt').disabled=!active
- $('speaker').ariaLabel=$('speaker').title=outputMuted?'打开语音输出':'关闭语音输出'
- $('speaker').setAttribute('aria-pressed',String(!outputMuted))
- icon($('speaker'),outputMuted?'silent':'volume')
- $('hangup').hidden=$('interrupt').hidden=!rtc
- $('call').disabled=!online||!!kind||!$('device').options.length||busy
- $('ask').disabled=!online||!!kind||busy
- $('send').disabled=locked||busy
- $('device').disabled=!!kind
- $('confirm').disabled=busy
-}
-function submit(text){dispatch('submit',{text})}
-function hear(data){
- const out=!!data.output
- clearTimeout(levelTimer)
- $('orb').classList.toggle('output',out)
- $('orb').style.setProperty('--rms',Math.min(1,data.value*6))
- if(out)state('正在播放')
- levelTimer=setTimeout(()=>{$('orb').style.setProperty('--rms',0);$('orb').classList.remove('output')
- if(kind==='rtc'&&active)state(muted?'已静音':'实时通话',!muted)},300)
-}
-function paintChoice(){
-  $('picker').textContent=choice.agent+'  /  '+(choice.model||'默认模型')
-  $('picker').title=$('picker').textContent
-  $('ai').textContent=ai?'智能规划已开启':'本地模式'
-  $('ai').setAttribute('aria-pressed',String(ai))
-}
-function requestCatalog(agent){
- requestedAgent=agent
- $('done').disabled=true
- status('正在读取 CueMesh 运行器和模型…')
- dispatch('catalog',{agent})
-}
-function showModels(open){
- chooser=open
- $('modelsPanel').hidden=!open
- $('timeline').hidden=open
- $('question').hidden=open
- $('actions').hidden=open
- $('settings').hidden=true
- $('gear').classList.remove('active')
- if(open)requestCatalog(choice.agent)
-}
-function renderCatalog(e){
- if(e.choice.agent!==requestedAgent)return
- catalog=e
- const options=(node,items,placeholder,current)=>{
-    node.replaceChildren()
-    if(placeholder)node.add(new Option(placeholder,''))
-    items.forEach(item=>{
-      const val=typeof item==='string'?item:item.value
-      node.add(new Option(item.label||val,val))
-    })
-    node.value=current
- }
- options($('runtime'),e.runtimes.map(v=>({value:v.id,label:v.name||v.id})),'',e.choice.agent)
- options($('effort'),e.efforts||[],'默认推理力度',e.choice.effort)
- options($('tier'),e.tiers||[],'默认速度',e.choice.tier)
- const draw=()=>window.renderModels({models:e.models,model:e.choice.model},model=>{e.choice.model=model;draw()})
- draw()
- $('done').disabled=false
- status('选择模型后点完成，应用到下一次任务')
-}
-function live(e){
- const v=e.data||{}
- switch(e.event){
- case 'live.transcript.done':log(v.text,'mine');status('CueMesh 正在处理');break
- case 'live.reply.delta':
-    if(!partial)partial=log(' ','')
-    partial.textContent+=v.delta||'';break
- case 'live.reply.done':
-    if(partial)partial.textContent=v.text||partial.textContent;else log(v.text)
-    partial=null;status(v.failed?'任务失败':'收到回复',v.failed?'warn':'');break
- case 'live.transcript.rejected':status('转写被拒绝，请检查绑定','warn');break
- case 'live.interrupted':status('后台已响应打断');break
- default:if(e.event.includes('approval'))log('等待批准，请在 CueMesh 原会话核对','warn')
- }
-}
-window.receive=e=>{
- let msg=e.message||''
- switch(e.op){
- case 'output':outputMuted=e.muted;break
- case 'ready':
-    online=e.online;ready=e.available&&e.inputs.length>0
-    if(e.inputs.length)$('device').add(new Option('系统默认输入',''))
-    for(const name of e.inputs)$('device').add(new Option(name,name))
-    if(!ready)state(e.files.length?'录音回放 · 麦克风已禁用':!e.available?'缺少语音模型':'麦克风不可用')
-    $('shortcuts').textContent='呼出 '+(e.hotkeys[0]?'Ctrl + Alt + Space':'快捷键被占用')+'　停止 '+(e.hotkeys[1]?'Ctrl + Alt + Esc':'Esc')
-    $('testFiles').hidden=!e.files.length
-    e.files.forEach((n,i)=>{
-      const button=document.createElement('button')
-      button.textContent='录音 · '+n.replace(/\.wav$/i,'')
-      button.onclick=()=>{settings(false);dispatch('file',{index:i})}
-      $('testFiles').append(button)
-    })
-    choice=e.choice;ai=e.intelligent;paintChoice();break
- case 'catalog':renderCatalog(e);break
- case 'configured':choice=e.choice;paintChoice();status('已切换到 '+(choice.model||choice.agent));break
- case 'binding':busy=true;selected=e.name+' · '+e.pid;status('正在核对所选窗口…');break
- case 'bound':
-    bound=true;busy=false;$('route').hidden=false;$('route').textContent=e.binding;$('route').title=e.binding
-    status('已定位 · '+selected,'good');break
- case 'starting':kind=e.kind;state(({mic:'正在加载语音',rtc:'正在协商连接',text:'正在等待回复',file:'正在识别录音'})[kind]);break
- case 'listening':active=true;state(e.rtc?'实时通话':'本地聆听中',true);break
- case 'partial':headline(e.text);status('正在聆听…');return
- case 'mute':muted=e.muted;state(muted?'已静音':'实时通话',!muted);break
- case 'level':hear(e);return
- case 'user':
-    if(!['确认','确认执行','confirm','停止','stop','取消','cancel'].includes(e.text.trim().toLowerCase())){
-        taskName=e.text;headline(taskName)
-    }
-    followLatest=true;log(e.text,'mine');break
- case 'assistant':log(msg);status('收到回复');break
- case 'status':case 'quiet':status(msg);break
- case 'working':busy=true;pending();status(selected?'正在核对 · '+selected:'正在处理…');break
- case 'result':
-    busy=false;pending(e.pending?msg:'')
-    $('clear').hidden=!e.overlay
-    if(e.pending){
-      headline(msg.split(' · 请在')[0])
-      status('等待确认 · '+selected)
-    }else{
-      headline(taskName||'DCC Buddy')
-      status(msg,e.warning?'warn':e.verified?'good':'')
-    }
-    log(msg,e.warning?'warn':e.verified?'good':'')
-    if(e.timing)log('观察 '+e.timing[0]+' ms · 执行 '+e.timing[1]+' ms · 回读 '+e.timing[2]+' ms','note')
-    break
- case 'warning':case 'lost':status(msg,'warn');log(msg,'warn');busy=false;break
- case 'ended':
-    kind='';active=false;muted=false;partial=null
-    state(ready?'麦克风关闭':$('testFiles').hidden?'麦克风不可用':'录音回放 · 麦克风已禁用')
-    if(e.error){status(e.error,'warn');log(e.error,'warn')}
-    break
- case 'stopped':
-    selected='';bound=false;busy=false;pending();$('clear').hidden=true;$('route').hidden=true;headline(taskName||'DCC Buddy');taskName=''
-    $('route').textContent='本地语音 · 未共享画面';status('已停止 · 麦克风关闭');break
- case 'released': log(e.ok?'窗口授权已释放':'窗口释放未确认，请检查目标','note');break
- case 'backend':log(msg,'note');break
- case 'agent':bound=false;pending();$('route').textContent=e.pid?'CueMesh · DCC 进程 '+e.pid:'CueMesh · 未绑定应用';settings(false);break
- case 'session':$('session').textContent='会话 '+e.id;break
- case 'new_session':$('timeline').replaceChildren($('intro'));$('session').textContent='';partial=null;break
- case 'live':live(e);return
- }
- refreshButtons()
-}
-$('top').onpointerdown=e=>{if(e.button===0&&!e.target.closest('button'))dispatch('drag')}
-$('editor').onclick=()=>{resize(true);settings(false);$('entry').focus()}
-$('story').onclick=()=>resize()
-$('orb').onclick=()=>{
- if(!$('stop').hidden)dispatch('stop')
- else if(ready)$('mic').click()
- else $('editor').click()
-}
-$('speaker').onclick=()=>dispatch('output',{muted:!outputMuted})
-$('exit').onclick=()=>dispatch('close')
-$('expand').onclick=()=>resize()
-$('stop').onclick=()=>dispatch('stop')
-$('gear').onclick=()=>settings($('settings').hidden)
-$('picker').onclick=()=>showModels(!chooser)
-$('runtime').onchange=()=>requestCatalog($('runtime').value)
-$('reload').onclick=()=>requestCatalog($('runtime').value||choice.agent)
-$('done').onclick=()=>{
- if(!catalog||catalog.choice.agent!==requestedAgent)return
- dispatch('configure',{choice:{...catalog.choice,effort:$('effort').value,tier:$('tier').value}})
- showModels(false)
-}
-$('ai').onclick=()=>{
- ai=!ai;paintChoice();dispatch('intelligence',{enabled:ai})
- status(ai?'复杂任务会把文字发给所选模型，画面保留在本机':'仅本地识别和指令，不发送给模型')
-}
-$('help').onclick=()=>{
- settings(false)
- log('说“打开 PowerPoint”“在 Blender 里做一个马克杯”或“显示网格”。\n组合键示例 · 按下 Ctrl 加 Shift 加 S\n要执行操作，请核对目标再说“确认”。随时说“停止”可接管。')
-}
-$('list').onclick=()=>{settings(false);submit($('list').textContent)}
-$('confirm').onclick=()=>submit('确认')
-$('cancel').onclick=()=>submit('取消')
-$('clear').onclick=()=>submit('清除')
-$('send').onclick=()=>{const msg=$('entry').value.trim();if(msg){submit(msg);$('entry').value=''}}
-$('entry').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('send').click()}}
-document.onkeydown=e=>{if(e.key==='Escape'&&!e.isComposing)dispatch('stop')}
-$('mic').onclick=()=>kind==='rtc'?dispatch('mute',{muted:!muted}):kind==='mic'?dispatch('hangup'):dispatch('listen',{device:$('device').value})
-$('hangup').onclick=()=>dispatch('hangup')
-$('interrupt').onclick=()=>dispatch('interrupt')
-$('ask').onclick=()=>dispatch('ask',{text:$('entry').value.trim()})
-$('call').onclick=()=>dispatch('call',{device:$('device').value})
-dispatch('ready')
-</script></body></html>
+<style>__STYLES__</style>
+</head>
+<body>
+<main id="launcher">
+  <section id="sheet" class="plate" hidden>
+    <header class="row">
+      <img src="data:image/png;base64,__ICON__" alt="" width="22" height="22">
+      <strong id="pageTitle" class="grow">DCC Buddy</strong>
+      <button class="icon" id="back" title="返回对话" data-icon="back" hidden></button>
+      <button class="icon" id="gear" title="设置" data-icon="tune"></button>
+      <button class="icon" id="fold" title="收起" data-icon="down"></button>
+    </header>
+    <div id="chat">
+      <div id="timeline" role="log" aria-label="会话记录">
+        <div id="intro"><strong>想让我做什么？</strong><span>可以说“把 PPT 这页标题改成微软雅黑”，也可以直接输入任务。</span></div>
+      </div>
+      <div id="testFiles" hidden><small>录音回放 · 麦克风已禁用</small><div id="recordings"></div></div>
+      <div id="question" class="row">
+        <textarea class="grow" id="entry" aria-label="任务" placeholder="告诉小模你想做什么…" rows="1" maxlength="2048"></textarea>
+        <button id="send" class="icon primary" data-icon="send" title="提交指令"></button>
+      </div>
+      <div id="choices" class="row">
+        <button id="picker" class="grow">默认模型</button>
+        <small id="privacy">本机识别 · 发送前询问</small>
+      </div>
+    </div>
+    <div id="settings" class="scroll" hidden>
+      <label for="device">麦克风</label><select id="device"></select>
+      <div class="row" id="remoteTools"><button id="call" class="grow" data-icon="call">Codex 实时通话</button><button id="interrupt" data-icon="break">打断回复</button></div>
+      <small id="audioHint">普通语音在本机转写。实时通话会把音频发送给 CueMesh 连接的服务。</small>
+      <div class="row"><button id="configure" class="grow">运行器和模型</button><button id="keysButton">快捷键</button></div>
+      <div class="row"><button id="limit" class="grow">只操作当前目标</button><button id="list">显示控件</button></div>
+      <small id="scope">自动定位应用，修改前会核对目标。</small>
+      <small id="session"></small>
+      <div class="row"><button id="help">指令示例</button><span class="grow"></span><button id="exit">退出 DCC Buddy</button></div>
+    </div>
+    <div id="modelsPanel" class="scroll" hidden>
+      <div class="row"><label for="runtime">运行器</label><select id="runtime" class="grow"></select><button class="icon" id="reload" title="刷新运行器" data-icon="refresh"></button></div>
+      <div id="models"></div>
+      <div class="row"><select id="effort" class="grow" aria-label="推理力度"></select><select id="tier" class="grow" aria-label="速度"></select></div>
+      <small id="catalogStatus" role="status"></small>
+      <button id="done" class="primary">完成</button>
+    </div>
+    <div id="keysPanel" hidden>
+      <small>输入组合键，如 Ctrl+Alt+J。硬件按钮可以直接映射 F13–F24。留空可取消绑定。</small>
+      <div class="scroll" id="keys"></div>
+      <small id="conflict" role="status"></small>
+      <div class="row"><button class="grow" id="preset">填入 F13–F24</button><button id="saveKeys" class="primary">保存快捷键</button></div>
+    </div>
+    <small id="route" hidden></small>
+  </section>
+  <section id="messages" aria-label="消息" hidden>
+    <div id="history" role="log" aria-label="最近消息"></div>
+    <div class="row"><button id="resume">回到对话</button><button id="hideMessages">收起消息</button></div>
+  </section>
+  <section id="consent" class="plate" hidden>
+    <div id="goal" aria-label="待处理文字"></div>
+    <small id="consentHint"></small>
+    <div class="row"><button id="dismiss">放弃</button><button id="continue" class="primary grow">仅发送本次文字</button></div>
+  </section>
+  <section id="approval" class="plate" hidden>
+    <strong id="pending"></strong>
+    <small id="destination"></small>
+    <div class="row"><small id="countdown" class="grow"></small><button id="cancel">取消</button><button id="confirm" class="primary">确认</button></div>
+  </section>
+  <section id="notice" class="plate row" hidden>
+    <button id="summary" class="grow" role="status" aria-live="polite"></button>
+    <button class="icon" id="clear" title="清除指引" data-icon="close" hidden></button>
+  </section>
+  <div id="island" hidden>
+    <div id="orb" aria-hidden="true"><i></i></div>
+    <span id="phase" role="status" aria-live="polite" class="grow"></span>
+    <button class="icon" id="mic" title="麦克风静音" data-icon="mic"></button>
+    <button class="icon" id="speaker" title="关闭语音输出" data-icon="volume"></button>
+    <button class="icon" id="hangup" title="挂断" data-icon="hangup"></button>
+  </div>
+  <div id="pet" title="小模 · 拖动以移动，右键打开设置">
+    <img id="cat" src="data:image/png;base64,__CAT__" draggable="false" alt="小模">
+  </div>
+  <nav id="tools" aria-label="小模">
+    <button class="icon" id="editor" title="新建对话" data-icon="edit"></button>
+    <button class="icon" id="voice" title="开启语音" data-icon="wave"></button>
+    <button class="icon" id="bell" title="消息" data-icon="bell" aria-expanded="false"><i id="unread" hidden></i></button>
+    <button class="icon" id="stop" title="立即停止" data-icon="stop" hidden></button>
+  </nav>
+</main>
+<script>__SELECTOR__</script>
+<script>__BUDDY__</script>
+</body></html>

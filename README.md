@@ -7,9 +7,9 @@ A Windows voice and text surface for DCC Buddy. Speak a goal, check the detected
 ## Setup
 
 1. Download the MSI or extract the entire ZIP. Verify SHA-256 using `SHA256SUMS`. This preview is unsigned. The MSI installs in the current user's profile, with a Start menu entry. The portable client is `dcc-buddy-voice.exe`. Keep the model, DLLs and tools together.
-2. Use Windows x64 with WebView2, .NET Framework 4.8 and an available input device. Standalone startup leaves capture off. Use the microphone button for local recognition. Settings lets you choose a device. Text works without a microphone.
-3. Speak a short request or type it. Common commands work offline with X-ASR. Enable **智能规划** to allow CueMesh to send complex text goals to the selected runtime. Choose a configured runtime from the model menu.
-4. Check the target and preview before approving changes. **Esc** stops from the panel, **Ctrl+Alt+Esc** stops globally and **Ctrl+Alt+Space** restores the surface when the shortcuts are available. Stopping cannot undo an already committed edit.
+2. Windows requires WebView2 and .NET Framework 4.8. Standalone startup leaves the microphone off. The three controls below 小模 open a new chat, start local voice, and show recent messages. Right-click the cat or use the chat settings to select an input device, model or shortcuts.
+3. Local X-ASR works offline. When the client needs a planner it shows the unexecuted request. **仅发送本次文字** sends that text once to the selected runtime. Discarding, stopping, switching conversations or changing targets invalidates the request. It also expires after 90 seconds. Set `DCC_BUDDY_LOCAL_ONLY=1` to disable remote planning and live calls entirely.
+4. Check the application and proposed changes, then confirm. **Ctrl+Alt+Esc** stops further steps and **Ctrl+Alt+Space** opens the chat when those shortcuts are available. Settings supports per-action shortcuts, including push-to-talk and a hardware preset using F13–F24. A stop preserves the conversation. Check any in-flight edit before retrying.
 
 | Say or type | Behavior |
 | --- | --- |
@@ -22,6 +22,8 @@ A Windows voice and text surface for DCC Buddy. Speak a goal, check the detected
 | 按住 Shift 中键拖动一到九 · 按住 Ctrl 向上滚动 | Modified pointer gestures on Windows |
 | 放大四十一 · Zoom forty one | Subdivide the highlighted grid and address a finer target |
 | Set Title to blue sky then toggle Grid | Plan changes to distinct named controls in one window. Stop if a previous step cannot be verified |
+| 帮我在语音测试画布里把标题填成蓝天，然后打开网格 | Preview a local form edit. Fields already at the requested state are skipped |
+| 不要了 · OK，我不需要了，改成把标题填成白云 | Cancel pending steps. A replacement requires fresh evidence and approval |
 | 把 PPT 这页标题改成微软雅黑 | Change the title placeholder on the current slide. Also supports selected text or current-slide text boxes. Leaves edits unsaved |
 | 在 Blender 里创建一个马克杯 | Add an editable mesh through the registered Blender DCC MCP adapter and verify the geometry |
 
@@ -35,11 +37,11 @@ To use a compatible local service, set `CUEMESH_API_URL` and `CUEMESH_TOKEN`. Op
 
 Desktop integration uses the MSI path and a native pipe. A compatible Desktop voice button explicitly enables listening with the active runtime, catalog and conversation. The integration requires the local-only embedded CueMesh endpoint. A LAN-enabled service is refused.
 
-**实时通话** negotiates WebRTC audio through CueMesh. Microphone audio goes to the configured realtime provider during a call. Mute pauses transmission. Hang up ends audio while preserving committed work. Stop also requests backend cancellation. Check the original conversation for approvals or uncertain outcomes. Headphones help avoid acoustic feedback.
+**Codex 实时通话** requests the Codex subscription provider explicitly. It never falls back to a separately billed API key. A real call sends microphone audio only after the peer connects and the session is checked. CueMesh handles final transcripts. The client does not resubmit duplicate transcripts from the data channel. Mute suppresses input. Stop cancels pending work and requests a backend interruption. Hanging up closes the media connection. A successful negotiation alone does not establish bidirectional audio. Check the original conversation for remote approvals and uncertain outcomes.
 
 ## Keyboard capability API
 
-Run `dcc-buddy-cli keyboard` for the pinned Windows catalog or `dcc-buddy-cli keyboard --chord "Ctrl+Alt+Shift+Win+F24"` for a single parse. Neither command sends input or requires CueMesh credentials. DCC-CUA publishes the same vocabulary as `runtime.keyboard` in `dcc-cua manifest`. See [the native input contract](https://github.com/dcc-mcp/dcc-cua/blob/71de33fb39ddbdbc5ace3de3f8d5c69b798e3788/docs/windows-keyboard.md).
+Run `dcc-buddy-cli keyboard` for the pinned Windows catalog or `dcc-buddy-cli keyboard --chord "Ctrl+Alt+Shift+Win+F24"` for a single parse. Neither command sends input or requires CueMesh credentials. DCC-CUA publishes the same vocabulary as `runtime.keyboard` in `dcc-cua manifest`. See [the native input contract](https://github.com/dcc-mcp/dcc-cua/blob/2c28a4c247883462aa3e710c8868be813890f901/docs/windows-keyboard.md).
 
 The Windows matrix tests 134 base keys across 192 modifier selections. OS-reserved chords, volume and media keys can be recognized without being authorized for exact-window execution. Firmware-only Fn combinations depend on the device. Held keypresses support movement keys with optional Shift. Use text input for layout-independent characters.
 
@@ -47,7 +49,9 @@ The Windows matrix tests 134 base keys across 192 modifier selections. OS-reserv
 
 The preview has a bounded action set. It cannot guarantee every desktop action or arbitrary workflow. Passwords, privileged surfaces, system-wide shortcuts, unregistered DCC instances and ambiguous windows can be refused. Speech recognition may mishear names. Use text for precise punctuation. No automatic screenshot uploads or silent replay after failure.
 
-The Apple Silicon preview uses bundle IDs to open installed applications. Try “Spotlight Calculator” to request the app directly. Command chords are sent as guarded key sequences. The Mac build is ad hoc signed, not notarized or tested interactively. PowerPoint document editing, Windows modifier gestures, the Desktop launch button and global shortcuts are Windows-specific.
+To limit observation and operations to an existing instance, launch with `--target PID WINDOW_ID` or choose **只操作当前目标** in settings after locating a document. A host-bound instance cannot switch to another app through a voice request.
+
+The Apple Silicon preview uses bundle IDs to open installed applications. Try “Spotlight Calculator” to request the app directly. Command chords are sent as guarded key sequences. The Mac build uses ad hoc signing. Interactive validation and notarization are pending. PowerPoint document editing, Windows modifier gestures and the Desktop launch button are Windows-specific.
 
 For networks requiring a configured relay, the RTC peer reads `DCC_BUDDY_TURN_URL`, `DCC_BUDDY_TURN_USER` and `DCC_BUDDY_TURN_CREDENTIAL` at connection time. A service answer alone does not prove an audio path. Use local speech recognition and CueMesh text planning when realtime connectivity is unavailable.
 

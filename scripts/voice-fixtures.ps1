@@ -32,6 +32,10 @@ for($i=0;$i -lt $voices.Count;$i++) {
         Write-VoiceWav zh-clarify '帮我把字体改一下'
         Write-VoiceWav zh-cancel '取消操作'
         Write-VoiceWav zh-interrupt '现在停止执行'
+        Write-VoiceWav zh-switch '不要了，改成把标题填成白云'
+        Write-VoiceWav zh-change 'OK，我不需要了，改成把标题填成白云'
+        Write-VoiceWav zh-halt '不要了'
+        Write-VoiceWav zh-dictate '输入停止'
         break
     }
 }

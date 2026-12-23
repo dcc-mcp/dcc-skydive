@@ -1,13 +1,13 @@
-//! Only DCC Buddy's own windows and shortcuts. DCC-CUA owns all target I/O.
+//! Only DCC Buddy's own windows. DCC-CUA owns all target I/O.
 use tao::{platform::windows::WindowExtWindows, window::Window};
-use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, VK_ESCAPE, VK_SPACE,
+use windows_sys::Win32::{
+    Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
     },
-    WindowsAndMessaging::{
-        GWL_EXSTYLE, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_HOTKEY, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TRANSPARENT,
     },
 };
 
@@ -32,6 +32,52 @@ pub fn show_without_activation(win: &Window) {
         );
     }
 }
+
+/// Keep one stable, recordable native window. Exclude the empty space above
+/// the cat from OS hit testing, not merely from DOM pointer events.
+pub fn shape(win: &Window, rects: &[[f64; 5]]) {
+    let factor = win.scale_factor();
+    let size = win.inner_size();
+    let (dx, dy) = match (win.outer_position(), win.inner_position()) {
+        (Ok(outer), Ok(inner)) => (inner.x - outer.x, inner.y - outer.y),
+        _ => (0, 0),
+    };
+    if rects.is_empty() || rects.len() > 10 {
+        return;
+    }
+    // SAFETY: native regions are created on the owning thread. Windows takes
+    // ownership of the union only if SetWindowRgn succeeds.
+    unsafe {
+        let union = CreateRectRgn(0, 0, 0, 0);
+        if union.is_null() {
+            return;
+        }
+        let mut any = false;
+        for &[x, y, w, h, r] in rects {
+            let px = |n: f64| (n * factor).round() as i32;
+            let right = px(x + w).min(size.width as i32);
+            let bottom = px(y + h).min(size.height as i32);
+            if right <= px(x) || bottom <= px(y) {
+                continue;
+            }
+            let part = CreateRoundRectRgn(
+                px(x).max(0) + dx,
+                px(y).max(0) + dy,
+                right + dx,
+                bottom + dy,
+                px(r * 2.),
+                px(r * 2.),
+            );
+            if !part.is_null() {
+                any |= CombineRgn(union, union, part, RGN_OR) > 0;
+                DeleteObject(part);
+            }
+        }
+        if !any || SetWindowRgn(win.hwnd() as _, union, 1) == 0 {
+            DeleteObject(union);
+        }
+    }
+}
 pub fn overlay(win: &Window, rect: Option<[i32; 4]>) {
     let hwnd = win.hwnd() as _;
     // SAFETY: this handle belongs to the live click-through window and uses physical pixels.
@@ -50,20 +96,4 @@ pub fn overlay(win: &Window, rect: Option<[i32; 4]>) {
             ShowWindow(hwnd, SW_HIDE);
         }
     }
-}
-
-pub fn shortcuts(callback: impl Fn(bool) + Send + 'static) -> (bool, bool) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    // SAFETY: register solely on this thread. Windows unregisters both on process exit.
-    std::thread::spawn(move || unsafe {
-        let flags = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-        let show = RegisterHotKey(std::ptr::null_mut(), 1, flags, VK_SPACE as u32) != 0;
-        let stop = RegisterHotKey(std::ptr::null_mut(), 2, flags, VK_ESCAPE as u32) != 0;
-        let _ = tx.send((show, stop));
-        let mut msg = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), WM_HOTKEY, WM_HOTKEY) > 0 {
-            callback(msg.wParam == 2)
-        }
-    });
-    rx.recv().unwrap_or_default()
 }

@@ -24,6 +24,7 @@ rtc = "=0.21.4"
 async-trait = "0.1"
 bytes = "1"
 anyhow = "1"
+global-hotkey = "=0.11.0"
 
 [build-dependencies]
 winresource = "0.1"

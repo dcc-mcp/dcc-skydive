@@ -22,6 +22,7 @@ pub struct Conversation {
     pub host: crate::host::Host,
     pub choice: crate::host::Choice,
     session: Arc<Mutex<Option<(String, String)>>>,
+    fresh: bool,
 }
 
 fn one_instance(data: &Value, pid: u32) -> Result<Value> {
@@ -99,6 +100,10 @@ impl PlaybackGate {
 }
 
 impl Conversation {
+    pub fn new_chat(&mut self) {
+        self.session = Arc::default();
+        self.fresh = true;
+    }
     pub fn choose(&mut self, choice: crate::host::Choice) {
         if self.choice.agent != choice.agent {
             self.session = Arc::default();
@@ -122,12 +127,16 @@ impl Conversation {
             id.clone()
         } else {
             let agent = self.choice.agent.clone();
-            let requested = match &self.host.desktop {
-                Some(d) if d.choice.agent == agent => d.session.clone(),
-                Some(_) => None,
-                None => (agent == crate::host::Choice::initial().agent)
-                    .then(|| std::env::var("DCC_BUDDY_SESSION").ok())
-                    .flatten(),
+            let requested = if self.fresh {
+                None
+            } else {
+                match &self.host.desktop {
+                    Some(d) if d.choice.agent == agent => d.session.clone(),
+                    Some(_) => None,
+                    None => (agent == crate::host::Choice::initial().agent)
+                        .then(|| std::env::var("DCC_BUDDY_SESSION").ok())
+                        .flatten(),
+                }
             };
             if let Some(ref value) = requested {
                 checked_id(value)?;
@@ -235,7 +244,7 @@ impl Conversation {
         let (client, session, target) = self.attach(pid, emit).await?;
         let mut peer = Peer::new().await?;
         let result=async {
-            let mut body=json!({"sessionId":session,"sdp":peer.offer().await?,"permissionMode":"approval","source":"dcc-buddy"});
+            let mut body=json!({"sessionId":session,"agentId":self.choice.agent,"provider":"codex","sdp":peer.offer().await?,"permissionMode":"approval","source":"dcc-buddy"});
             if let Some(t)=&target {body["dccTarget"]=t.clone()}
             for (key,value) in [("model",&self.choice.model),("effort",&self.choice.effort)] {if !value.is_empty(){body[key]=json!(value)}}
             if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
@@ -243,6 +252,7 @@ impl Conversation {
             let call=checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
             let media=async{
                 let sdp=validate_answer(&answer,&session,&target,call)?;
+                ensure!(answer["provider"]=="codex" && answer["agentId"]==self.choice.agent,"实时语音服务或运行器不匹配，未接入麦克风");
                 let mut muted=false;
                 {
                     let handshake=peer.answer(sdp);
@@ -256,7 +266,7 @@ impl Conversation {
                                     Mode::Stop|Mode::Hangup=>return Ok(()),
                                     Mode::Mute=>muted=true,
                                     Mode::Listen=>muted=false,
-                                    Mode::Interrupt=>(),
+                                    Mode::Interrupt|Mode::Release|Mode::Quiet=>(),
                                 }
                             },
                             result=&mut handshake=>{result?;break;},
@@ -265,7 +275,7 @@ impl Conversation {
                 }
                 if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
                 let mut capture=Capture::open(&device)?;
-                let mut speaker=Some(Speaker::open()?);
+                let mut speaker=Some(Speaker::open(output_muted.clone())?);
                 let mut mic_started=false;
                 let mut playback=PlaybackGate::default();
                 emit(json!({"op":"mute","muted":muted}));
@@ -273,6 +283,8 @@ impl Conversation {
                 let mut last_output=None;
                 let mut last_frame=Instant::now();
                 let mut tick=tokio::time::interval(Duration::from_millis(200));
+                let mut meter=tokio::time::interval(Duration::from_millis(25));
+                meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let events=follow(client.clone(),call.to_owned(),emit.clone());
                 tokio::pin!(events);
                 loop{
@@ -283,19 +295,31 @@ impl Conversation {
                             let action=*mode.borrow_and_update();
                             match action{
                                 Mode::Stop|Mode::Hangup=>break,
+                                Mode::Release=>(),
                                 Mode::Mute|Mode::Listen=>{muted=action==Mode::Mute;emit(json!({"op":"mute","muted":muted}));}
-                                Mode::Interrupt=>{
+                                Mode::Quiet|Mode::Interrupt=>{
                                     playback.interrupt();
                                     speaker=None;
                                     while peer.audio.try_recv().is_ok(){}
-                                    emit(json!({"op":"quiet","message":"本地已静音，正在请求打断"}));
+                                    emit(json!({"op":"quiet","message":if action==Mode::Quiet{"已停止播放，任务保持原状态"}else{"已停止播放，正在请求取消任务"}}));
                                     let _=timeout(Duration::from_millis(120),peer.cancel_audio()).await;
-                                    let c=client.clone();let id=call.to_owned();let notify=emit.clone();
-                                    tokio::spawn(async move{interrupt(&c,&id,&notify).await;});
+                                    if action==Mode::Interrupt{
+                                        let c=client.clone();let id=call.to_owned();let notify=emit.clone();
+                                        tokio::spawn(async move{interrupt(&c,&id,&notify).await;});
+                                    }
                                 }
                             }
                         }
                         result=&mut events=>return result,
+                        _=meter.tick()=>{
+                            if let Some(out)=&speaker{
+                                let level=out.meter.take();
+                                if level>0.003 && !output_muted.load(Ordering::Acquire){
+                                    last_output=Some(Instant::now());
+                                    emit(json!({"op":"level","output":true,"value":level}));
+                                }
+                            }
+                        }
                         _=tick.tick()=>{
                             ensure!(!peer.disconnected(),"WebRTC 已断开");
                             ensure!(!capture.failed.load(Ordering::Acquire) && last_frame.elapsed()<Duration::from_secs(3),"麦克风没有继续提供音频");
@@ -306,7 +330,7 @@ impl Conversation {
                             last_frame=Instant::now();
                             if !mic_started{emit(json!({"op":"listening","rtc":true}));mic_started=true}
                             if !muted{
-                                if last_level.elapsed()>Duration::from_millis(65) && last_output.is_none_or(|t:Instant|t.elapsed()>Duration::from_millis(200)){
+                                if last_level.elapsed()>=Duration::from_millis(32) && last_output.is_none_or(|t:Instant|t.elapsed()>Duration::from_millis(165)){
                                     emit(json!({"op":"level","value":rms(&pcm)}));last_level=Instant::now()
                                 }
                                 timeout(Duration::from_millis(400),peer.send(&pcm)).await??;
@@ -315,11 +339,7 @@ impl Conversation {
                         pcm=peer.audio.recv()=>{
                             let pcm=pcm.context("远端音频已断开")?;
                             if let Some(out)=&speaker && !output_muted.load(Ordering::Acquire){
-                                let level=rms(&pcm);
-                                if out.queue.try_send(pcm).is_ok() && level>0.003{
-                                    last_output=Some(Instant::now());
-                                    emit(json!({"op":"level","output":true,"value":level}))
-                                }
+                                let _=out.queue.try_send(pcm);
                             }
                         }
                         event=peer.data.recv()=>{
@@ -327,24 +347,12 @@ impl Conversation {
                             let Ok(evt)=serde_json::from_str::<Value>(&event) else {continue};
                             if playback.admit(&evt)&&speaker.is_none(){
                                 while peer.audio.try_recv().is_ok(){}
-                                speaker=Some(Speaker::open()?);
+                                speaker=Some(Speaker::open(output_muted.clone())?);
                             }
                             match evt["type"].as_str(){
-                                Some("conversation.item.input_audio_transcription.completed")=>{
-                                    // Supply final events only. CueMesh deduplicates its own provider transcript pump.
-                                    if let (Some(text),Some(id))=(evt["transcript"].as_str(),evt["item_id"].as_str()) &&
-                                        !text.trim().is_empty() && text.len()<=8192 && checked_id(id).is_ok() && !muted{
-                                        let c=client.clone();let call=call.to_owned();let notify=emit.clone();
-                                        let text=text.to_owned();let id=id.to_owned();
-                                        let active=mode.clone();
-                                        tokio::spawn(async move{
-                                            if active.has_changed().unwrap_or(true){return}
-                                            if c.utterance(&call,&text,&id).await.is_err(){
-                                                notify(json!({"op":"status","message":"转写未获任务回执，请核对原会话"}));
-                                            }
-                                        });
-                                    }
-                                }
+                                // The Codex provider's transcript pump is the sole owner
+                                // of handoff. Never submit the data-channel copy again.
+                                Some("conversation.item.input_audio_transcription.completed")=>(),
                                 Some("error")=>emit(json!({"op":"status","message":"语音服务报告异常，请检查会话"})),
                                 _=>()
                             }
@@ -488,10 +496,21 @@ mod tests {
         let mut peer = Peer::new().await.unwrap();
         let offer = peer.offer().await.unwrap();
         let started = Instant::now();
-        let answer=client.negotiate(json!({"sessionId":session,"sdp":offer,"permissionMode":"read-only","source":"dcc-buddy"})).await.unwrap();
+        eprintln!(
+            "local candidates {}, audio {}, data {}",
+            offer
+                .lines()
+                .filter(|l| l.starts_with("a=candidate:"))
+                .count(),
+            offer.contains("m=audio"),
+            offer.contains("m=application")
+        );
+        let answer=client.negotiate(json!({"sessionId":session,"provider":"codex","agentId":"codex","sdp":offer,"permissionMode":"read-only","source":"dcc-buddy"})).await.unwrap();
         let id = answer["callId"].as_str().unwrap();
         let result = async {
             let sdp = validate_answer(&answer, &session, &None, id)?;
+            ensure!(answer["provider"]=="codex" && answer["agentId"]=="codex","not native Codex");
+            eprintln!("confirmed provider=codex agent=codex session matches, ice-lite={}, TCP passive={}, data={}, opus={}",sdp.contains("a=ice-lite"),sdp.matches("tcptype passive").count(),sdp.contains("m=application"),sdp.to_ascii_lowercase().contains("opus/48000"));
             eprintln!(
                 "received answer after {:?}, UDP candidates {}, TCP candidates {}",
                 started.elapsed(),

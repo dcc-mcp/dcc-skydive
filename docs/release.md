@@ -11,7 +11,7 @@ $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
 $env:SHERPA_ONNX_ARCHIVE_DIR = (Resolve-Path .work/vendor).Path
 ./scripts/verify-artwork.ps1
 git clone --no-checkout https://github.com/dcc-mcp/dcc-cua.git .work/cua-source
-git -C .work/cua-source checkout --detach 109aae2bb7f465e68e67564aa7f55fb2447f75b4
+git -C .work/cua-source checkout --detach 2c28a4c247883462aa3e710c8868be813890f901
 vx cargo build --manifest-path .work/cua-source/Cargo.toml --release --locked --bin dcc-cua
 $cua = (Resolve-Path target/release/dcc-cua.exe).Path
 $env:DCC_BUDDY_CUA_SHA256 = (Get-FileHash $cua).Hash.ToLowerInvariant()
@@ -24,15 +24,16 @@ vx cargo build --manifest-path hud/Cargo.toml --locked --release
 ./scripts/voice-fixtures.ps1 .work/voice
 $env:BUDDY_TEST_MODEL = (Get-ChildItem .work/vendor/*x-asr* -Directory).FullName
 $env:BUDDY_TEST_VOICE = (Resolve-Path .work/voice).Path
-Copy-Item target/release/*.dll -Destination (Resolve-Path target/release/deps).Path -Force
-vx cargo test --release --manifest-path hud/Cargo.toml --locked -- --include-ignored --skip configured_ --nocapture
+./scripts/test-client.ps1
 ./scripts/package.ps1 -Bin target/release -Cua $cua
 ./scripts/smoke.ps1
 ```
 
 Run the extracted client. The build tree alone lacks the packaged model and helper files. Each self-test accepts one PCM WAV and an expected command. It runs the production decoder without sending input and exits nonzero on mismatch. For interactive acceptance use `--voice-files` with one or more test WAV paths. The extra buttons load real speech samples. Recordings cannot approve their own actions.
 
-CI builds the DCC-CUA CLI from [71de33fb](https://github.com/dcc-mcp/dcc-cua/commit/109aae2bb7f465e68e67564aa7f55fb2447f75b4) and uses the published 1.35.0 UIA worker and SDK. The smoke test compares the keyboard catalog to the native executable. Pull requests produce downloadable artifacts. Version tags trigger release after validation. A prerelease suffix marks a GitHub prerelease.
+CI builds the DCC-CUA CLI from [2c28a4c2](https://github.com/dcc-mcp/dcc-cua/commit/2c28a4c247883462aa3e710c8868be813890f901) and uses the published 1.35.0 UIA worker and SDK. The smoke test compares the keyboard catalog to the native executable. Pull requests produce downloadable artifacts. Version tags trigger release after validation. A prerelease suffix marks a GitHub prerelease.
+
+For real-time paced tests, set `DCC_BUDDY_TIMING_PATH` to a new CSV path before launching with `--voice-files`. Only stage names and monotonic millisecond timestamps are recorded. The last voiced frame uses an RMS threshold of 0.005 on 20 ms blocks. Frame notifications use two WebView render callbacks. Dispatch time is the client request boundary. Record human review time separately from execution. For a meter check, provide one 48 kHz mono WAV and press **试听本地样本**. The input pass reads the waveform locally. The playback pass uses the device output callback. Neither creates a command or captures the microphone.
 
 The Apple Silicon preview uses `bash scripts/macos.sh` on an arm64 Mac. It builds an ad hoc signed application with the pinned native runtime. Microphone, Accessibility and Screen Recording permissions are independent. CI verifies compilation, two local media peers, the bundled recognizer and binary checksums. Interactive macOS verification remains separate.
 

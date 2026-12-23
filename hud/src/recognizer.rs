@@ -111,20 +111,27 @@ impl Recognizer {
                 out.push(t.text)
             }
         }
-        // A file has an explicit end. Do not use this path for a partial microphone utterance.
+        if let Some(text) = self.finish(rate)? {
+            out.push(text)
+        }
+        Ok(out)
+    }
+
+    /// Only explicit input boundaries (end of file or push-to-talk release)
+    /// may flush the decoder. Muting, cancellation and disconnect discard it.
+    pub fn finish(&mut self, rate: u32) -> Result<Option<String>> {
         self.stream
             .accept_waveform(rate as i32, &vec![0.; rate as usize * 2]);
         self.stream.input_finished();
         while self.model.is_ready(&self.stream) {
             self.model.decode(&self.stream);
         }
-        if let Some(tail) = self.model.get_result(&self.stream) {
-            let text = tail.text.trim();
-            if !text.is_empty() {
-                out.push(text.to_owned())
-            }
-        }
-        Ok(out)
+        let tail = self
+            .model
+            .get_result(&self.stream)
+            .context("语音收尾失败")?;
+        let text = tail.text.trim();
+        Ok((!text.is_empty()).then(|| text.to_owned()))
     }
 }
 #[cfg(test)]

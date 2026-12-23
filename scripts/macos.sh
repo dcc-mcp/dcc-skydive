@@ -57,10 +57,12 @@ for lib in "$bin"/*.dylib; do
 done
 codesign --force -s - "$app"
 codesign --verify "$app"
+otool -L "$bin/dcc-buddy-voice"
+otool -l "$bin/dcc-buddy-voice" | grep 'path @executable_path (offset'
 "$helpers/dcc-cua" --version
 "$bin/cuemesh" --version
 "$bin/dccmcp" --version
-"$bin/dcc-buddy-voice" --check-bundle
+env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$bin/dcc-buddy-voice" --check-bundle
 archive="dcc-buddy-voice-$version-macos-arm64.zip"
 ditto -c -k --keepParent "$app" "dist/$archive"
 (cd dist && shasum -a 256 "$archive" > SHA256SUMS-mac)

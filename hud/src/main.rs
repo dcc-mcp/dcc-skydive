@@ -2,11 +2,15 @@
 
 mod actions;
 mod audio_io;
+mod consent;
 mod cua;
 mod decision;
 mod host;
+mod hotkeys;
 mod intent;
+mod interruption;
 mod live_call;
+mod mandarin;
 #[cfg(windows)]
 #[path = "win_target.rs"]
 mod platform;
@@ -15,6 +19,7 @@ mod platform;
 mod platform;
 mod recognizer;
 mod session;
+mod timing;
 use dcc_skydive::keyboard as shortcut;
 mod voice;
 mod webrtc_peer;
@@ -48,24 +53,31 @@ use wry::{WebView, WebViewBuilder};
 
 type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 const TOKENS: &str = include_str!("../assets/tokens.css");
-const WIDTH: f64 = 412.;
-const OPEN: f64 = 546.;
-const SMALL: f64 = 244.;
+const WIDTH: f64 = 396.;
+const OPEN: f64 = 592.;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
     Ready,
+    NewChat,
+    Hotkeys { bindings: hotkeys::Bindings },
+    Device { name: String },
+    Limit,
+    Painted { stage: String },
     Catalog { agent: String },
     Configure { choice: host::Choice },
-    Intelligence { enabled: bool },
+    Continue { id: u64 },
+    Review { id: u64, approve: bool },
+    Dismiss { id: u64 },
     Drag,
-    Resize { expanded: bool },
+    Shape { rects: Vec<[f64; 5]> },
     Close,
     Stop,
     Hangup,
     Submit { text: String },
     Listen { device: String },
     File { index: usize },
+    Playback { index: usize },
     Call { device: String },
     Ask { text: String },
     Interrupt,
@@ -82,7 +94,7 @@ enum Lane {
 enum EventMsg {
     Ui(Command),
     Update(Lane, Value),
-    Shortcut(bool),
+    Shortcut(u32, bool),
     Reopen(Arc<host::Desktop>),
     Decision(u64, Result<decision::Decision>),
     Foreground(Option<(u32, u64)>),
@@ -95,11 +107,12 @@ struct App {
     panel: Window,
     guide: Window,
     prior: Option<(u32, u64)>,
+    only: Option<cua::Binding>,
     scope: Option<Scope>,
     queued: Option<(Intent, String)>,
     planning: Option<tokio::sync::watch::Sender<Mode>>,
     plan_epoch: u64,
-    intelligent: bool,
+    consent: consent::Gate,
     start_listening: bool,
     hidden_for_input: bool,
     output_muted: Arc<std::sync::atomic::AtomicBool>,
@@ -114,7 +127,14 @@ struct App {
     remote: bool,
     files: Vec<PathBuf>,
     hide: Option<Instant>,
-    shortcuts: (bool, bool),
+    shortcuts: hotkeys::Hotkeys,
+    voice_kind: &'static str,
+    device: String,
+    pending: bool,
+    review_id: u64,
+    executing: bool,
+    cut_early: bool,
+    limit_from_host: bool,
     closing: Option<Instant>,
     workers: usize,
 }
@@ -123,6 +143,12 @@ impl App {
     fn callback(&self, lane: Lane) -> Emit {
         let proxy = self.proxy.clone();
         Arc::new(move |value| {
+            if matches!(lane, Lane::Voice(_))
+                && matches!(value["op"].as_str(), Some("partial" | "final"))
+                && value["text"].as_str().is_some_and(interruption::early)
+            {
+                timing::mark("cut_phrase");
+            }
             let _ = proxy.send_event(EventMsg::Update(lane, value));
         })
     }
@@ -144,43 +170,102 @@ impl App {
             v.signal(mode);
         }
         self.remote = false;
+        self.voice_kind = "";
         self.show(json!({"op":"ended"}));
     }
+    fn clear_draft(&mut self) {
+        if self.consent.clear() {
+            self.show(json!({"op":"draft_cleared"}))
+        }
+    }
+    fn binding(&self) -> Option<cua::Binding> {
+        self.only
+            .or_else(|| self.target.as_ref().map(|t| (t.pid, t.window_id)))
+            .or(self.prior)
+    }
+    fn resume(&mut self, id: u64) -> Result<()> {
+        ensure!(
+            !self.busy && !self.pending && !self.remote,
+            "请等待当前任务结束"
+        );
+        let turn = self
+            .consent
+            .take(id, self.binding(), self.window_epoch, &self.agent.choice);
+        if !self.consent.waiting() {
+            self.show(json!({"op":"draft_cleared"}))
+        }
+        let (text, routing) = turn?;
+        self.plan(text, routing);
+        Ok(())
+    }
     fn reset(&mut self) {
-        self.restore_panel();
+        self.cut_early = false;
+        self.withdraw(false, false)
+    }
+    fn withdraw(&mut self, keep_input: bool, paused: bool) {
+        let uncertain = self.executing;
+        self.executing = false;
         self.plan_epoch += 1;
+        self.window_epoch += 1;
+        self.pending = false;
+        self.queued = None;
+        // Session::drop closes the local gate synchronously. In-flight effects
+        // may still finish, but no later step can consume another observation.
+        self.session = None;
+        timing::mark("local_fence_closed");
         if let Some(cancel) = self.planning.take() {
             let _ = cancel.send(Mode::Stop);
+            timing::mark("cancellation_requested");
         }
-        self.queued = None;
+        if let Some(t) = &self.target {
+            self.prior = Some((t.pid, t.window_id));
+        }
+        self.clear_draft();
+        self.restore_panel();
         self.scope = None;
-        self.session = None;
         self.bound = false;
         self.busy = false;
         self.target = None;
-        self.window_epoch += 1;
-        self.stop_voice(Mode::Stop);
+        match self.voice_kind {
+            "mic" | "ptt" | "file" if keep_input => (),
+            "rtc" | "mic" => {
+                if let Some(voice) = &self.voice {
+                    voice.signal(Mode::Interrupt)
+                }
+            }
+            "" => (),
+            _ => self.stop_voice(Mode::Stop),
+        }
         self.clear();
-        self.show(json!({"op":"stopped"}));
+        self.show(json!({"op":"stopped","uncertain":uncertain,"paused":paused}));
     }
     fn start(&mut self, input: Source) -> Result<()> {
         ensure!(self.voice.is_none(), "请先结束当前语音或任务");
         ensure!(
-            self.files.is_empty() || !matches!(&input, Source::Local(_) | Source::Live(..)),
+            self.files.is_empty()
+                || !matches!(
+                    &input,
+                    Source::Local(_) | Source::Push(_) | Source::Live(..)
+                ),
             "录音验收模式不使用麦克风，请从正常入口启动语音"
         );
-        self.remote = matches!(&input, Source::Live(..) | Source::Text(..));
-        if self.remote {
+        let remote = matches!(&input, Source::Live(..) | Source::Text(..));
+        if remote {
+            self.consent.require_network()?;
             ensure!(!self.busy && self.session.is_none(), "请先结束本地窗口控制");
         }
+        self.remote = remote;
         self.voice_epoch += 1;
         self.workers += 1;
         let kind = match input {
             Source::Live(..) => "rtc",
             Source::Local(_) => "mic",
+            Source::Push(_) => "ptt",
             Source::File(_) => "file",
+            Source::Playback(_) => "sample",
             Source::Text(..) => "text",
         };
+        self.voice_kind = kind;
         self.voice = Some(Voice::start(
             input,
             self.callback(Lane::Voice(self.voice_epoch)),
@@ -191,12 +276,18 @@ impl App {
     }
 
     fn agent_target(&mut self) -> Result<Option<u32>> {
+        self.consent.require_network()?;
+        self.clear_draft();
         ensure!(
             self.voice.is_none() && !self.busy,
             "请先结束本地语音或等待当前操作完成"
         );
         ensure!(self.planning.is_none(), "请先等待当前任务完成");
-        let pid = self.target.as_ref().map(|t| t.pid);
+        ensure!(!self.pending, "请先确认或取消当前操作");
+        let pid = self
+            .only
+            .map(|t| t.0)
+            .or_else(|| self.target.as_ref().map(|t| t.pid));
         self.window_epoch += 1;
         self.session = None;
         self.bound = false;
@@ -209,13 +300,48 @@ impl App {
             !text.trim().is_empty() && text.len() <= 2048,
             "请简短描述要执行的操作"
         );
-        self.show(json!({"op":"user","text":text}));
+        use interruption::Request;
+        let cut = std::mem::take(&mut self.cut_early);
+        let mut replacement = false;
+        let text = match interruption::parse(text) {
+            Some(Request::Quiet) => {
+                self.command(Command::Interrupt)?;
+                return Ok(());
+            }
+            Some(Request::Hangup) => {
+                self.command(Command::Hangup)?;
+                return Ok(());
+            }
+            Some(req @ (Request::Stop | Request::Pause)) => {
+                if !cut {
+                    self.withdraw(false, req == Request::Pause);
+                }
+                return Ok(());
+            }
+            Some(Request::Replace(next)) => {
+                if !cut {
+                    self.withdraw(true, false)
+                }
+                replacement = true;
+                timing::mark("replacement_received");
+                next
+            }
+            None if cut => {
+                self.warn("已暂停，未听清新的要求。");
+                return Ok(());
+            }
+            None => text,
+        };
         let cmd = intent::parse(text);
         if cmd == Some(Intent::Stop) {
             self.reset();
             return Ok(());
         }
         ensure!(!self.remote, "请先结束实时通话或等待智能任务完成");
+        if self.consent.waiting() && cmd == Some(Intent::Cancel) {
+            self.clear_draft();
+            return Ok(());
+        }
         if cmd == Some(Intent::Cancel) && self.busy {
             self.reset();
             return Ok(());
@@ -227,8 +353,32 @@ impl App {
         );
         if let Some(intent @ (Intent::Confirm | Intent::Cancel | Intent::Clear)) = cmd {
             ensure!(self.bound, "没有等待确认的操作");
+            if intent == Intent::Confirm {
+                ensure!(self.pending, "没有等待确认的操作")
+            }
+            self.pending = false;
+            if intent == Intent::Confirm {
+                timing::mark("confirmation_received")
+            }
             return self.submit_window(intent, text);
         }
+        ensure!(!self.pending, "请先确认或取消当前操作");
+        self.clear_draft();
+        self.show(json!({"op":"user","text":text}));
+        let routing = decision::Routing {
+            known: self.binding(),
+            only: if replacement {
+                self.binding()
+            } else {
+                self.only
+            },
+            allow_model: false,
+            from_file: file,
+        };
+        self.plan(text.to_owned(), routing);
+        Ok(())
+    }
+    fn plan(&mut self, text: String, routing: decision::Routing) {
         self.plan_epoch += 1;
         let epoch = self.plan_epoch;
         let (tx, rx) = tokio::sync::watch::channel(Mode::Listen);
@@ -237,20 +387,12 @@ impl App {
         self.show(json!({"op":"working"}));
         let proxy = self.proxy.clone();
         let speak = self.callback(Lane::Plan(epoch));
-        let known = self
-            .target
-            .as_ref()
-            .map(|t| (t.pid, t.window_id))
-            .or(self.prior);
         let agent = self.agent.clone();
-        let allow = self.intelligent;
-        let text = text.to_owned();
         self.workers += 1;
         tokio::spawn(async move {
-            let result = decision::resolve(text, known, agent, allow, file, rx, &speak).await;
+            let result = decision::resolve(text, routing, agent, rx, &speak).await;
             let _ = proxy.send_event(EventMsg::Decision(epoch, result));
         });
-        Ok(())
     }
     fn dispatch(&mut self, epoch: u64, result: Result<decision::Decision>) -> Result<()> {
         self.workers = self.workers.saturating_sub(1);
@@ -260,7 +402,26 @@ impl App {
         self.planning = None;
         self.busy = false;
         match result {
+            Ok(decision::Decision::NeedsModel(text, routing)) => {
+                let event = match self.consent.offer(
+                    epoch,
+                    &text,
+                    routing,
+                    self.window_epoch,
+                    &self.agent.choice,
+                ) {
+                    consent::Prompt::Locked => json!({"op":"local_limit"}),
+                    consent::Prompt::Ask => {
+                        json!({"op":"request_consent","text":text,"id":epoch,"agent":self.agent.choice.agent})
+                    }
+                };
+                self.show(event);
+            }
             Ok(decision::Decision::Route(t, scope, cmd, caption)) => {
+                ensure!(
+                    self.only.is_none_or(|b| b == (t.pid, t.window_id)),
+                    "请求超出了已授权窗口"
+                );
                 if self.bound
                     && self.scope == Some(scope)
                     && self
@@ -292,19 +453,25 @@ impl App {
                 self.bound = false;
                 self.target = None;
                 self.clear();
-                if let decision::Decision::Reply(message) = other? {
-                    self.show(json!({"op":"result","message":message}));
+                match other {
+                    Ok(decision::Decision::Reply(message)) => {
+                        self.show(json!({"op":"result","message":message,"unbound":true}))
+                    }
+                    Err(e) => self.show(json!({"op":"plan_failed","message":e.to_string()})),
+                    _ => unreachable!(),
                 }
             }
         }
         Ok(())
     }
     fn submit_window(&mut self, intent: Intent, caption: &str) -> Result<()> {
+        let edit = intent == Intent::Confirm;
         let hide = intent == Intent::Confirm && self.scope == Some(Scope::Pointer);
         self.session
             .as_ref()
             .context("请重新连接目标窗口")?
             .submit(intent, caption.to_owned())?;
+        self.executing = edit;
         if hide {
             self.panel.set_visible(false);
             self.hidden_for_input = true;
@@ -320,9 +487,92 @@ impl App {
             platform::show_without_activation(&self.panel);
         }
     }
+    fn hotkey(&mut self, id: u32, pressed: bool) -> Result<()> {
+        use hotkeys::Function::*;
+        let Some(action) = self.shortcuts.action(id) else {
+            return Ok(());
+        };
+        if action == PushToTalk {
+            if pressed {
+                if self.voice_kind == "ptt" {
+                    return Ok(());
+                }
+                ensure!(self.voice.is_none(), "请先挂断连续语音，再使用按住说话");
+                self.start(Source::Push(self.device.clone()))?;
+            } else if self.voice_kind == "ptt"
+                && let Some(v) = &self.voice
+            {
+                v.signal(Mode::Release)
+            }
+            return Ok(());
+        }
+        if !pressed {
+            return Ok(());
+        }
+        match action {
+            Stop => self.reset(),
+            Hangup => self.command(Command::Hangup)?,
+            Interrupt => self.command(Command::Interrupt)?,
+            Approve | Cancel if self.pending => self.submit(
+                if action == Approve {
+                    "确认"
+                } else {
+                    "取消"
+                },
+                false,
+            )?,
+            Approve | Cancel => (),
+            _ => {
+                if matches!(action, Chat | NewChat | Messages | Settings) {
+                    self.panel.set_minimized(false);
+                    self.panel.set_visible(true);
+                    self.panel.set_focus();
+                }
+                self.show(json!({"op":"shortcut","action":action}));
+            }
+        }
+        Ok(())
+    }
     fn command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
+            Command::Hotkeys { bindings } => {
+                ensure!(self.voice_kind != "ptt", "请先松开说话键");
+                let result = self.shortcuts.save(bindings);
+                self.show(json!({"op":"keys","hotkeys":self.shortcuts.info(),"error":result.err().map(|e|e.to_string())}));
+            }
+            Command::Limit => {
+                ensure!(
+                    !self.busy && !self.pending && !self.remote && self.planning.is_none(),
+                    "请等待当前任务结束"
+                );
+                let t = self.target.as_ref().context("请先说出一个应用或任务")?;
+                self.only = Some((t.pid, t.window_id));
+                self.clear_draft();
+                self.show(json!({"op":"limited","only":self.only}));
+            }
+            Command::NewChat => {
+                ensure!(
+                    !self.busy && !self.pending && !self.remote,
+                    "请先停止任务、处理审批或挂断通话"
+                );
+                self.reset();
+                self.agent.new_chat();
+                if !self.limit_from_host {
+                    self.only = None;
+                }
+                self.show(json!({"op":"new_session","only":self.only}));
+            }
+            Command::Device { name } => self.device = name,
+            Command::Painted { stage } => match stage.as_str() {
+                "starting" => timing::mark("start_rendered"),
+                "partial" => timing::mark("partial_rendered"),
+                "user" => timing::mark("transcript_rendered"),
+                "approval" => timing::mark("approval_rendered"),
+                "verified" => timing::mark("verified_rendered"),
+                _ => (),
+            },
             Command::Ready => {
+                timing::mark("ready");
                 let inputs = if self.files.is_empty() {
                     audio_io::inputs()
                 } else {
@@ -335,15 +585,16 @@ impl App {
                     .map(|n| n.to_string_lossy())
                     .collect();
                 self.show(
-                    json!({"op":"ready","inputs":inputs,"files":names,"hotkeys":self.shortcuts,
+                    json!({"op":"ready","inputs":inputs,"files":names,"hotkeys":self.shortcuts.info(),
                     "available":recognizer::model_dir().join("tokens.txt").is_file(),
-                    "choice":self.agent.choice,"intelligent":self.intelligent,"online":true}),
+                    "choice":self.agent.choice,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only}),
                 );
                 if std::mem::take(&mut self.start_listening) && !inputs.is_empty() {
                     self.start(Source::Local(String::new()))?;
                 }
             }
             Command::Catalog { agent } => {
+                self.consent.require_network()?;
                 let mut choice = self.agent.choice.clone();
                 if choice.agent != agent {
                     choice = host::Choice {
@@ -361,33 +612,60 @@ impl App {
                 });
             }
             Command::Configure { choice } => {
-                ensure!(!self.busy && !self.remote, "请在任务结束后切换模型");
+                self.consent.require_network()?;
+                ensure!(
+                    !self.busy && !self.remote && !self.pending,
+                    "请在任务结束后切换模型"
+                );
                 dcc_skydive::cuemesh::checked_id(&choice.agent)?;
+                if self.agent.choice != choice {
+                    self.clear_draft()
+                }
                 self.agent.choose(choice);
                 self.show(json!({"op":"configured","choice":self.agent.choice}));
             }
-            Command::Intelligence { enabled } => self.intelligent = enabled,
-            Command::Resize { expanded } => {
-                self.panel
-                    .set_inner_size(LogicalSize::new(WIDTH, if expanded { OPEN } else { SMALL }));
-                if expanded {
-                    place_on_screen(&self.panel, false)
+            Command::Continue { id } => self.resume(id)?,
+            Command::Review { id, approve } => {
+                if self.pending && id == self.review_id {
+                    self.submit(if approve { "确认" } else { "取消" }, false)?;
                 }
             }
+            Command::Dismiss { id } => {
+                if self.consent.dismiss(id) {
+                    self.show(json!({"op":"draft_cleared"}))
+                }
+            }
+            Command::Shape { rects } => platform::shape(&self.panel, &rects),
             Command::Drag => {
                 let _ = self.panel.drag_window();
             }
             Command::Stop => self.reset(),
             Command::Close => {
+                self.stop_voice(Mode::Stop);
                 self.reset();
                 self.closing = Some(Instant::now() + Duration::from_secs(12));
                 self.panel.set_visible(false);
             }
             Command::Submit { text } => self.submit(&text, false)?,
             Command::Listen { device } => self.start(Source::Local(device))?,
-            Command::File { index } => self.start(Source::File(
-                self.files.get(index).context("音频文件不可用")?.clone(),
-            ))?,
+            Command::Playback { index } => {
+                ensure!(
+                    !self.busy && !self.pending && !self.consent.waiting(),
+                    "请先处理当前任务"
+                );
+                self.start(Source::Playback(
+                    self.files
+                        .get(index)
+                        .context("仅允许试听已指定的录音")?
+                        .clone(),
+                ))?;
+            }
+            Command::File { index } => {
+                timing::mark("playback_requested");
+                self.start(Source::File(
+                    self.files.get(index).context("音频文件不可用")?.clone(),
+                ))?;
+            }
             Command::Call { device } => {
                 let pid = self.agent_target()?;
                 self.start(Source::Live(self.agent.clone(), pid, device))?;
@@ -401,9 +679,16 @@ impl App {
                 self.show(json!({"op":"user","text":text}));
                 self.start(Source::Text(self.agent.clone(), pid, text))?;
             }
-            Command::Hangup => self.stop_voice(Mode::Hangup),
+            Command::Hangup => {
+                self.clear_draft();
+                if matches!(self.voice_kind, "rtc" | "ptt" | "mic" | "sample") {
+                    self.stop_voice(Mode::Hangup)
+                }
+            }
             Command::Mute { muted } => {
-                if let Some(v) = &self.voice {
+                if matches!(self.voice_kind, "mic" | "rtc" | "ptt")
+                    && let Some(v) = &self.voice
+                {
                     v.signal(if muted { Mode::Mute } else { Mode::Listen })
                 }
             }
@@ -413,14 +698,19 @@ impl App {
                 self.show(json!({"op":"output","muted":muted}));
             }
             Command::Interrupt => {
-                if let Some(v) = &self.voice {
-                    v.signal(Mode::Interrupt)
+                if self.voice_kind == "rtc"
+                    && let Some(v) = &self.voice
+                {
+                    v.signal(Mode::Quiet)
+                }
+                if self.voice_kind == "sample" {
+                    self.stop_voice(Mode::Hangup)
                 }
             }
         }
         Ok(())
     }
-    fn update(&mut self, lane: Lane, value: Value) -> Result<()> {
+    fn update(&mut self, lane: Lane, mut value: Value) -> Result<()> {
         let op = value["op"].as_str().unwrap_or_default();
         if matches!(op, "released" | "ended") {
             self.workers = self.workers.saturating_sub(1);
@@ -460,6 +750,16 @@ impl App {
                 self.reset();
             }
             "result" => {
+                self.executing = false;
+                self.pending = value["pending"] == true;
+                if value["pending"] == true {
+                    self.review_id += 1;
+                    value["review_id"] = json!(self.review_id);
+                    timing::mark("preview_ready")
+                }
+                if value["verified"] == true {
+                    timing::mark("readback_verified")
+                }
                 self.restore_panel();
                 self.busy = false;
                 self.clear();
@@ -473,14 +773,31 @@ impl App {
                 }
             }
             "ended" => {
+                self.cut_early = false;
+                self.voice_kind = "";
                 self.voice = None;
                 self.remote = false;
             }
+            "partial" => {
+                if !self.cut_early
+                    && (self.busy || self.pending || self.consent.waiting())
+                    && value["text"].as_str().is_some_and(interruption::early)
+                {
+                    self.cut_early = true;
+                    self.withdraw(true, true);
+                }
+            }
             "final" => {
-                return self.submit(
-                    value["text"].as_str().unwrap_or_default(),
-                    value["file"] == true,
-                );
+                timing::mark("asr_final");
+                let text = value["text"].as_str().unwrap_or_default();
+                if self.consent.waiting()
+                    && value["file"] != true
+                    && interruption::parse(text).is_none()
+                    && !matches!(intent::parse(text), Some(Intent::Stop | Intent::Cancel))
+                {
+                    return Ok(());
+                }
+                return self.submit(text, value["file"] == true);
             }
             _ => (),
         }
@@ -498,7 +815,7 @@ fn place_on_screen(panel: &Window, initial: bool) {
         let max_y = pos.y + size.height.saturating_sub(panel_size.height + 96) as i32;
         let mut origin = panel.outer_position().unwrap_or(pos);
         if initial {
-            origin = PhysicalPosition::new(max_x, pos.y + 64)
+            origin = PhysicalPosition::new(max_x, max_y)
         }
         origin.x = origin.x.clamp(pos.x, max_x);
         origin.y = origin.y.clamp(pos.y, max_y);
@@ -521,7 +838,25 @@ fn smoke(args: &[String]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let only = if args.first().is_some_and(|arg| arg == "--target") {
+        ensure!(args.len() >= 3, "--target PID WINDOW_ID");
+        let pid = args[1].parse::<u32>()?;
+        let hwnd = args[2].parse::<u64>()?;
+        ensure!(pid != 0 && hwnd != 0, "无效的应用绑定");
+        args.drain(0..3);
+        Some((pid, hwnd))
+    } else {
+        None
+    };
+    ensure!(
+        args.is_empty()
+            || matches!(
+                args[0].as_str(),
+                "--target" | "--desktop" | "--voice-files" | "--check-bundle" | "--self-test"
+            ),
+        "无效的启动参数"
+    );
     if args.as_slice() == ["--check-bundle"] {
         cua::verify_bundle()?;
         recognizer::Recognizer::load(&recognizer::model_dir())?;
@@ -540,6 +875,7 @@ fn main() -> Result<()> {
             args.len() > 1,
             "--voice-files requires at least one WAV file"
         );
+        timing::enable_for_fixture()?;
         args[1..].iter().take(20).map(PathBuf::from).collect()
     } else {
         Vec::new()
@@ -571,7 +907,7 @@ fn main() -> Result<()> {
     }
     let prior = proxy.clone();
     runtime.spawn(async move {
-        if let Ok(items) = cua::windows().await {
+        if let Ok(items) = cua::matching_windows(only).await {
             let target = items
                 .iter()
                 .find(|w| w.is_foreground)
@@ -580,14 +916,17 @@ fn main() -> Result<()> {
         }
     });
     let hot = proxy.clone();
-    let shortcuts = platform::shortcuts(move |stop| {
-        let _ = hot.send_event(EventMsg::Shortcut(stop));
+    let shortcuts = hotkeys::Hotkeys::setup(move |id, pressed| {
+        let _ = hot.send_event(EventMsg::Shortcut(id, pressed));
     });
     let panel = WindowBuilder::new().with_title("DCC Buddy · Voice");
     #[cfg(windows)]
     let panel = {
         let icon = Icon::from_resource(1, None).ok();
-        panel.with_window_icon(icon.clone()).with_taskbar_icon(icon)
+        panel
+            .with_no_redirection_bitmap(true)
+            .with_window_icon(icon.clone())
+            .with_taskbar_icon(icon)
     };
     let panel = panel
         .with_decorations(false)
@@ -595,7 +934,7 @@ fn main() -> Result<()> {
         .with_transparent(true)
         .with_always_on_top(true)
         .with_resizable(false)
-        .with_inner_size(LogicalSize::new(WIDTH, SMALL))
+        .with_inner_size(LogicalSize::new(WIDTH, OPEN))
         .build(&event_loop)?;
     place_on_screen(&panel, true);
     let guide = WindowBuilder::new();
@@ -612,6 +951,7 @@ fn main() -> Result<()> {
     platform::configure_overlay(&guide);
     let ipc = proxy.clone();
     let html = include_str!("../assets/hud.html")
+        .replace("__BUDDY__", include_str!("../assets/buddy.js"))
         .replace("__STYLES__", include_str!("../assets/island.css"))
         .replace("__SELECTOR__", include_str!("../assets/selector.js"))
         .replace("__TOKENS__", TOKENS)
@@ -642,7 +982,7 @@ fn main() -> Result<()> {
         .with_transparent(true)
         .with_devtools(false)
         .build(&guide)?;
-    panel.set_visible(true);
+    platform::show_without_activation(&panel);
     let mut agent = live_call::Conversation::default();
     let start_listening = desktop.as_ref().is_some_and(|d| d.listen);
     agent.choose(
@@ -660,13 +1000,14 @@ fn main() -> Result<()> {
         guide,
         queued: None,
         prior: None,
+        only,
         scope: None,
         planning: None,
         plan_epoch: 0,
         start_listening,
         hidden_for_input: false,
         output_muted: Default::default(),
-        intelligent: agent.host.desktop.is_some(),
+        consent: consent::Gate::new(host::local_only()),
         target: None,
         session: None,
         voice: None,
@@ -679,6 +1020,13 @@ fn main() -> Result<()> {
         files,
         hide: None,
         shortcuts,
+        voice_kind: "",
+        device: String::new(),
+        pending: false,
+        review_id: 0,
+        executing: false,
+        cut_early: false,
+        limit_from_host: only.is_some(),
         closing: None,
         workers: 0,
     };
@@ -688,6 +1036,7 @@ fn main() -> Result<()> {
             Event::UserEvent(EventMsg::Update(lane, value)) => app.update(lane, value),
             Event::UserEvent(EventMsg::Decision(id, d)) => app.dispatch(id, d),
             Event::UserEvent(EventMsg::Reopen(context)) if app.closing.is_none() => {
+                app.clear_draft();
                 app.panel.set_minimized(false);
                 app.panel.set_visible(true);
                 app.panel.set_focus();
@@ -721,15 +1070,8 @@ fn main() -> Result<()> {
                 }
                 Ok(())
             }
-            Event::UserEvent(EventMsg::Shortcut(stop)) if app.closing.is_none() => {
-                if stop {
-                    app.reset()
-                } else {
-                    app.panel.set_minimized(false);
-                    app.panel.set_visible(true);
-                    app.panel.set_focus();
-                }
-                Ok(())
+            Event::UserEvent(EventMsg::Shortcut(id, pressed)) if app.closing.is_none() => {
+                app.hotkey(id, pressed)
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -743,13 +1085,20 @@ fn main() -> Result<()> {
         if app.hide.is_some_and(|t| Instant::now() >= t) {
             app.clear()
         }
+        if app
+            .consent
+            .expires()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            app.clear_draft()
+        }
         *flow = if let Some(deadline) = app.closing {
             if app.workers == 0 || Instant::now() >= deadline {
                 ControlFlow::Exit
             } else {
                 ControlFlow::WaitUntil(deadline)
             }
-        } else if let Some(t) = app.hide {
+        } else if let Some(t) = app.hide.into_iter().chain(app.consent.expires()).min() {
             ControlFlow::WaitUntil(t)
         } else {
             ControlFlow::Wait

@@ -17,6 +17,7 @@ pub enum Action {
     Batch(Vec<Action>),
     Click(String),
     Toggle(String),
+    Check(String, bool),
     Fill(String, String),
     Type(String),
     Keys(Vec<String>),
@@ -35,7 +36,7 @@ impl Action {
         match self {
             Self::Batch(_) => "batch",
             Self::Click(_) => "click",
-            Self::Toggle(_) => "toggle",
+            Self::Toggle(_) | Self::Check(..) => "toggle",
             Self::Fill(..) => "set_text",
             Self::Type(_) => "type",
             Self::Document(_) => "document",
@@ -54,7 +55,7 @@ impl Action {
     }
     pub fn label(&self) -> Option<&str> {
         match self {
-            Self::Click(s) | Self::Toggle(s) | Self::Fill(s, _) => Some(s),
+            Self::Click(s) | Self::Toggle(s) | Self::Check(s, _) | Self::Fill(s, _) => Some(s),
             _ => None,
         }
     }
@@ -323,6 +324,12 @@ fn single(raw: &str) -> Option<Intent> {
     }
     if let Some(s) = tail(cmd, &["切换", "勾选切换", "toggle "]) {
         return Some(Act(Action::Toggle(s)));
+    }
+    if let Some(s) = tail(cmd, &["勾选", "选中复选框", "check "]) {
+        return Some(Act(Action::Check(s, true)));
+    }
+    if let Some(s) = tail(cmd, &["取消勾选", "取消选中", "uncheck "]) {
+        return Some(Act(Action::Check(s, false)));
     }
     if let Some(s) = tail(cmd, &["放大网格", "放大", "zoom "]) {
         return Some(Zoom(cell(&s)?));

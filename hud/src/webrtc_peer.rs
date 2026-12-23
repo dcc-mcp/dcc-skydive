@@ -46,12 +46,21 @@ struct Events {
 }
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Events {
+    #[cfg(test)]
+    async fn on_ice_connection_state_change(
+        &self,
+        state: webrtc::peer_connection::RTCIceConnectionState,
+    ) {
+        eprintln!("ICE {state:?}");
+    }
     async fn on_ice_gathering_state_change(&self, status: RTCIceGatheringState) {
         if status == RTCIceGatheringState::Complete {
             self.done.notify_one()
         }
     }
     async fn on_connection_state_change(&self, state: State) {
+        #[cfg(test)]
+        eprintln!("WebRTC {state:?}");
         self.state.send_replace(state);
     }
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
@@ -251,6 +260,10 @@ impl Peer {
                     selected += usize::from(pair.nominated);
                 }
             }
+            ensure!(
+                pairs > 0,
+                "RTC 未接通，未选中可用音频路径。仍可使用本地语音。"
+            );
             anyhow::bail!(
                 "RTC 未接通 · {pairs} 条候选路径，{sent} 次检查，{replies} 次应答，选中 {selected} 条。仍可使用本地语音。"
             )

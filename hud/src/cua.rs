@@ -163,15 +163,29 @@ fn command() -> Result<Command> {
     Ok(cmd)
 }
 pub async fn windows() -> Result<Vec<Target>> {
-    let out = timeout(
-        Duration::from_secs(12),
-        command()?.args(["list", "--on-screen"]).output(),
-    )
-    .await??;
+    matching_windows(None).await
+}
+
+pub type Binding = (u32, u64);
+
+pub async fn matching_windows(exact: Option<Binding>) -> Result<Vec<Target>> {
+    let mut list = command()?;
+    list.args(["list", "--on-screen"]);
+    if let Some((pid, window)) = exact {
+        ensure!(pid > 0 && window > 0, "无效的应用绑定");
+        list.args([
+            "--pid",
+            &pid.to_string(),
+            "--window-id",
+            &window.to_string(),
+        ]);
+    }
+    let out = timeout(Duration::from_secs(12), list.output()).await??;
     ensure!(out.status.success(), "无法列出窗口，请检查 DCC-CUA");
     let mut items: Vec<Target> = serde_json::from_slice(&out.stdout)?;
     items.retain(|t| {
-        t.pid != std::process::id()
+        exact.is_none_or(|binding| binding == (t.pid, t.window_id))
+            && t.pid != std::process::id()
             && t.window_id != 0
             && t.pid != 0
             && !t.title.trim().is_empty()
@@ -185,6 +199,10 @@ pub async fn windows() -> Result<Vec<Target>> {
                     | "WorkerW"
             )
     });
+    ensure!(
+        exact.is_none() || items.len() == 1,
+        "授权窗口已关闭或不可见，本次指令不会转到其他窗口"
+    );
     Ok(items)
 }
 

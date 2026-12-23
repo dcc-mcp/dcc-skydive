@@ -47,6 +47,7 @@ impl Session {
                     return;
                 }
             };
+            crate::timing::mark("lease_bound");
             if !rx.is_closed() {
                 if scope != Scope::Guide {
                     local.lock().unwrap().enter_control()
@@ -305,7 +306,9 @@ fn preview(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
                 e["value_pattern_available"] == true && e["value"].is_string(),
                 "此字段不支持可靠的内容回读"
             ),
-            Action::Toggle(_) => ensure!(e["checked"].is_boolean(), "此控件不支持勾选回读"),
+            Action::Toggle(_) | Action::Check(..) => {
+                ensure!(e["checked"].is_boolean(), "此控件不支持勾选回读")
+            }
             Action::Click(_) => {
                 ensure!(e["invoke_pattern_available"] == true, "控件不支持后台点击")
             }
@@ -397,8 +400,16 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
     Ok(body)
 }
 
+fn satisfied(action: &Action, tree: &Value) -> Result<bool> {
+    Ok(match action {
+        Action::Fill(name, desired) => pick(tree, name)?["value"] == *desired,
+        Action::Check(name, desired) => pick(tree, name)?["checked"] == *desired,
+        _ => false,
+    })
+}
+
 fn verify(action: &Action, before: &Value, after: &Value) -> Result<(bool, String)> {
-    if let Action::Fill(name, _) | Action::Toggle(name) = action {
+    if let Action::Fill(name, _) | Action::Toggle(name) | Action::Check(name, _) = action {
         let a = pick(before, name)?;
         let b = pick(after, name)?;
         ensure!(
@@ -407,6 +418,7 @@ fn verify(action: &Action, before: &Value, after: &Value) -> Result<(bool, Strin
         );
         let valid = match action {
             Action::Fill(_, expected) => b["value"] == *expected,
+            Action::Check(_, expected) => b["checked"] == *expected,
             Action::Toggle(_) => b["checked"].is_boolean() && b["checked"] != a["checked"],
             _ => false,
         };
@@ -554,10 +566,16 @@ impl Machine {
             if let Action::Batch(ref steps) = plan.action {
                 return self.batch(lease, steps, &plan.before, s, obs).await;
             }
+            if satisfied(&plan.action, &s)? {
+                return Ok(
+                    json!({"verified":true,"message":"已回读确认，当前状态已符合要求，未重复操作"}),
+                );
+            }
             let body = params(&plan.action, &s, self.grid)?;
             self.grid = None;
             ensure!(self.gate.lock().unwrap().admit(obs), "已停止，操作未发送");
             let start = Instant::now();
+            crate::timing::mark("dispatch_requested");
             let receipt = lease
                 .call("execute_action", body)
                 .await
@@ -658,8 +676,16 @@ impl Machine {
                 "第 {} 步前控件已变化，后续步骤已取消",
                 i + 1
             );
+            if satisfied(step, &tree)? {
+                results.push(format!(
+                    "已回读确认 · {} 已符合要求，未重复操作",
+                    step.label().unwrap_or_default()
+                ));
+                continue;
+            }
             let body = params(step, &tree, None)?;
             ensure!(self.gate.lock().unwrap().admit(obs), "已停止");
+            crate::timing::mark("dispatch_requested");
             let response = host
                 .call("execute_action", body)
                 .await
@@ -669,8 +695,12 @@ impl Machine {
                 "第 {} 步结果不明，已停止",
                 i + 1
             );
+            crate::timing::mark("dispatch_ack");
             let (after, next) = self.observe(host).await?;
             let (ok, message) = verify(step, &tree, &after)?;
+            if ok {
+                crate::timing::mark("step_verified")
+            }
             results.push(message);
             if !ok {
                 return Ok(
@@ -678,6 +708,16 @@ impl Machine {
                 );
             }
             (tree, obs) = (after, next);
+        }
+        // A later control can reset an earlier edit. Verify the entire requested
+        // state once more in the last independent observation.
+        for step in steps {
+            if matches!(step, Action::Fill(..) | Action::Check(..)) {
+                ensure!(
+                    satisfied(step, &tree)?,
+                    "最终状态有变化，未验证全部步骤，请核对窗口"
+                );
+            }
         }
         Ok(
             json!({"message":results.join(" / "),"verified":true,"batch_ms":started.elapsed().as_millis()}),
@@ -688,6 +728,16 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_check_never_inverts_an_already_enabled_control() {
+        let tree = |checked| json!({"root":{"accessibility_available":true,"elements":[{"role":"CheckBox","name":"网格","checked":checked,"enabled":true,"offscreen":false,"is_password":false,"element_identity":"control"}]}});
+        let step = Action::Check("网格".into(), true);
+        assert!(satisfied(&step, &tree(true)).unwrap());
+        assert!(!satisfied(&step, &tree(false)).unwrap());
+        assert!(!satisfied(&Action::Toggle("网格".into()), &tree(true)).unwrap());
+        assert!(verify(&step, &tree(false), &tree(true)).unwrap().0);
+        assert!(!verify(&step, &tree(true), &tree(false)).unwrap().0);
+    }
     #[test]
     fn pointer_uses_observation_pixels() {
         let s = json!({"coordinate_space":{"width":900,"height":450,"dpi_scale":2.0}});
