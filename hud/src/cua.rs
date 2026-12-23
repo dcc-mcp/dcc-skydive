@@ -1,0 +1,396 @@
+//! DCC-CUA terminal_task transport. One child and one connection per exact lease.
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdout, Command},
+    time::timeout,
+};
+
+pub const VERSION: &str = "1.35.0";
+const CUA_SHA: &str = match option_env!("DCC_BUDDY_CUA_SHA256") {
+    Some(built) => built,
+    None => "84e54915170333ab2cfbf7eb01d88ff952f65679aeb0bf4908d39a75eefd6d56",
+};
+const BINARIES: [(&str, &str); 3] = [
+    ("dcc-cua.exe", CUA_SHA),
+    (
+        "dcc-cua-uia.exe",
+        "a7c838d569275c6c3600d635af9e0d11af33183514eaa06c6ad5985cb846ed72",
+    ),
+    (
+        "dcc_cua_sdk.dll",
+        "26e2aba04256445a8ca1acb06912b890c7e61d881576a5f6e7aeb443b7722fb0",
+    ),
+];
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Target {
+    pub pid: u32,
+    pub window_id: u64,
+    pub title: String,
+    pub app_name: String,
+    pub class_name: String,
+    #[serde(default)]
+    pub is_foreground: bool,
+    #[serde(default)]
+    pub minimized: bool,
+}
+
+impl Target {
+    pub fn matches(&self, obj: &Value) -> bool {
+        self.pid != 0
+            && self.window_id != 0
+            && obj["process_id"] == self.pid
+            && obj["window_handle"] == self.window_id
+    }
+}
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    Guide,
+    Controls,
+    Pointer,
+    Document,
+}
+impl Scope {
+    pub fn actions(self) -> Value {
+        let (names, kind, tier): (&[&str], _, _) = match self {
+            Self::Guide | Self::Document => return json!([]),
+            Self::Controls => (&["click", "toggle", "set_text"], "semantic", "task_grant"),
+            Self::Pointer => (
+                &[
+                    "click",
+                    "right_click",
+                    "double_click",
+                    "drag",
+                    "scroll",
+                    "keypress",
+                    "keyboard_shortcut",
+                    "key_sequence",
+                    "type",
+                ],
+                "raw_input",
+                "raw_input",
+            ),
+        };
+        Value::Array(names.iter().map(|a|json!({"action":a,"input_kind":kind,"authorization_category":tier,"secret_input":false})).collect())
+    }
+}
+
+pub fn verify_bundle() -> Result<PathBuf> {
+    let dir = std::env::current_exe()?.with_file_name("cua");
+    for (name, sha) in BINARIES {
+        let data = std::fs::read(dir.join(name))
+            .with_context(|| format!("缺少 {name}，请完整解压发行包"))?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&data)) == sha,
+            "DCC-CUA 文件校验失败，请重新安装"
+        );
+    }
+    Ok(dir.join("dcc-cua.exe"))
+}
+pub fn verified_exe(name: &str, hash: &str) -> Result<PathBuf> {
+    let path = std::env::current_exe()?.with_file_name(name);
+    ensure!(
+        format!("{:x}", Sha256::digest(std::fs::read(&path)?)) == hash,
+        "{name} 文件校验失败"
+    );
+    Ok(path)
+}
+fn command() -> Result<Command> {
+    let mut cmd = Command::new(verify_bundle()?);
+    cmd.kill_on_drop(true)
+        .env_remove("CUEMESH_TOKEN")
+        .env("DCC_CUA_NO_UPDATE_CHECK", "1")
+        .creation_flags(0x08000000)
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+pub async fn windows() -> Result<Vec<Target>> {
+    let out = timeout(
+        Duration::from_secs(12),
+        command()?.args(["list", "--on-screen"]).output(),
+    )
+    .await??;
+    ensure!(out.status.success(), "无法列出窗口，请检查 DCC-CUA");
+    let mut items: Vec<Target> = serde_json::from_slice(&out.stdout)?;
+    items.retain(|t| {
+        t.pid != std::process::id()
+            && t.window_id != 0
+            && t.pid != 0
+            && !t.title.trim().is_empty()
+            && !t.minimized
+            && !matches!(
+                t.class_name.as_str(),
+                "ConsoleWindowClass"
+                    | "Tao Thread Event Target"
+                    | "Shell_TrayWnd"
+                    | "Progman"
+                    | "WorkerW"
+            )
+    });
+    Ok(items)
+}
+
+pub async fn apps() -> Result<Vec<Value>> {
+    let out = timeout(Duration::from_secs(15), command()?.arg("apps").output()).await??;
+    ensure!(out.status.success(), "无法读取开始菜单");
+    let data: Value = serde_json::from_slice(&out.stdout)?;
+    Ok(data["apps"].as_array().context("应用目录不可用")?.clone())
+}
+
+pub async fn activate(target: &Target) -> Result<()> {
+    let out = timeout(
+        Duration::from_secs(8),
+        command()?
+            .args([
+                "activate",
+                "--pid",
+                &target.pid.to_string(),
+                "--window-id",
+                &target.window_id.to_string(),
+            ])
+            .output(),
+    )
+    .await??;
+    ensure!(
+        out.status.success()
+            && windows()
+                .await?
+                .iter()
+                .any(|w| w.pid == target.pid && w.window_id == target.window_id && w.is_foreground),
+        "未能切换到目标，请在前台确认"
+    );
+    Ok(())
+}
+
+pub async fn launch(item: &Value) -> Result<()> {
+    let path = item["launch_path"].as_str().context("缺少启动项")?;
+    let (option, argument) = if let Some(id) = path.strip_prefix("shell:appsFolder\\") {
+        ensure!(
+            item["kind"] == "uwp" && !id.contains(['\\', '/', ' ']),
+            "此启动项不受支持"
+        );
+        ("--aumid", id)
+    } else {
+        let file = std::path::Path::new(path);
+        ensure!(
+            file.is_absolute()
+                && file.is_file()
+                && file
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+            "需要已安装的应用"
+        );
+        ("--path", path)
+    };
+    let out = timeout(
+        Duration::from_secs(18),
+        command()?.args(["launch", option, argument]).output(),
+    )
+    .await??;
+    let reply: Value = serde_json::from_slice(&out.stdout)?;
+    let receipt = &reply["structuredContent"];
+    ensure!(
+        out.status.success() && receipt["pid"].as_u64().is_some_and(|p| p > 0),
+        "未收到可核实的启动回执，请检查应用，勿重复启动"
+    );
+    let pid = receipt["pid"].as_u64().unwrap();
+    let check = timeout(
+        Duration::from_secs(20),
+        command()?
+            .args([
+                "wait-window",
+                "--pid",
+                &pid.to_string(),
+                "--on-screen",
+                "--timeout-ms",
+                "16000",
+            ])
+            .output(),
+    )
+    .await??;
+    let windows: Value = serde_json::from_slice(&check.stdout)?;
+    ensure!(
+        windows["windows"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|w| w["pid"] == pid
+                && w["is_on_screen"] == true
+                && w["title"].as_str().is_some_and(|n| !n.is_empty()))),
+        "已提交启动，尚未确认主窗口，请勿重复启动"
+    );
+    Ok(())
+}
+
+pub struct Lease {
+    process: Child,
+    stdout: BufReader<ChildStdout>,
+    id: String,
+    pub target: Target,
+    serial: u64,
+}
+
+fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
+    ensure!(wire["id"] == serial, "DCC-CUA 回执序号不匹配");
+    let result = &wire["result"];
+    let v = if result["structuredContent"].is_object() {
+        result["structuredContent"].clone()
+    } else {
+        let text = result["content"]
+            .as_array()
+            .and_then(|a| a.iter().find_map(|i| i["text"].as_str()))
+            .context("DCC-CUA 未返回可验证的回执")?;
+        serde_json::from_str(text)?
+    };
+    if result["isError"] == true || v["ok"] == false || v["success"] == false {
+        let reason = v["error"]
+            .as_str()
+            .or_else(|| v["message"].as_str())
+            .unwrap_or("请求未获准");
+        bail!(
+            "DCC-CUA · {}",
+            reason
+                .split("; startup cleanup")
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(190)
+                .collect::<String>()
+        );
+    }
+    Ok(v)
+}
+
+impl Lease {
+    pub async fn start(target: Target, scope: Scope) -> Result<Self> {
+        let mut process = command()?
+            .arg("task-jsonl")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = BufReader::new(process.stdout.take().context("缺少 DCC-CUA 输出")?);
+        let mut lease = Self {
+            target,
+            process,
+            stdout,
+            id: String::new(),
+            serial: 0,
+        };
+        let pixel = scope == Scope::Pointer;
+        let mut methods = vec![
+            "get_window_state",
+            if pixel {
+                "snapshot"
+            } else {
+                "accessibility_snapshot"
+            },
+        ];
+        if scope == Scope::Document {
+            methods = vec!["get_window_state"];
+        } else if scope != Scope::Guide {
+            methods.push("execute_action")
+        }
+        if scope == Scope::Pointer {
+            methods.push("change_window_state")
+        }
+        let grant=lease.request("start_task",json!({
+            "application_label":"DCC Buddy","surface":"window","target_process_id":lease.target.pid,
+            "target_window_handle":lease.target.window_id,
+            "observation_mode":if pixel{"pixels_only"}else{"semantic"},
+            "allowed_methods":methods,"allowed_actions":scope.actions()
+        })).await?;
+        lease.id = grant["task_id"]
+            .as_str()
+            .context("未获得窗口授权")?
+            .to_owned();
+        if grant["ok"] != true
+            || grant["status"] != "started"
+            || grant["provider"] != "dcc-cua"
+            || grant["runtime_version"] != VERSION
+            || !lease.target.matches(&grant["target"])
+            || grant["target"]["window_title"] != lease.target.title
+            || lease.id.is_empty()
+        {
+            let _ = lease.stop().await;
+            bail!("窗口或运行时已变化，请刷新目标");
+        }
+        Ok(lease)
+    }
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let v = self
+            .request(
+                "dcc_cua_task_call",
+                json!({"task_id":self.id,"method":method,"params":params}),
+            )
+            .await?;
+        let proof = &v["task_context"];
+        ensure!(
+            proof["task_id"] == self.id
+                && proof["provider"] == "dcc-cua"
+                && proof["runtime_version"] == VERSION
+                && self.target.matches(&proof["target"]),
+            "窗口授权失效"
+        );
+        Ok(v)
+    }
+    async fn request(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        self.serial += 1;
+        let mut msg =
+            serde_json::to_vec(&json!({"id":self.serial,"name":name,"arguments":arguments}))?;
+        msg.push(b'\n');
+        let stdin = self.process.stdin.as_mut().context("DCC-CUA 连接已关闭")?;
+        let mut line = Vec::new();
+        timeout(Duration::from_secs(20), async {
+            stdin.write_all(&msg).await?;
+            stdin.flush().await?;
+            (&mut self.stdout)
+                .take(48 * 1024 * 1024)
+                .read_until(b'\n', &mut line)
+                .await
+        })
+        .await
+        .context("窗口响应超时，请先核对操作结果")??;
+        ensure!(line.last() == Some(&b'\n'), "DCC-CUA 回执不完整");
+        unwrap_result(&serde_json::from_slice(&line)?, self.serial)
+    }
+    pub async fn stop(&mut self) -> Result<()> {
+        let v = self
+            .request("stop_task", json!({"task_id":self.id}))
+            .await?;
+        self.process.stdin.take();
+        let _ = timeout(Duration::from_secs(2), self.process.wait()).await;
+        ensure!(
+            v["cleanup"]["success"] == true
+                && v["cleanup"]["active"] == false
+                && v["cleanup"]["cleanup_pending"] == false,
+            "未确认窗口授权已释放"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_cross_target_or_stale_wire() {
+        let t = Target {
+            pid: 1,
+            window_id: 10,
+            title: "".into(),
+            app_name: "".into(),
+            class_name: "".into(),
+            is_foreground: false,
+            minimized: false,
+        };
+        assert!(!t.matches(&json!({"process_id":2,"window_handle":10})));
+        assert!(!t.matches(&json!({"process_id":1,"window_handle":11})));
+        let r = json!({"id":4,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}});
+        assert!(unwrap_result(&r, 4).is_ok());
+        assert!(unwrap_result(&r, 3).is_err());
+        assert_eq!(Scope::Guide.actions(), json!([]));
+    }
+}

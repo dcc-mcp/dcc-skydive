@@ -1,178 +1,20 @@
 <!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>Skydive Overlay</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body {
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background: transparent;
-    pointer-events: none;
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+<html data-dcc-theme="dark"><meta charset="utf-8"><style>
+__TOKENS__
+*{box-sizing:border-box;pointer-events:none}
+body{margin:0;height:100vh;display:grid;grid-template:repeat(9,1fr)/repeat(9,1fr);border:3px solid var(--dcc-action);border-radius:8px;background:rgba(22,185,230,.07);overflow:hidden}
+body.grid{border:none;border-radius:0}
+div{border:1px solid #57d4f38a;display:grid;place-items:center}
+b{font:600 13px "Segoe UI";background:var(--dcc-canvas);color:var(--dcc-text);border-radius:4px;padding:1px 6px}
+</style><body><script>
+function hint(grid){
+  document.body.replaceChildren()
+  document.body.classList.toggle("grid",grid)
+  if(grid)for(let i=1;i<=81;i++){
+    const cell=document.createElement("div"),number=document.createElement("b")
+    number.textContent=i
+    cell.append(number)
+    document.body.append(cell)
   }
-
-  #layer { position: relative; width: 100%; height: 100%; }
-
-  .scope-frame {
-    position: absolute;
-    inset: 4px;
-    border: 1px solid rgba(101, 214, 239, 0.28);
-    pointer-events: none;
-  }
-  .scope-frame::before, .scope-frame::after {
-    content: "";
-    position: absolute;
-    width: 22px;
-    height: 22px;
-    border: 2px solid var(--cyan);
-    border-right: 0;
-    border-bottom: 0;
-    top: 4px;
-    left: 4px;
-  }
-  .scope-frame::after {
-    top: auto; left: auto; right: 4px; bottom: 4px;
-    transform: rotate(180deg);
-  }
-  .scope-label {
-    position: absolute;
-    left: 12px;
-    bottom: 8px;
-    padding: 3px 8px;
-    border-radius: 5px;
-    background: rgba(8, 16, 26, 0.86);
-    border: 1px solid rgba(101, 214, 239, 0.45);
-    font: 10px Consolas, monospace;
-    letter-spacing: 0.06em;
-    color: #9be8f8;
-  }
-
-  .callout {
-    position: absolute;
-    border-radius: 10px;
-    border: 2px dashed rgba(101, 214, 239, 0.92);
-    box-shadow: 0 0 0 1px rgba(12, 74, 110, 0.64), 0 0 22px rgba(101, 214, 239, 0.38), inset 0 0 16px rgba(101, 214, 239, 0.12);
-    background: rgba(101, 214, 239, 0.05);
-  }
-  .callout.semantic {
-    border-style: solid;
-    border-color: rgba(231, 196, 124, 0.95);
-    box-shadow: 0 0 0 1px rgba(120, 86, 30, 0.7), 0 0 26px rgba(231, 196, 124, 0.45), inset 0 0 18px rgba(231, 196, 124, 0.14);
-  }
-  .callout.observed {
-    border-style: solid;
-    border-color: rgba(157, 244, 255, 0.95);
-    box-shadow: 0 0 0 1px rgba(12, 74, 110, 0.72), 0 0 30px rgba(101, 214, 239, 0.58), inset 0 0 20px rgba(101, 214, 239, 0.16);
-  }
-  body.motion-on .callout { animation: callout-pulse 2.0s ease-in-out infinite; }
-  @keyframes callout-pulse {
-    0%, 100% { opacity: 0.88; }
-    50% { opacity: 1; }
-  }
-
-  .tag {
-    position: absolute;
-    bottom: calc(100% + 10px);
-    left: 0;
-    min-width: 180px;
-    max-width: 290px;
-    padding: 8px 11px;
-    border-radius: 10px;
-    background: rgba(8, 14, 24, 0.94);
-    border: 1px solid rgba(125, 211, 252, 0.48);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.52);
-    color: #f8fafc;
-  }
-  .tag-bottom { bottom: auto; top: calc(100% + 10px); }
-  .tag-right { left: auto; right: 0; }
-  .tag-label { font-size: 12px; font-weight: 600; color: #7dd3fc; display: flex; align-items: center; gap: 6px; }
-  .tag-dot { width: 7px; height: 7px; border-radius: 50%; background: #34d399; box-shadow: 0 0 8px #34d399; }
-  .tag-detail { margin-top: 2px; font-size: 10.5px; color: #cbd5e1; line-height: 1.35; }
-
-  .arrow-svg {
-    position: absolute;
-    width: 32px;
-    height: 32px;
-    left: -36px;
-    top: 50%;
-    transform: translateY(-50%);
-    filter: drop-shadow(0 0 8px rgba(101, 214, 239, 0.65));
-  }
-  .trail-svg {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    overflow: visible;
-    pointer-events: none;
-  }
-</style>
-</head>
-<body class="motion-on">
-<div id="layer"></div>
-<script>
-  window.__skydiveOverlay = function(callouts, reducedMotion) {
-    const prefersReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    document.body.classList.toggle("motion-on", !reducedMotion && !prefersReduced);
-    const layer = document.getElementById("layer");
-    layer.innerHTML = "";
-
-    if (!callouts || callouts.length === 0) return;
-
-    const scope = document.createElement("div");
-    scope.className = "scope-frame";
-    const scopeTag = document.createElement("div");
-    scopeTag.className = "scope-label";
-    scopeTag.textContent = "TARGET SCOPE · CLICK-THROUGH · GUIDE ONLY";
-    scope.appendChild(scopeTag);
-    layer.appendChild(scope);
-
-    for (const c of callouts) {
-      const box = document.createElement("div");
-      const channel = c.trace_kind || "planned";
-      box.className = `callout ${channel}`;
-      box.style.left = `${(c.rel_x * 100).toFixed(2)}%`;
-      box.style.top = `${(c.rel_y * 100).toFixed(2)}%`;
-      box.style.width = `${(c.rel_w * 100).toFixed(2)}%`;
-      box.style.height = `${(c.rel_h * 100).toFixed(2)}%`;
-
-      if (Array.isArray(c.trail) && c.trail.length > 0) {
-        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        svg.setAttribute("class", "trail-svg");
-        const pts = c.trail.map(p => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(" ");
-        svg.innerHTML = `<polyline points="${pts}" fill="none" stroke="#9df4ff" stroke-width="0.4" vector-effect="non-scaling-stroke" stroke-linecap="round"/>`;
-        box.appendChild(svg);
-      }
-
-      const arrow = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-      arrow.setAttribute("class", "arrow-svg");
-      arrow.setAttribute("viewBox", "0 0 36 36");
-      arrow.innerHTML = `<path d="M4 18 H26 M19 11 L27 18 L19 25" stroke="#9df4ff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`;
-      box.appendChild(arrow);
-
-      const tag = document.createElement("div");
-      const placeBottom = c.rel_y < 0.24;
-      const placeRight = c.rel_x + c.rel_w > 0.78;
-      tag.className = `tag${placeBottom ? " tag-bottom" : ""}${placeRight ? " tag-right" : ""}`;
-
-      const lbl = document.createElement("div");
-      lbl.className = "tag-label";
-      const dot = document.createElement("span");
-      dot.className = "tag-dot";
-      lbl.append(dot, document.createTextNode(`${c.label} · ${channel.toUpperCase()}`));
-
-      const dtl = document.createElement("div");
-      dtl.className = "tag-detail";
-      dtl.textContent = c.detail;
-
-      tag.append(lbl, dtl);
-      box.appendChild(tag);
-      layer.appendChild(box);
-    }
-  };
-</script>
-</body>
-</html>
+}
+</script></body></html>

@@ -115,12 +115,33 @@ pub struct Handshake {
 }
 
 impl Client {
+    pub fn is_loopback(&self) -> bool {
+        match self.base.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        }
+    }
+
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self, Error> {
         let token = token.into();
         if token.trim().is_empty() {
             return Err(Error::MissingToken);
         }
-        let base = normalize_endpoint(&base_url.into())?;
+        Self::build(base_url.into(), token)
+    }
+
+    /// Desktop's embedded service has a tokenless loopback-only mode. This is never
+    /// attempted on an authentication failure or when using a user-configured URL.
+    pub fn hosted_loopback(port: u16) -> Result<Self, Error> {
+        if port == 0 {
+            return Err(Error::InvalidEndpoint("invalid local port".into()));
+        }
+        Self::build(format!("http://127.0.0.1:{port}"), String::new())
+    }
+
+    fn build(base_url: String, token: String) -> Result<Self, Error> {
+        let base = normalize_endpoint(&base_url)?;
         let origin = base.origin();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -264,6 +285,84 @@ impl Client {
         })
     }
 
+    /// Stream bounded live event history on this client's authenticated origin.
+    pub async fn live_events(&self, call: &str, after: u64) -> Result<reqwest::Response, Error> {
+        let path = format!("/api/v1/live/sessions/{}/events", checked_id(call)?);
+        let mut req = self
+            .http
+            .get(self.base.join(&path).map_err(|_| Error::CrossOriginPath)?)
+            .query(&[("after", after)]);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        req.header("Accept", "text/event-stream")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| Error::Request {
+                method: "GET",
+                path,
+                detail: e.to_string(),
+            })
+    }
+
+    pub async fn negotiate(&self, body: Value) -> Result<Value, Error> {
+        let route = if body.get("dccTarget").is_some() {
+            "/api/v1/live/dcc-sessions"
+        } else {
+            "/api/v1/live/sessions"
+        };
+        self.request("POST", route, Some(body)).await
+    }
+
+    pub async fn end_call(&self, call: &str, interrupt: bool) -> Result<Value, Error> {
+        let path = format!("/api/v1/live/sessions/{}", checked_id(call)?);
+        if interrupt {
+            self.request("POST", &format!("{path}/interrupt"), None)
+                .await
+        } else {
+            self.request("DELETE", &path, None).await
+        }
+    }
+
+    pub async fn utterance(
+        &self,
+        call: &str,
+        text: &str,
+        utterance_id: &str,
+    ) -> Result<Value, Error> {
+        let path = format!("/api/v1/live/sessions/{}/utterances", checked_id(call)?);
+        self.request(
+            "POST",
+            &path,
+            Some(json!({"text":text,"utteranceId":utterance_id,"final":true})),
+        )
+        .await
+    }
+
+    pub async fn scoped_run(
+        &self,
+        session: &str,
+        content: &str,
+        context: Option<Value>,
+        mut options: Value,
+    ) -> Result<Value, Error> {
+        if !options.is_object() {
+            return Err(Error::InvalidEndpoint("invalid run options".into()));
+        }
+        options["permission_mode"] = json!("read-only");
+        let mut body = json!({"content":content,"options":options});
+        if let Some(context) = context {
+            body["context"] = context;
+        }
+        self.request(
+            "POST",
+            &session_path(checked_id(session)?, "/runs"),
+            Some(body),
+        )
+        .await
+    }
+
     async fn request(
         &self,
         method: &'static str,
@@ -283,10 +382,13 @@ impl Client {
         let mut req = match method {
             "GET" => self.http.get(url),
             "POST" => self.http.post(url),
+            "DELETE" => self.http.delete(url),
             _ => unreachable!("unsupported method"),
         }
-        .header("Authorization", format!("Bearer {}", self.token))
         .header("Accept", "application/json");
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
         if let Some(body) = body {
             req = req.json(&body);
         }
@@ -299,6 +401,9 @@ impl Client {
         if status.as_u16() == 401 {
             return Err(Error::Unauthorized);
         }
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(Value::Null);
+        }
         let raw = response.text().await.map_err(|err| Error::Request {
             method,
             path: path.into(),
@@ -308,7 +413,7 @@ impl Client {
             return Err(Error::Request {
                 method,
                 path: path.into(),
-                detail: format!("HTTP {status}: {raw}"),
+                detail: format!("HTTP {status}"),
             });
         }
         serde_json::from_str(&raw).map_err(|err| Error::InvalidResponse {
@@ -362,6 +467,19 @@ fn normalize_endpoint(raw: &str) -> Result<reqwest::Url, Error> {
         return Err(Error::InsecureEndpoint(url.origin().ascii_serialization()));
     }
     Ok(url)
+}
+
+pub fn checked_id(value: &str) -> Result<&str, Error> {
+    if value.is_empty()
+        || value.len() > 256
+        || matches!(value, "." | "..")
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(Error::CrossOriginPath);
+    }
+    Ok(value)
 }
 
 fn require_selector(value: &str) -> Result<&str, Error> {

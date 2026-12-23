@@ -1,6 +1,6 @@
-//! Independent Windows CLI bootstrap for the CueMesh-backed standalone client.
+//! Text commands and diagnostics for DCC Buddy.
 //!
-//! Text-only interim milestone: no microphone, screen capture, credential copy
+//! CLI mode uses no microphone, screen capture, credential copy
 //! or implicit Desktop dependency. All backend state lives in CueMesh.
 
 use std::io::{self, BufRead};
@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "dcc-skydive",
+    name = "dcc-buddy-cli",
     version,
-    about = "Standalone creative assistant bootstrap (text-only interim milestone)"
+    about = "DCC Buddy CueMesh text client"
 )]
 struct Cli {
     /// CueMesh v1 service URL.
@@ -25,7 +25,7 @@ struct Cli {
     token: Option<String>,
 
     /// Exact existing CueMesh conversation id to reopen.
-    #[arg(long, env = "DCC_SKYDIVE_SESSION")]
+    #[arg(long, env = "DCC_BUDDY_SESSION")]
     session: Option<String>,
 
     #[command(subcommand)]
@@ -104,16 +104,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match &cli.command {
         Command::Status => {
             let status = json!({
-                "client": "dcc-skydive",
+                "client": "dcc-buddy-cli",
                 "client_version": env!("CARGO_PKG_VERSION"),
-                "mode": "text-only-interim",
-                "voice": "unavailable",
+                "mode": "cli",
+                "voice": "dcc-buddy-voice.exe",
                 "capture": "disabled",
-                "readiness": "not_ready",
+
                 "capability_gaps": [
-                    "live microphone/voice WebRTC transport not implemented",
+                    "Use the Windows application for voice and WebRTC",
                     "screen or window capture is off until explicitly enabled",
-                    "DCC-CUA and DCC MCP execution are not wired in this bootstrap",
+                    "The CLI never issues desktop input",
                 ],
                 "cuemesh": match client.handshake().await {
                     Ok(handshake) => json!({
@@ -204,7 +204,7 @@ fn receipt(
         "agent_id": agent_id,
         "text": text,
         "run": run,
-        "voice": "unavailable",
+        "voice": "dcc-buddy-voice.exe",
         "capture": "disabled",
     })
 }
@@ -367,8 +367,9 @@ mod tests {
     fn help_hides_owner_token_from_env() {
         // SAFETY: this test runs in its own process binary; no other test reads CUEMESH_TOKEN.
         unsafe { std::env::set_var("CUEMESH_TOKEN", "help-leak-canary-token") };
-        let cli = Cli::try_parse_from(["dcc-skydive", "--url", "http://127.0.0.1:7474", "status"])
-            .unwrap();
+        let cli =
+            Cli::try_parse_from(["dcc-buddy-cli", "--url", "http://127.0.0.1:7474", "status"])
+                .unwrap();
         assert_eq!(cli.token.as_deref(), Some("help-leak-canary-token"));
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("help-leak-canary-token"));

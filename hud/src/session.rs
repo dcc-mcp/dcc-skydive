@@ -1,736 +1,541 @@
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+//! A worker owns the exact-window lease. No screen contents leave this module.
+use crate::{
+    Emit,
+    cua::{Lease, Scope, Target, VERSION},
+    intent::{Action, Intent, normalize},
+};
+use anyhow::{Context, Result, bail, ensure};
+use dcc_skydive::{Observation, SessionGate};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
 
-use dcc_skydive::{Mode, Observation, SessionGate};
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HudState {
-    Idle,
-    Listening,
-    Thinking,
-    Guiding,
-    Working,
-    AwaitingApproval,
-    Paused,
-    Stopped,
-    Warning,
-    Success,
+pub struct Session {
+    gate: Arc<Mutex<SessionGate>>,
+    tx: mpsc::Sender<(Intent, String)>,
 }
-
-impl HudState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "Idle",
-            Self::Listening => "Listening",
-            Self::Thinking => "Thinking",
-            Self::Guiding => "Guiding",
-            Self::Working => "Working",
-            Self::AwaitingApproval => "Awaiting approval",
-            Self::Paused => "Paused",
-            Self::Stopped => "Stopped",
-            Self::Warning => "Warning",
-            Self::Success => "Success",
-        }
-    }
-
-    /// Official Agent Buddy state asset for this HUD state.
-    pub fn buddy_asset(self) -> &'static str {
-        match self {
-            Self::Idle | Self::Listening | Self::Thinking | Self::Paused | Self::Stopped => {
-                "agent-buddy-classic-idle.png"
-            }
-            Self::Guiding | Self::AwaitingApproval => "agent-buddy-classic-look.png",
-            Self::Working => "agent-buddy-classic-work.png",
-            Self::Success => "agent-buddy-classic-happy.png",
-            Self::Warning => "agent-buddy-classic-warn.png",
-        }
-    }
-
-    pub fn buddy_caption(self) -> &'static str {
-        match self {
-            Self::Idle => "Ready. Type a request or choose a target.",
-            Self::Listening => "Capturing microphone; release to stop.",
-            Self::Thinking => "Reading the local request; no input sent.",
-            Self::Guiding => "Marked the target scope for you to review.",
-            Self::Working => "Authorized operation in progress.",
-            Self::AwaitingApproval => "Host approval required before any action.",
-            Self::Paused => "Paused. No new input is dispatched.",
-            Self::Stopped => "Stopped. Your control is back.",
-            Self::Warning => "Attention: target or capability needs review.",
-            Self::Success => "Verified receipt recorded.",
-        }
+pub struct Fence(Arc<Mutex<SessionGate>>, u64);
+impl Fence {
+    pub fn check(&self) -> Result<()> {
+        let gate = self.0.lock().unwrap();
+        ensure!(
+            gate.mode() == dcc_skydive::Mode::Control && gate.generation() == self.1,
+            "已停止，未发送后续操作"
+        );
+        Ok(())
     }
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TargetWindow {
-    pub hwnd: u64,
-    pub pid: u32,
-    pub title: String,
-    pub class_name: String,
-    /// `[left, top, width, height]` in virtual screen pixels.
-    pub rect: [i32; 4],
-    pub disposable: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CalloutKind {
-    Ring,
-    Arrow,
-    Badge,
-}
-
-/// Visual channel of a spatial annotation. Never treats a plan hint as an observed action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TraceKind {
-    /// Dashed planned hint; no input is dispatched.
-    Planned,
-    /// Semantic MCP target highlight; no simulated pointer or click.
-    Semantic,
-    /// Observed input trace from a real local pointer/click/key event.
-    Observed,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Callout {
-    pub id: u64,
-    pub target_hwnd: u64,
-    pub kind: CalloutKind,
-    pub trace_kind: TraceKind,
-    pub label: String,
-    pub detail: String,
-    /// Normalized `[0.0..=1.0]` coordinates relative to the target window rect.
-    pub rel_x: f32,
-    pub rel_y: f32,
-    pub rel_w: f32,
-    pub rel_h: f32,
-    /// Optional normalized pointer trail points for observed CUA input.
-    pub trail: Vec<[f32; 2]>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepStatus {
-    Active,
-    Done,
-    Stopped,
-    Waiting,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TraceStep {
-    pub id: u64,
-    pub label: String,
-    pub detail: String,
-    /// `mcp`, `cua`, `local`, or `agent` — the real route for this step.
-    pub route: String,
-    pub status: StepStatus,
-    pub receipt: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Capabilities {
-    pub sdk_status: String,
-    pub audio_capture: &'static str,
-    pub model_backend: String,
-    pub control_authority: &'static str,
-    pub overlay_click_through: bool,
-}
-
-impl Capabilities {
-    pub fn live_call(&mut self, origin: &str) {
-        self.sdk_status = "live_call_connected".to_string();
-        self.audio_capture = "available";
-        self.model_backend = origin.to_string();
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.gate.lock().unwrap().interrupt();
     }
 }
-
-impl Default for Capabilities {
-    fn default() -> Self {
-        Self {
-            sdk_status: "not_connected".to_string(),
-            audio_capture: "unavailable",
-            model_backend: "not_connected".to_string(),
-            control_authority: "disabled_without_grant",
-            overlay_click_through: cfg!(windows),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LogEntry {
-    pub timestamp_ms: u64,
-    pub kind: String,
-    pub message: String,
-    pub feedback_ms: Option<f64>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct SessionSnapshot {
-    pub state: HudState,
-    pub state_label: String,
-    pub buddy_asset: &'static str,
-    pub buddy_caption: &'static str,
-    pub gate_mode: String,
-    pub gate_generation: u64,
-    pub target: Option<TargetWindow>,
-    pub scope_visible: bool,
-    pub trace_visible: bool,
-    pub avatar_visible: bool,
-    pub callouts: Vec<Callout>,
-    pub steps: Vec<TraceStep>,
-    pub evidence: String,
-    pub caption: String,
-    pub last_prompt: Option<String>,
-    pub last_feedback_ms: Option<f64>,
-    pub reduced_motion: bool,
-    pub expanded: bool,
-    pub audio_level: f32,
-    pub capabilities: Capabilities,
-    pub logs: Vec<LogEntry>,
-}
-
-pub struct HudController {
-    gate: SessionGate,
-    state: HudState,
-    target: Option<TargetWindow>,
-    callouts: Vec<Callout>,
-    steps: Vec<TraceStep>,
-    evidence: String,
-    next_callout_id: u64,
-    next_step_id: u64,
-    next_sequence: u64,
-    caption: String,
-    last_prompt: Option<String>,
-    last_feedback_ms: Option<f64>,
-    reduced_motion: bool,
-    expanded: bool,
-    trace_visible: bool,
-    avatar_visible: bool,
-    capabilities: Capabilities,
-    audio_level: f32,
-    logs: Vec<LogEntry>,
-}
-
-impl Default for HudController {
-    fn default() -> Self {
-        Self {
-            gate: SessionGate::default(),
-            state: HudState::Idle,
-            target: None,
-            callouts: Vec::new(),
-            steps: Vec::new(),
-            evidence: "Dashed hints are planned guidance; no input is dispatched.".to_string(),
-            next_callout_id: 1,
-            next_step_id: 1,
-            next_sequence: 1,
-            caption: "Ready".to_string(),
-            last_prompt: None,
-            last_feedback_ms: None,
-            reduced_motion: false,
-            expanded: false,
-            trace_visible: false,
-            avatar_visible: true,
-            capabilities: Capabilities::default(),
-            audio_level: 0.0,
-            logs: Vec::new(),
-        }
-    }
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn gate_mode_label(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Guide => "guide",
-        Mode::Control => "control",
-        Mode::Paused => "paused",
-    }
-}
-
-impl HudController {
-    pub fn state(&self) -> HudState {
-        self.state
-    }
-
-    #[cfg(test)]
-    pub fn gate(&self) -> &SessionGate {
-        &self.gate
-    }
-
-    pub fn target(&self) -> Option<&TargetWindow> {
-        self.target.as_ref()
-    }
-
-    pub fn callouts(&self) -> &[Callout] {
-        &self.callouts
-    }
-
-    #[cfg(test)]
-    pub fn steps(&self) -> &[TraceStep] {
-        &self.steps
-    }
-
-    fn record_log(&mut self, kind: &str, message: String, feedback_ms: Option<f64>) {
-        self.logs.push(LogEntry {
-            timestamp_ms: now_unix_ms(),
-            kind: kind.to_string(),
-            message,
-            feedback_ms,
-        });
-        if self.logs.len() > 24 {
-            let excess = self.logs.len() - 24;
-            self.logs.drain(0..excess);
-        }
-    }
-
-    fn finish_timing(&mut self, started: Instant, kind: &str, message: String) {
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        self.last_feedback_ms = Some((elapsed_ms * 100.0).round() / 100.0);
-        self.record_log(kind, message, self.last_feedback_ms);
-    }
-
-    pub fn select_target(&mut self, target: TargetWindow) {
-        let started = Instant::now();
-        let changed = self
-            .target
-            .as_ref()
-            .is_some_and(|old| old.hwnd != target.hwnd);
-        if changed {
-            // Switching targets clears live annotations but keeps verified receipts.
-            self.clear_live_annotations();
-            self.gate.resume_guidance();
-            self.state = HudState::Idle;
-        } else if self.target.is_none() {
-            self.gate.resume_guidance();
-        }
-        let title = target.title.clone();
-        let hwnd = target.hwnd;
-        self.target = Some(target);
-        self.caption = format!("Target: {title}");
-        self.finish_timing(started, "target", format!("Locked target 0x{hwnd:X}"));
-    }
-
-    pub fn update_target_rect(&mut self, rect: [i32; 4]) -> bool {
-        if let Some(target) = self.target.as_mut()
-            && target.rect != rect
-        {
-            target.rect = rect;
-            return true;
-        }
-        false
-    }
-
-    pub fn invalidate_target(&mut self) {
-        let started = Instant::now();
-        if let Some(old) = self.target.take() {
-            self.clear_live_annotations();
-            self.gate.interrupt();
-            self.state = HudState::Warning;
-            self.caption = format!(
-                "Target 0x{:X} became invalid. Live overlays cleared; verified receipts retained.",
-                old.hwnd
-            );
-            self.finish_timing(
-                started,
-                "target_invalid",
-                format!("Cleared live overlays for lost target 0x{:X}", old.hwnd),
-            );
-        }
-    }
-
-    fn clear_live_annotations(&mut self) {
-        self.callouts.clear();
-        for step in &mut self.steps {
-            if step.status == StepStatus::Active {
-                step.status = StepStatus::Stopped;
-                step.receipt = "cleared".to_string();
-            } else {
-                step.receipt = format!("{} · overlays cleared", step.receipt);
-            }
-        }
-    }
-
-    pub fn submit_prompt(&mut self, raw_prompt: &str) {
-        let started = Instant::now();
-        let prompt = raw_prompt.trim();
-        if prompt.is_empty() {
-            self.caption = "Enter a short question or command first.".to_string();
-            self.finish_timing(started, "prompt_empty", "Ignored empty prompt".to_string());
-            return;
-        }
-
-        if self.target.is_none() {
-            self.caption = "Select a target window before requesting visual guidance.".to_string();
-            self.finish_timing(
-                started,
-                "prompt_no_target",
-                "Prompt requires target".to_string(),
-            );
-            return;
-        }
-
-        if self.gate.mode() == Mode::Paused {
-            self.gate.resume_guidance();
-        }
-
-        self.last_prompt = Some(prompt.to_string());
-        self.state = HudState::Thinking;
-        self.trace_visible = true;
-        self.caption = format!("Local guidance: \"{prompt}\"");
-        self.steps.clear();
-        self.steps.push(TraceStep {
-            id: self.next_step_id,
-            label: prompt.chars().take(34).collect(),
-            detail: "Local scope selection from typed text".to_string(),
-            route: "local".to_string(),
-            status: StepStatus::Active,
-            receipt: "plan ready".to_string(),
-        });
-        self.next_step_id += 1;
-        self.evidence =
-            "Dashed hints are planned targets only; no MCP or CUA input sent.".to_string();
-        self.finish_timing(started, "prompt", format!("Prompt accepted: {prompt}"));
-    }
-
-    pub fn show_guidance_for_prompt(&mut self) {
-        let started = Instant::now();
-        let Some(target) = self.target.clone() else {
-            self.caption = "Cannot place callout: no target window selected.".to_string();
-            self.finish_timing(started, "guide_no_target", "Skipped callout".to_string());
-            return;
-        };
-
-        if self.gate.mode() == Mode::Control || self.gate.mode() == Mode::Paused {
-            self.gate.resume_guidance();
-        }
-
-        let prompt_lower = self
-            .last_prompt
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        let (label, detail, rel_x, rel_y, rel_w, rel_h) =
-            if prompt_lower.contains("smooth") || prompt_lower.contains("shade") {
-                (
-                    "Shade Smooth",
-                    "Planned target (click-through; no input sent)",
-                    0.715,
-                    0.285,
-                    0.265,
-                    0.115,
-                )
-            } else if prompt_lower.contains("light") || prompt_lower.contains("sun") {
-                (
-                    "Key Light Angle",
-                    "Planned target (click-through; no input sent)",
-                    0.715,
-                    0.475,
-                    0.265,
-                    0.145,
-                )
-            } else if prompt_lower.contains("subdiv") || prompt_lower.contains("mesh") {
-                (
-                    "Subdivide Mesh",
-                    "Planned target (click-through; no input sent)",
-                    0.715,
-                    0.155,
-                    0.265,
-                    0.115,
-                )
-            } else {
-                (
-                    "Selected Viewport",
-                    "Planned target (click-through; no input sent)",
-                    0.12,
-                    0.19,
-                    0.52,
-                    0.62,
-                )
+impl Session {
+    pub fn start(target: Target, scope: Scope, emit: Emit) -> Self {
+        let (tx, mut rx) = mpsc::channel::<(Intent, String)>(1);
+        let gate = Arc::new(Mutex::new(SessionGate::default()));
+        let local = gate.clone();
+        tokio::spawn(async move {
+            let mut host = match Lease::start(target, scope).await {
+                Ok(lease) => lease,
+                Err(e) => {
+                    emit(json!({"op":"lost","message":e.to_string()}));
+                    emit(json!({"op":"released","ok":false}));
+                    return;
+                }
             };
-
-        let observation = Observation {
-            generation: self.gate.generation(),
-            sequence: self.next_sequence,
-        };
-        self.next_sequence += 1;
-        let _ = self.gate.observe(observation);
-
-        self.callouts.clear();
-        self.callouts.push(Callout {
-            id: self.next_callout_id,
-            target_hwnd: target.hwnd,
-            kind: CalloutKind::Ring,
-            trace_kind: TraceKind::Planned,
-            label: label.to_string(),
-            detail: detail.to_string(),
-            rel_x,
-            rel_y,
-            rel_w,
-            rel_h,
-            trail: Vec::new(),
+            if !rx.is_closed() {
+                if scope != Scope::Guide {
+                    local.lock().unwrap().enter_control()
+                }
+                let label = format!(
+                    "provider=dcc-cua runtime={VERSION} pid={} hwnd={}",
+                    host.target.pid, host.target.window_id
+                );
+                emit(
+                    json!({"op":"bound","binding":label,"message":"已绑定窗口，请说出或输入指令"}),
+                );
+            }
+            let mut machine = Machine {
+                scope,
+                gate: local,
+                seq: 0,
+                pending: None,
+                grid: None,
+            };
+            while let Some((intent, caption)) = rx.recv().await {
+                if rx.is_closed() {
+                    break;
+                }
+                if matches!(intent, Intent::Stop) {
+                    break;
+                }
+                let start = Instant::now();
+                match machine.run(&mut host, intent, &caption).await {
+                    Ok(mut result) => {
+                        result["op"] = json!("result");
+                        result["elapsed"] = json!(start.elapsed().as_millis());
+                        emit(result)
+                    }
+                    Err(e) => {
+                        machine.pending = None;
+                        machine.grid = None;
+                        let failed = e.is::<TransportError>();
+                        emit(
+                            json!({"op":if failed{"lost"}else{"result"},"warning":true,"message":format!("{e:#}")}),
+                        );
+                        if failed {
+                            break;
+                        }
+                    }
+                }
+            }
+            let released = host.stop().await.is_ok();
+            emit(json!({"op":"released","ok":released}));
         });
-        self.next_callout_id += 1;
-
-        if let Some(step) = self.steps.last_mut() {
-            step.detail = label.to_string();
-            step.route = "local".to_string();
-            step.receipt = "planned".to_string();
-        }
-        self.state = HudState::Guiding;
-        self.trace_visible = true;
-        self.caption = format!("Guiding: {label} (planned hint only — no input dispatched).");
-        self.finish_timing(
-            started,
-            "guide",
-            format!("Anchored planned callout '{label}'"),
-        );
+        Self { gate, tx }
     }
-
-    /// Record a real observed pointer or click event from a verified local CUA input.
-    /// Never called for typed/mock operations.
-    pub fn record_observed_input(&mut self, x: f32, y: f32, label: &str) {
-        let started = Instant::now();
-        let (Some(target), Some(callout)) = (self.target.clone(), self.callouts.first_mut()) else {
-            return;
-        };
-        let rect = target.rect;
-        let rx = if rect[2] > 0 {
-            ((x - rect[0] as f32) / rect[2] as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let ry = if rect[3] > 0 {
-            ((y - rect[1] as f32) / rect[3] as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        callout.trace_kind = TraceKind::Observed;
-        callout.trail.push([rx, ry]);
-        if callout.trail.len() > 48 {
-            callout.trail.remove(0);
-        }
-        if self.steps.is_empty() {
-            self.steps.push(TraceStep {
-                id: self.next_step_id,
-                label: label.to_string(),
-                detail: "Observed local pointer/click input".to_string(),
-                route: "cua".to_string(),
-                status: StepStatus::Done,
-                receipt: "observed input".to_string(),
-            });
-            self.next_step_id += 1;
-        } else if let Some(step) = self.steps.last_mut() {
-            step.route = "cua".to_string();
-            step.receipt = "observed input".to_string();
-        }
-        self.evidence =
-            "Solid cyan line: observed local CUA input (not a simulated click).".to_string();
-        self.finish_timing(
-            started,
-            "observed_input",
-            format!("Observed local input at ({x:.0},{y:.0})"),
-        );
+    pub fn submit(&self, intent: Intent, caption: String) -> Result<()> {
+        self.tx
+            .try_send((intent, caption))
+            .map_err(|_| anyhow::anyhow!("窗口忙或已断开，请重新选择目标"))
     }
+}
 
-    pub fn clear_overlays(&mut self) {
-        let started = Instant::now();
-        let count = self.callouts.len();
-        self.clear_live_annotations();
+#[derive(Debug)]
+struct TransportError;
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "窗口连接已关闭，请先核对结果")
+    }
+}
+impl std::error::Error for TransportError {}
+
+type Rect = [i32; 4];
+struct Pending {
+    action: Action,
+    before: Value,
+    at: Instant,
+    caption: String,
+}
+struct Machine {
+    gate: Arc<Mutex<SessionGate>>,
+    scope: Scope,
+    seq: u64,
+    pending: Option<Pending>,
+    grid: Option<(Rect, Instant)>,
+}
+
+fn nodes(tree: &Value) -> Result<&[Value]> {
+    ensure!(
+        tree["root"]["accessibility_available"] == true && tree["root"]["degraded"] != true,
+        "此窗口未提供控件，需手动切换至键鼠模式"
+    );
+    Ok(tree["root"]["elements"]
+        .as_array()
+        .context("未找到控件列表")?)
+}
+fn pick<'a>(tree: &'a Value, name: &str) -> Result<&'a Value> {
+    let key = normalize(name);
+    ensure!(
+        !key.is_empty() && tree["root"]["truncated"] != true,
+        "控件名称为空或列表不完整"
+    );
+    let mut items: Vec<_> = nodes(tree)?
+        .iter()
+        .filter(|e| {
+            e["enabled"] == true
+                && e["offscreen"] == false
+                && e["is_password"] == false
+                && e["name"].as_str().is_some_and(|s| normalize(s) == key)
+        })
+        .collect();
+    // WPF buttons have a duplicate Text child with the same accessible name.
+    if items.iter().any(|e| e["role"] != "Text") {
+        items.retain(|e| e["role"] != "Text")
+    }
+    ensure!(
+        items.len() == 1,
+        "没有唯一匹配的可用控件「{name}」，可先说“显示控件”"
+    );
+    Ok(items[0])
+}
+fn rect(obj: &Value) -> Result<Rect> {
+    let [x, y, w, h] =
+        ["x", "y", "width", "height"].map(|k| obj[k].as_f64().unwrap_or_default().round() as i32);
+    ensure!(w > 0 && h > 0, "窗口尺寸无效");
+    Ok([x, y, w, h])
+}
+fn label_list(snapshot: &Value) -> Result<String> {
+    let mut names = Vec::new();
+    for el in nodes(snapshot)? {
+        if el["enabled"] != true
+            || el["is_password"] != false
+            || el["offscreen"] != false
+            || el["role"] == "Window"
+        {
+            continue;
+        }
+        if let Some(name) = el["name"].as_str()
+            && !name.is_empty()
+            && !names.contains(&name)
+        {
+            names.push(name);
+            if names.len() == 18 {
+                break;
+            }
+        }
+    }
+    ensure!(!names.is_empty(), "没有可用的命名控件");
+    Ok(names.join(" · ").chars().take(460).collect())
+}
+
+fn source(s: &Value) -> Result<Rect> {
+    let rect: Rect = serde_json::from_value(s["coordinate_space"]["source_rect"].clone())?;
+    ensure!(
+        s["coordinate_space"]["kind"] == "exact_window_image_pixels" && rect[2] > 0 && rect[3] > 0,
+        "没有目标窗口的有效坐标"
+    );
+    Ok(rect)
+}
+fn point(n: u8, s: &Value) -> Result<Value> {
+    ensure!((1..=81).contains(&n), "网格编号范围为 1–81");
+    let dim = |k: &str, cell: u8| -> Result<u64> {
+        let size = s["coordinate_space"][k]
+            .as_u64()
+            .filter(|n| *n >= 9 && *n < 100000)
+            .context("无法使用此窗口尺寸")?;
+        Ok(size * (2 * cell as u64 + 1) / 18)
+    };
+    Ok(json!({"x":dim("width",(n-1)%9)?,"y":dim("height",(n-1)/9)?}))
+}
+
+fn preview(action: &Action, s: &Value, grid: Option<(Rect, Instant)>) -> Result<Value> {
+    if let Some(name) = action.label() {
+        let e = pick(s, name)?;
+        ensure!(
+            e["policy_tier"] == "task_grant"
+                && e["process_id"] == s["task_context"]["target"]["process_id"],
+            "该控件需要额外权限，请手动处理"
+        );
+        ensure!(
+            e["element_identity"].is_string() && e["element_token"].is_string(),
+            "缺少目标控件身份"
+        );
+        match action {
+            Action::Fill(..) => ensure!(
+                e["value_pattern_available"] == true && e["value"].is_string(),
+                "此字段不支持可靠的内容回读"
+            ),
+            Action::Toggle(_) => ensure!(e["checked"].is_boolean(), "此控件不支持勾选回读"),
+            Action::Click(_) => {
+                ensure!(e["invoke_pattern_available"] == true, "控件不支持后台点击")
+            }
+            _ => unreachable!(),
+        }
+        Ok(json!([
+            e["element_identity"],
+            e["role"],
+            e["name"],
+            e["value"],
+            e["checked"]
+        ]))
+    } else {
+        let rect = source(s)?;
         if matches!(
-            self.state,
-            HudState::Guiding | HudState::Thinking | HudState::Working
+            action,
+            Action::Point(..) | Action::ModifiedPoint(..) | Action::Drag(..)
         ) {
-            self.state = HudState::Idle;
-            self.trace_visible = false;
-        }
-        self.caption = format!("Cleared {count} live overlay(s). No action performed on target.");
-        self.finish_timing(started, "clear", format!("Cleared {count} live callout(s)"));
-    }
-
-    pub fn request_listening(&mut self) {
-        let started = Instant::now();
-        // Hard capability gate: never enter Listening when there is no authorized capture path.
-        // CueMesh SDK #6 is text-only (voice unavailable), so this build cannot capture audio.
-        if self.capabilities.audio_capture != "available" {
-            self.state = HudState::Warning;
-            self.caption =
-                "Microphone unavailable (text-only SDK). Use typed guidance."
-                    .to_string();
-            self.finish_timing(
-                started,
-                "voice_unavailable",
-                "Rejected Listening: no mic capture backend connected".to_string(),
+            ensure!(
+                grid.is_some_and(|(r, at)| r == rect && at.elapsed() < Duration::from_secs(30)),
+                "请先说“显示网格”，再按编号操作"
             );
-            return;
         }
-        self.state = HudState::Listening;
-        self.caption = "Microphone capture active".to_string();
-        self.finish_timing(started, "voice_started", "Microphone capture started".to_string());
+        Ok(json!([rect, s["target"]["window_title"]]))
     }
+}
 
-    pub fn request_control_mode(&mut self) {
-        let started = Instant::now();
-        if self.target.is_none() {
-            self.caption = "Control denied: select an explicit target window first.".to_string();
-            self.finish_timing(started, "control_denied", "No target selected".to_string());
-            return;
+fn params(action: &Action, s: &Value) -> Result<Value> {
+    let mut body = json!({"observation_id":s["observation_id"]});
+    let mut a = json!({"action":action.name(),"intent":"DCC Buddy · user-confirmed voice command"});
+    if let Some(label) = action.label() {
+        let e = pick(s, label)?;
+        body["accessibility_state_id"] = s["accessibility_state_id"].clone();
+        a["input_kind"] = json!("semantic");
+        a["delivery_mode"] = json!("background");
+        a["element_token"] = e["element_token"].clone();
+        if let Action::Fill(_, text) = action {
+            a["text"] = json!(text)
         }
-        self.state = HudState::AwaitingApproval;
-        self.caption =
-            "Awaiting host grant: CueMesh SDK is not connected, so native control stays disabled."
-                .to_string();
-        self.finish_timing(
-            started,
-            "approval_required",
-            "Refused automatic control without explicit host grant".to_string(),
+    } else {
+        a["input_kind"] = json!("raw_input");
+        a["delivery_mode"] = json!("foreground");
+        match action {
+            Action::Type(t) => a["text"] = json!(t),
+            Action::Keys(k) | Action::Sequence(k) => a["keys"] = json!(k),
+            Action::ModifiedPoint(mods, n) => {
+                let p = point(*n, s)?;
+                a["x"] = p["x"].clone();
+                a["y"] = p["y"].clone();
+                a["button"] = json!("left");
+                a["modifiers"] = json!(mods);
+            }
+            Action::Hold(keys, duration) => {
+                let (key, mods) = keys.split_last().context("按键为空")?;
+                a["keys"] = json!([key]);
+                a["modifiers"] = json!(mods);
+                a["duration_ms"] = json!(duration);
+            }
+            Action::Scroll(n) => {
+                let p = point(41, s)?;
+                a["x"] = p["x"].clone();
+                a["y"] = p["y"].clone();
+                a["scroll_y"] = json!(n);
+                a["scroll_by"] = json!("line");
+            }
+            Action::Point(kind, n) => {
+                let p = point(*n, s)?;
+                a["x"] = p["x"].clone();
+                a["y"] = p["y"].clone();
+                a["button"] = json!(if *kind == "right_click" {
+                    "right"
+                } else {
+                    "left"
+                });
+            }
+            Action::Drag(f, t) => {
+                a["path"] = json!([point(*f, s)?, point(*t, s)?]);
+                a["duration_ms"] = json!(380);
+                a["button"] = json!("left")
+            }
+            _ => unreachable!(),
+        }
+    }
+    body["action"] = a;
+    Ok(body)
+}
+
+fn verify(action: &Action, before: &Value, after: &Value) -> Result<(bool, String)> {
+    if let Action::Fill(name, _) | Action::Toggle(name) = action {
+        let a = pick(before, name)?;
+        let b = pick(after, name)?;
+        ensure!(
+            a["element_identity"] == b["element_identity"],
+            "目标控件已更换，请手动核对"
         );
-    }
-
-    /// Only invoked when an explicit verified grant + fresh observation exists.
-    #[cfg(test)]
-    pub fn enter_verified_control(&mut self, sequence: u64) -> bool {
-        let started = Instant::now();
-        if self.target.is_none() {
-            return false;
-        }
-        self.gate.enter_control();
-        let obs = Observation {
-            generation: self.gate.generation(),
-            sequence,
+        let valid = match action {
+            Action::Fill(_, expected) => b["value"] == *expected,
+            Action::Toggle(_) => b["checked"].is_boolean() && b["checked"] != a["checked"],
+            _ => false,
         };
-        if !self.gate.observe(obs) || !self.gate.admit(obs) {
-            self.state = HudState::Paused;
-            return false;
+        if valid {
+            return Ok((true, format!("已回读确认 · {name}")));
         }
-        self.state = HudState::Working;
-        self.caption = format!(
-            "Working (generation {}, evidence #{sequence}). Stop remains active.",
-            self.gate.generation()
-        );
-        self.finish_timing(
-            started,
-            "control_admitted",
-            format!("Admitted evidence #{sequence}"),
-        );
-        true
     }
-
-    pub fn pause(&mut self) {
-        let started = Instant::now();
-        self.gate.interrupt();
-        self.clear_live_annotations();
-        self.state = HudState::Paused;
-        self.caption = "Paused. Pending decisions invalidated; live overlays cleared.".to_string();
-        self.finish_timing(
-            started,
-            "pause",
-            "Session paused via SessionGate::interrupt".to_string(),
-        );
-    }
-
-    pub fn resume_guidance(&mut self) {
-        let started = Instant::now();
-        self.gate.resume_guidance();
-        self.state = HudState::Idle;
-        self.caption = "Resumed in Guide mode (never re-enters previous control mode).".to_string();
-        self.finish_timing(started, "resume", "Resumed in Guide mode".to_string());
-    }
-
-    pub fn stop(&mut self) {
-        let started = Instant::now();
-        self.gate.interrupt();
-        self.clear_live_annotations();
-        self.state = HudState::Stopped;
-        if self.steps.is_empty() {
-            self.trace_visible = false;
+    if let Action::Click(_) = action {
+        let prior = nodes(before)?;
+        if let Some(name) = nodes(after)?
+            .iter()
+            .filter(|n| n["role"] == "Text" && n["is_password"] == false && n["offscreen"] == false)
+            .filter_map(|n| n["name"].as_str())
+            .find(|name| !name.is_empty() && !prior.iter().any(|n| n["name"] == *name))
+        {
+            return Ok((
+                false,
+                format!(
+                    "已点击，窗口显示「{}」",
+                    name.chars().take(96).collect::<String>()
+                ),
+            ));
         }
-        self.caption =
-            "Stopped. Live overlays cleared, verified receipts retained, control returned to you."
-                .to_string();
-        self.finish_timing(
-            started,
-            "stop",
-            format!("Immediate Stop (generation {})", self.gate.generation()),
+    }
+    Ok((
+        false,
+        "已发送，尚未确认实际效果。请核对窗口，勿重复执行".into(),
+    ))
+}
+
+impl Machine {
+    async fn document(
+        &mut self,
+        lease: &mut Lease,
+        op: &crate::actions::Operation,
+        plan: Option<&Pending>,
+    ) -> Result<Value> {
+        ensure!(self.scope == Scope::Document, "文稿操作需要独立授权");
+        let at = Instant::now();
+        let generation = self.gate.lock().unwrap().generation();
+        let state = lease
+            .call("get_window_state", json!({}))
+            .await
+            .context(TransportError)?;
+        ensure!(
+            state["state"]["exists"] == true && state["state"]["minimized"] != true,
+            "窗口已关闭或最小化"
         );
+        let evidence = op.observe(&lease.target).await?;
+        self.seq += 1;
+        let obs = Observation {
+            generation,
+            sequence: self.seq,
+        };
+        ensure!(self.gate.lock().unwrap().observe(obs), "已停止");
+        if let Some(plan) = plan {
+            ensure!(
+                plan.at.elapsed() < Duration::from_secs(20) && evidence == plan.before,
+                "确认过期或目标已变化，未发送"
+            );
+            let observed = at.elapsed();
+            ensure!(self.gate.lock().unwrap().admit(obs), "已停止");
+            let fence = Fence(self.gate.clone(), generation);
+            let mut result = op.execute(&lease.target, &evidence, &fence).await?;
+            result["timing"] = json!([observed.as_millis(), result["dispatch"], result["verify"]]);
+            return Ok(result);
+        }
+        let caption = op.caption();
+        self.pending = Some(Pending {
+            action: Action::Document(op.clone()),
+            before: evidence,
+            at: Instant::now(),
+            caption: caption.clone(),
+        });
+        Ok(json!({"pending":true,"message":caption}))
     }
-
-    pub fn toggle_reduced_motion(&mut self) {
-        let started = Instant::now();
-        self.reduced_motion = !self.reduced_motion;
-        self.finish_timing(
-            started,
-            "prefs",
-            format!("reduced_motion={}", self.reduced_motion),
+    async fn observe(&mut self, lease: &mut Lease) -> Result<(Value, Observation)> {
+        let generation = self.gate.lock().unwrap().generation();
+        let v = if self.scope == Scope::Pointer {
+            lease.call("snapshot", json!({})).await
+        } else {
+            lease
+                .call("accessibility_snapshot", json!({"disable_diff":true}))
+                .await
+        }
+        .context(TransportError)?;
+        self.seq += 1;
+        let obs = Observation {
+            generation,
+            sequence: self.seq,
+        };
+        ensure!(
+            v["observation_id"].is_string() && self.gate.lock().unwrap().observe(obs),
+            "窗口观察已过期"
         );
+        Ok((v, obs))
     }
-
-    pub fn toggle_expanded(&mut self) {
-        let started = Instant::now();
-        self.expanded = !self.expanded;
-        self.finish_timing(started, "ui", format!("expanded={}", self.expanded));
-    }
-
-    pub fn toggle_trace(&mut self) {
-        let started = Instant::now();
-        self.trace_visible = !self.trace_visible;
-        self.finish_timing(
-            started,
-            "ui",
-            format!("trace_visible={}", self.trace_visible),
-        );
-    }
-
-    pub fn toggle_avatar(&mut self) {
-        let started = Instant::now();
-        self.avatar_visible = !self.avatar_visible;
-        self.finish_timing(
-            started,
-            "ui",
-            format!("avatar_visible={}", self.avatar_visible),
-        );
-    }
-
-    pub fn set_audio_level(&mut self, level: f32) {
-        self.audio_level = level.clamp(0.0, 1.0);
-    }
-
-    pub fn set_live_call_capability(&mut self, origin: &str) {
-        self.capabilities.live_call(origin);
-    }
-
-    pub fn snapshot(&self) -> SessionSnapshot {
-        SessionSnapshot {
-            state: self.state,
-            state_label: self.state.label().to_string(),
-            buddy_asset: self.state.buddy_asset(),
-            buddy_caption: self.state.buddy_caption(),
-            gate_mode: gate_mode_label(self.gate.mode()).to_string(),
-            gate_generation: self.gate.generation(),
-            target: self.target.clone(),
-            scope_visible: self.target.is_some() && !self.callouts.is_empty(),
-            trace_visible: self.trace_visible,
-            avatar_visible: self.avatar_visible,
-            callouts: self.callouts.clone(),
-            steps: self.steps.clone(),
-            evidence: self.evidence.clone(),
-            caption: self.caption.clone(),
-            last_prompt: self.last_prompt.clone(),
-            last_feedback_ms: self.last_feedback_ms,
-            reduced_motion: self.reduced_motion,
-            expanded: self.expanded,
-            audio_level: self.audio_level,
-            capabilities: self.capabilities.clone(),
-            logs: self.logs.clone(),
+    async fn run(&mut self, lease: &mut Lease, cmd: Intent, caption: &str) -> Result<Value> {
+        let pending = self.pending.take();
+        if matches!(cmd, Intent::Clear | Intent::Cancel) {
+            self.grid = None;
+            return Ok(json!({"message":"已清除提示和待确认操作"}));
+        }
+        if cmd == Intent::Confirm {
+            let plan = pending.context("没有等待确认的操作")?;
+            if let Action::Document(op) = &plan.action {
+                return self.document(lease, op, Some(&plan)).await;
+            }
+            if self.scope == Scope::Pointer {
+                let fresh = lease
+                    .call("get_window_state", json!({}))
+                    .await
+                    .context(TransportError)?;
+                ensure!(
+                    fresh["state"]["exists"] == true && fresh["state"]["minimized"] != true,
+                    "请还原目标窗口"
+                );
+                if fresh["state"]["foreground"] != true {
+                    lease
+                        .call("change_window_state", json!({"operation":"activate"}))
+                        .await
+                        .context(TransportError)?;
+                }
+            }
+            let now = Instant::now();
+            let (s, obs) = self.observe(lease).await?;
+            let observed = now.elapsed();
+            ensure!(
+                plan.at.elapsed() < Duration::from_secs(20)
+                    && preview(&plan.action, &s, self.grid)? == plan.before,
+                "确认已过期或窗口已变化，操作未发送"
+            );
+            let body = params(&plan.action, &s)?;
+            self.grid = None;
+            ensure!(self.gate.lock().unwrap().admit(obs), "已停止，操作未发送");
+            let start = Instant::now();
+            let receipt = lease
+                .call("execute_action", body)
+                .await
+                .context(TransportError)?;
+            ensure!(
+                receipt["success"] == true && receipt["status"] == "succeeded",
+                "执行结果不确定，请手动核对"
+            );
+            let dispatch = start.elapsed();
+            let read = Instant::now();
+            let (after, _) = self
+                .observe(lease)
+                .await
+                .context("已发出操作，回读失败。请手动核对")?;
+            let (verified, message) = verify(&plan.action, &s, &after)?;
+            return Ok(
+                json!({"message":message,"verified":verified,"warning":!verified,"action":plan.caption,
+                "timing":[observed.as_millis(),dispatch.as_millis(),read.elapsed().as_millis()]}),
+            );
+        }
+        match &cmd {
+            Intent::Act(Action::Document(op)) => return self.document(lease, op, None).await,
+            Intent::Act(a) => {
+                ensure!(
+                    self.scope != Scope::Guide,
+                    "当前为指导模式，请先明确授权控制"
+                );
+                ensure!(
+                    (self.scope == Scope::Controls) == a.label().is_some(),
+                    "请为此指令选择匹配的模式（控件或键鼠）"
+                );
+            }
+            Intent::List | Intent::Locate(_) => {
+                ensure!(self.scope != Scope::Pointer, "查找控件需使用指导或控件模式")
+            }
+            Intent::Grid => ensure!(self.scope == Scope::Pointer, "请先选择键鼠模式"),
+            _ => bail!("无效指令"),
+        }
+        let (s, _) = self.observe(lease).await?;
+        match cmd {
+            Intent::Grid => {
+                let area = source(&s)?;
+                self.grid = Some((area, Instant::now()));
+                Ok(
+                    json!({"message":"请说“点击四十五”或“拖动一到九”","overlay":{"rect":area,"grid":true}}),
+                )
+            }
+            Intent::List => Ok(json!({"message":label_list(&s)?})),
+            Intent::Locate(name) => {
+                let el = pick(&s, &name)?;
+                ensure!(
+                    el["bounds_coordinate_mismatch"] == false,
+                    "控件坐标不可靠，已取消指引"
+                );
+                let area = rect(&el["bounds"])?;
+                Ok(
+                    json!({"message":format!("已标出「{name}」"),"overlay":{"rect":area,"grid":false}}),
+                )
+            }
+            Intent::Act(action) => {
+                let before = preview(&action, &s, self.grid)?;
+                self.pending = Some(Pending {
+                    action,
+                    before,
+                    at: Instant::now(),
+                    caption: caption.to_owned(),
+                });
+                Ok(
+                    json!({"pending":true,"message":format!("「{caption}」 · 请在 20 秒内说“确认”或“取消”")}),
+                )
+            }
+            _ => unreachable!(),
         }
     }
 }
@@ -738,163 +543,23 @@ impl HudController {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_target(hwnd: u64) -> TargetWindow {
-        TargetWindow {
-            hwnd,
-            pid: 4242,
-            title: "Disposable Viewport Target".to_string(),
-            class_name: "SkydiveTarget".to_string(),
-            rect: [100, 100, 960, 600],
-            disposable: true,
-        }
-    }
-
     #[test]
-    fn default_starts_idle_without_fake_audio_or_sdk() {
-        let controller = HudController::default();
-        let snap = controller.snapshot();
-        assert_eq!(snap.state, HudState::Idle);
-        assert_eq!(snap.gate_mode, "guide");
-        assert_eq!(snap.audio_level, 0.0);
-        assert_eq!(snap.capabilities.sdk_status, "not_connected".to_string());
-        assert_eq!(snap.capabilities.audio_capture, "unavailable");
-        assert_eq!(snap.buddy_asset, "agent-buddy-classic-idle.png");
+    fn pointer_uses_observation_pixels() {
+        let s = json!({"coordinate_space":{"width":900,"height":450,"dpi_scale":2.0}});
+        assert_eq!(point(41, &s).unwrap(), json!({"x":450,"y":225}));
+        assert!(point(0, &s).is_err());
     }
-
     #[test]
-    fn prompt_and_guidance_stay_in_guide_mode_and_clear_without_action() {
-        let mut controller = HudController::default();
-        controller.select_target(sample_target(0x1010));
-        controller.submit_prompt("How do I shade smooth?");
-        assert_eq!(controller.state(), HudState::Thinking);
-        controller.show_guidance_for_prompt();
-        assert_eq!(controller.state(), HudState::Guiding);
-        assert_eq!(controller.callouts().len(), 1);
-        assert_eq!(controller.callouts()[0].label, "Shade Smooth");
-        assert_eq!(controller.callouts()[0].trace_kind, TraceKind::Planned);
-        assert_eq!(controller.gate().mode(), Mode::Guide);
-        assert_eq!(
-            controller.buddy_asset_for_state(),
-            "agent-buddy-classic-look.png"
-        );
-
-        controller.clear_overlays();
-        assert!(controller.callouts().is_empty());
-        assert_eq!(controller.state(), HudState::Idle);
-    }
-
-    #[test]
-    fn unavailable_microphone_never_enters_listening() {
-        let mut controller = HudController::default();
-        controller.request_listening();
-        assert_ne!(controller.state(), HudState::Listening);
-        assert_eq!(controller.state(), HudState::Warning);
-        assert_eq!(controller.snapshot().audio_level, 0.0);
-        assert_eq!(controller.snapshot().capabilities.audio_capture, "unavailable");
-        assert!(controller.caption.contains("unavailable"));
-    }
-
-    #[test]
-    fn idle_hides_trace_and_real_prompt_expands_it() {
-        let mut controller = HudController::default();
-        assert!(!controller.snapshot().trace_visible);
-        controller.select_target(sample_target(0x7070));
-        assert!(!controller.snapshot().trace_visible);
-        controller.submit_prompt("Shade smooth");
-        assert!(controller.snapshot().trace_visible);
-        controller.show_guidance_for_prompt();
-        assert!(controller.snapshot().trace_visible);
-        controller.clear_overlays();
-        assert!(!controller.snapshot().trace_visible);
-    }
-
-    #[test]
-    fn stop_and_target_change_clear_callouts_and_bump_generation() {
-        let mut controller = HudController::default();
-        controller.select_target(sample_target(0x2020));
-        controller.submit_prompt("Subdivide mesh");
-        controller.show_guidance_for_prompt();
-        let gen_before = controller.gate().generation();
-        controller.stop();
-        assert_eq!(controller.state(), HudState::Stopped);
-        assert!(controller.callouts().is_empty());
-        assert!(controller.gate().generation() > gen_before);
-        assert_eq!(controller.last_prompt.as_deref(), Some("Subdivide mesh"));
-        assert_eq!(controller.steps().len(), 1);
-
-        controller.show_guidance_for_prompt();
-        assert_eq!(controller.callouts().len(), 1);
-        controller.select_target(sample_target(0x3030));
-        assert!(controller.callouts().is_empty());
-        assert_eq!(controller.state(), HudState::Idle);
-        assert_eq!(controller.steps().len(), 1);
-    }
-
-    #[test]
-    fn control_mode_requires_explicit_verified_grant() {
-        let mut controller = HudController::default();
-        controller.select_target(sample_target(0x4040));
-        controller.request_control_mode();
-        assert_eq!(controller.state(), HudState::AwaitingApproval);
-        assert_eq!(controller.gate().mode(), Mode::Guide);
-
-        assert!(controller.enter_verified_control(1));
-        assert_eq!(controller.state(), HudState::Working);
-        assert_eq!(controller.gate().mode(), Mode::Control);
-        assert_eq!(
-            controller.buddy_asset_for_state(),
-            "agent-buddy-classic-work.png"
-        );
-
-        controller.pause();
-        assert_eq!(controller.state(), HudState::Paused);
-        controller.resume_guidance();
-        assert_eq!(controller.gate().mode(), Mode::Guide);
-        assert_eq!(controller.state(), HudState::Idle);
-    }
-
-    #[test]
-    fn invalid_target_clears_callouts_and_stops() {
-        let mut controller = HudController::default();
-        controller.select_target(sample_target(0x5050));
-        controller.submit_prompt("Key light angle");
-        controller.show_guidance_for_prompt();
-        assert_eq!(controller.callouts().len(), 1);
-
-        controller.invalidate_target();
-        assert_eq!(controller.state(), HudState::Warning);
-        assert!(controller.target().is_none());
-        assert!(controller.callouts().is_empty());
-        assert_eq!(
-            controller.buddy_asset_for_state(),
-            "agent-buddy-classic-warn.png"
-        );
-    }
-
-    #[test]
-    fn observed_input_trail_is_distinct_from_planned_hint() {
-        let mut controller = HudController::default();
-        controller.select_target(sample_target(0x6060));
-        controller.submit_prompt("Shade smooth");
-        controller.show_guidance_for_prompt();
-        assert_eq!(controller.callouts()[0].trace_kind, TraceKind::Planned);
-        controller.record_observed_input(400.0, 260.0, "Observed click");
-        if let Some(step) = controller.steps.last_mut() {
-            step.status = StepStatus::Done;
-        }
-        assert_eq!(controller.callouts()[0].trace_kind, TraceKind::Observed);
-        assert_eq!(controller.callouts()[0].trail.len(), 1);
-        assert_eq!(controller.steps()[0].route, "cua");
-        controller.stop();
-        assert!(controller.callouts().is_empty());
-        assert_eq!(controller.steps()[0].status, StepStatus::Done);
-        assert!(controller.steps()[0].receipt.contains("overlays cleared"));
-    }
-
-    impl HudController {
-        fn buddy_asset_for_state(&self) -> &'static str {
-            self.state.buddy_asset()
-        }
+    fn hidden_secret_or_non_unique_never_resolves() {
+        let node = json!({"name":"OK","role":"Button","enabled":true,"is_password":false,"offscreen":false});
+        let mut s = json!({"root":{"accessibility_available":true,"elements":[node,node]}});
+        assert!(pick(&s, "ok").is_err());
+        s["root"]["elements"][1]["role"] = json!("Text");
+        assert_eq!(pick(&s, "ok").unwrap()["role"], "Button");
+        s["root"]["elements"][0]["is_password"] = json!(true);
+        s["root"]["elements"][1]["offscreen"] = json!(true);
+        assert!(pick(&s, "ok").is_err());
+        s["root"]["truncated"] = json!(true);
+        assert!(pick(&s, "ok").is_err());
     }
 }

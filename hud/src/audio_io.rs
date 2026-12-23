@@ -1,314 +1,159 @@
-//! Local Windows audio capture and playback for the voice-first island.
-//!
-//! Raw microphone samples never leave this process except through the
-//! negotiated WebRTC peer connection. RMS envelopes are measured from real
-//! capture/playback PCM16 buffers only.
-
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-use windows_sys::Win32::Media::{
-    MMSYSERR_NOERROR,
-    Audio::{
-        HWAVEIN, HWAVEOUT, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
-        waveInAddBuffer, waveInClose, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart,
-        waveInUnprepareHeader, waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset,
-        waveOutUnprepareHeader, waveOutWrite,
-    },
+//! Owned device lifetimes. The capture callback never waits for ASR, the network or the UI.
+use crate::webrtc_peer::{FRAME, RATE};
+use anyhow::{Context, Result, bail};
+use cpal::{
+    Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::mpsc;
 
-const SAMPLE_RATE: u32 = 16000;
-const CHANNELS: u16 = 1;
-const BITS_PER_SAMPLE: u16 = 16;
-const FRAME_SAMPLES: usize = 1600; // 100 ms
-
-#[derive(Clone, Debug, Default)]
-pub struct MeasuredLevels {
-    pub capture_active: bool,
-    pub playback_active: bool,
-    pub error: Option<String>,
+pub type Frame = Vec<f32>;
+pub struct Capture {
+    _device: Stream,
+    pub frames: mpsc::Receiver<Frame>,
+    pub failed: Arc<AtomicBool>,
+}
+pub fn inputs() -> Vec<String> {
+    cpal::default_host()
+        .input_devices()
+        .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
+}
+pub fn rms(pcm: &[f32]) -> f32 {
+    (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len().max(1) as f32)
+        .sqrt()
+        .clamp(0., 1.)
+}
+impl Capture {
+    pub fn open(name: &str) -> Result<Self> {
+        let host = cpal::default_host();
+        let dev = if name.is_empty() {
+            host.default_input_device()
+        } else {
+            host.input_devices()?
+                .find(|d| d.name().is_ok_and(|n| n == name))
+        }
+        .context("所选麦克风不可用，请检查设备或 Windows 权限")?;
+        let conf = dev.default_input_config()?;
+        let (tx, frames) = mpsc::channel(20);
+        let failed = Arc::new(AtomicBool::new(false));
+        let stream = match conf.sample_format() {
+            SampleFormat::F32 => record::<f32>(&dev, conf.config(), tx, failed.clone()),
+            SampleFormat::I16 => record::<i16>(&dev, conf.config(), tx, failed.clone()),
+            SampleFormat::U16 => record::<u16>(&dev, conf.config(), tx, failed.clone()),
+            SampleFormat::I32 => record::<i32>(&dev, conf.config(), tx, failed.clone()),
+            _ => bail!("不支持此麦克风的音频格式"),
+        }?;
+        stream.play()?;
+        Ok(Self {
+            _device: stream,
+            frames,
+            failed,
+        })
+    }
 }
 
-#[cfg(windows)]
-struct WaveInDevice {
-    handle: HWAVEIN,
-    headers: Vec<WAVEHDR>,
-    buffers: Vec<Vec<u8>>,
-}
-
-#[cfg(windows)]
-unsafe impl Send for WaveInDevice {}
-
-#[cfg(windows)]
-impl WaveInDevice {
-    fn open() -> Result<Self, String> {
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: CHANNELS,
-            nSamplesPerSec: SAMPLE_RATE,
-            nAvgBytesPerSec: SAMPLE_RATE * CHANNELS as u32 * BITS_PER_SAMPLE as u32 / 8,
-            nBlockAlign: CHANNELS * BITS_PER_SAMPLE / 8,
-            wBitsPerSample: BITS_PER_SAMPLE,
-            cbSize: 0,
-        };
-        let mut handle: HWAVEIN = std::ptr::null_mut();
-        let res = unsafe { waveInOpen(&mut handle, u32::MAX, &format, 0, 0, 0) };
-        if res != MMSYSERR_NOERROR {
-            return Err(format!("waveInOpen failed: {res}"));
-        }
-        let mut device = Self {
-            handle,
-            headers: Vec::new(),
-            buffers: Vec::new(),
-        };
-        for _ in 0..4 {
-            device.queue_buffer()?;
-        }
-        let res = unsafe { waveInStart(device.handle) };
-        if res != MMSYSERR_NOERROR {
-            let _ = unsafe { waveInClose(device.handle) };
-            return Err(format!("waveInStart failed: {res}"));
-        }
-        Ok(device)
-    }
-
-    fn queue_buffer(&mut self) -> Result<(), String> {
-        let mut buffer = vec![0u8; FRAME_SAMPLES * 2];
-        let mut header = WAVEHDR {
-            lpData: buffer.as_mut_ptr(),
-            dwBufferLength: buffer.len() as u32,
-            dwBytesRecorded: 0,
-            dwUser: 0,
-            dwFlags: 0,
-            dwLoops: 0,
-            lpNext: std::ptr::null_mut(),
-            reserved: 0,
-        };
-        let res = unsafe { waveInPrepareHeader(self.handle, &mut header, size_of::<WAVEHDR>() as u32) };
-        if res != MMSYSERR_NOERROR {
-            return Err(format!("waveInPrepareHeader failed: {res}"));
-        }
-        let res = unsafe { waveInAddBuffer(self.handle, &mut header, size_of::<WAVEHDR>() as u32) };
-        if res != MMSYSERR_NOERROR {
-            unsafe { waveInUnprepareHeader(self.handle, &mut header, size_of::<WAVEHDR>() as u32) };
-            return Err(format!("waveInAddBuffer failed: {res}"));
-        }
-        self.buffers.push(buffer);
-        self.headers.push(header);
-        Ok(())
-    }
-
-    fn drain(&mut self) -> Vec<i16> {
-        let mut samples = Vec::new();
-        for (header, buffer) in self.headers.iter_mut().zip(self.buffers.iter_mut()) {
-            if header.dwFlags & WHDR_DONE == 0 || header.dwBytesRecorded == 0 {
-                continue;
+fn record<T: SizedSample>(
+    dev: &Device,
+    conf: StreamConfig,
+    tx: mpsc::Sender<Frame>,
+    failed: Arc<AtomicBool>,
+) -> Result<Stream>
+where
+    f32: FromSample<T>,
+{
+    let channels = usize::from(conf.channels);
+    let rate = conf.sample_rate.0;
+    let mut chunk = Vec::with_capacity(FRAME);
+    let mut phase = 0;
+    let mut last = 0f32;
+    let overflow = failed.clone();
+    Ok(dev.build_input_stream(
+        &conf,
+        move |samples: &[T], _| {
+            for frame in samples.chunks_exact(channels) {
+                let mono =
+                    frame.iter().map(|&s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
+                phase += RATE;
+                while phase >= rate {
+                    phase -= rate;
+                    chunk.push(mono + (last - mono) * (phase as f32 / RATE as f32));
+                    if chunk.len() == FRAME {
+                        let block = std::mem::replace(&mut chunk, Vec::with_capacity(FRAME));
+                        // A gap might change the meaning of a command. Discard the whole turn.
+                        if tx.try_send(block).is_err() {
+                            overflow.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                }
+                last = mono;
             }
-            let count = (header.dwBytesRecorded as usize / 2).min(FRAME_SAMPLES);
-            for i in 0..count {
-                samples.push(i16::from_le_bytes([buffer[i * 2], buffer[i * 2 + 1]]));
+        },
+        move |_| failed.store(true, Ordering::Release),
+        None,
+    )?)
+}
+
+pub struct Speaker {
+    _device: Stream,
+    pub queue: mpsc::Sender<Frame>,
+    pub failed: Arc<AtomicBool>,
+}
+impl Speaker {
+    pub fn open() -> Result<Self> {
+        let dev = cpal::default_host()
+            .default_output_device()
+            .context("没有可用的扬声器")?;
+        let conf = dev.default_output_config()?;
+        let (queue, rx) = mpsc::channel(6);
+        let failed = Arc::new(AtomicBool::new(false));
+        let stream = match conf.sample_format() {
+            SampleFormat::F32 => play::<f32>(&dev, conf.config(), rx, failed.clone()),
+            SampleFormat::I16 => play::<i16>(&dev, conf.config(), rx, failed.clone()),
+            SampleFormat::U16 => play::<u16>(&dev, conf.config(), rx, failed.clone()),
+            SampleFormat::I32 => play::<i32>(&dev, conf.config(), rx, failed.clone()),
+            _ => bail!("不支持此扬声器的音频格式"),
+        }?;
+        stream.play()?;
+        Ok(Self {
+            _device: stream,
+            queue,
+            failed,
+        })
+    }
+}
+
+fn play<T: SizedSample + FromSample<f32>>(
+    dev: &Device,
+    conf: StreamConfig,
+    mut rx: mpsc::Receiver<Frame>,
+    failed: Arc<AtomicBool>,
+) -> Result<Stream> {
+    let channels = usize::from(conf.channels);
+    let ratio = RATE as f64 / conf.sample_rate.0 as f64;
+    let mut chunk = Vec::<f32>::new();
+    let mut pos = 0f64;
+    Ok(dev.build_output_stream(
+        &conf,
+        move |data: &mut [T], _| {
+            for out in data.chunks_exact_mut(channels) {
+                if pos as usize >= chunk.len() {
+                    pos -= chunk.len() as f64;
+                    chunk = rx.try_recv().unwrap_or_default();
+                }
+                let v = chunk.get(pos as usize).copied().unwrap_or_default();
+                out.fill(T::from_sample(v.clamp(-1., 1.)));
+                if !chunk.is_empty() {
+                    pos += ratio
+                }
             }
-            header.dwBytesRecorded = 0;
-            header.dwFlags = 0;
-            unsafe { waveInAddBuffer(self.handle, &mut *header, size_of::<WAVEHDR>() as u32) };
-        }
-        samples
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WaveInDevice {
-    fn drop(&mut self) {
-        unsafe {
-            waveInReset(self.handle);
-            for header in &mut self.headers {
-                waveInUnprepareHeader(self.handle, &mut *header, size_of::<WAVEHDR>() as u32);
-            }
-            waveInClose(self.handle);
-        }
-    }
-}
-
-#[cfg(windows)]
-struct WaveOutDevice {
-    handle: HWAVEOUT,
-}
-
-#[cfg(windows)]
-unsafe impl Send for WaveOutDevice {}
-
-#[cfg(windows)]
-impl WaveOutDevice {
-    fn open() -> Result<Self, String> {
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: CHANNELS,
-            nSamplesPerSec: SAMPLE_RATE,
-            nAvgBytesPerSec: SAMPLE_RATE * CHANNELS as u32 * BITS_PER_SAMPLE as u32 / 8,
-            nBlockAlign: CHANNELS * BITS_PER_SAMPLE / 8,
-            wBitsPerSample: BITS_PER_SAMPLE,
-            cbSize: 0,
-        };
-        let mut handle: HWAVEOUT = std::ptr::null_mut();
-        let res = unsafe { waveOutOpen(&mut handle, u32::MAX, &format, 0, 0, 0) };
-        if res != MMSYSERR_NOERROR {
-            return Err(format!("waveOutOpen failed: {res}"));
-        }
-        Ok(Self { handle })
-    }
-
-    fn write(&self, samples: &[i16]) -> Result<(), String> {
-        let mut buffer: Vec<u8> = Vec::with_capacity(samples.len() * 2);
-        for s in samples {
-            buffer.extend_from_slice(&s.to_le_bytes());
-        }
-        let mut header = WAVEHDR {
-            lpData: buffer.as_mut_ptr(),
-            dwBufferLength: buffer.len() as u32,
-            dwBytesRecorded: 0,
-            dwUser: 0,
-            dwFlags: 0,
-            dwLoops: 0,
-            lpNext: std::ptr::null_mut(),
-            reserved: 0,
-        };
-        let handle = self.handle;
-        let res = unsafe { waveOutPrepareHeader(handle, &mut header, size_of::<WAVEHDR>() as u32) };
-        if res != MMSYSERR_NOERROR {
-            return Err(format!("waveOutPrepareHeader failed: {res}"));
-        }
-        let res = unsafe { waveOutWrite(handle, &mut header, size_of::<WAVEHDR>() as u32) };
-        if res != MMSYSERR_NOERROR {
-            unsafe { waveOutUnprepareHeader(handle, &mut header, size_of::<WAVEHDR>() as u32) };
-            return Err(format!("waveOutWrite failed: {res}"));
-        }
-        let start = Instant::now();
-        while header.dwFlags & WHDR_DONE == 0 && start.elapsed() < Duration::from_millis(150) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        unsafe { waveOutUnprepareHeader(handle, &mut header, size_of::<WAVEHDR>() as u32) };
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WaveOutDevice {
-    fn drop(&mut self) {
-        unsafe {
-            waveOutReset(self.handle);
-            waveOutClose(self.handle);
-        }
-    }
-}
-
-/// Local audio engine owned by the host process. In controlled test mode
-/// (`--test-audio`), a deterministic PCM16 tone replaces the hardware
-/// devices while still producing real RMS measurements.
-pub struct LocalAudio {
-    #[cfg(windows)]
-    input: Option<WaveInDevice>,
-    #[cfg(windows)]
-    output: Option<WaveOutDevice>,
-    test_audio: bool,
-    phase: f32,
-    levels: Arc<Mutex<MeasuredLevels>>,
-}
-
-impl LocalAudio {
-    pub fn new(test_audio: bool) -> Self {
-        Self {
-            #[cfg(windows)]
-            input: None,
-            #[cfg(windows)]
-            output: None,
-            test_audio,
-            phase: 0.0,
-            levels: Arc::new(Mutex::new(MeasuredLevels::default())),
-        }
-    }
-
-    pub fn levels(&self) -> MeasuredLevels {
-        self.levels.lock().map(|l| l.clone()).unwrap_or_default()
-    }
-
-    pub fn start_capture(&mut self) -> Result<(), String> {
-        let mut levels = self.levels.lock().map_err(|e| e.to_string())?;
-        levels.capture_active = true;
-        levels.error = None;
-        #[cfg(windows)]
-        if !self.test_audio && self.input.is_none() {
-            self.input = Some(WaveInDevice::open()?);
-        }
-        Ok(())
-    }
-
-    pub fn stop_capture(&mut self) {
-        #[cfg(windows)]
-        {
-            self.input = None;
-        }
-        if let Ok(mut levels) = self.levels.lock() {
-            levels.capture_active = false;
-        }
-    }
-
-    pub fn start_playback(&mut self) -> Result<(), String> {
-        let mut levels = self.levels.lock().map_err(|e| e.to_string())?;
-        levels.playback_active = true;
-        levels.error = None;
-        #[cfg(windows)]
-        if !self.test_audio && self.output.is_none() {
-            self.output = Some(WaveOutDevice::open()?);
-        }
-        Ok(())
-    }
-
-    pub fn stop_playback(&mut self) {
-        #[cfg(windows)]
-        {
-            self.output = None;
-        }
-        if let Ok(mut levels) = self.levels.lock() {
-            levels.playback_active = false;
-        }
-    }
-
-    pub fn capture_frame(&mut self) -> Vec<i16> {
-        if !self.levels().capture_active {
-            return Vec::new();
-        }
-        #[cfg(windows)]
-        if let Some(input) = self.input.as_mut() {
-            return input.drain();
-        }
-        if self.test_audio {
-            self.phase += 0.22;
-            return (0..FRAME_SAMPLES)
-                .map(|i| ((self.phase + i as f32 * 0.03).sin() * 11000.0) as i16)
-                .collect();
-        }
-        Vec::new()
-    }
-
-    pub fn playback_frame(&mut self) -> Vec<i16> {
-        if !self.levels().playback_active {
-            return Vec::new();
-        }
-        self.phase += 0.14;
-        let samples: Vec<i16> = (0..FRAME_SAMPLES)
-            .map(|i| ((self.phase + i as f32 * 0.02).sin() * 9000.0) as i16)
-            .collect();
-        #[cfg(windows)]
-        if !self.test_audio
-            && let Some(output) = self.output.as_ref()
-            && let Err(err) = output.write(&samples)
-        {
-            if let Ok(mut levels) = self.levels.lock() {
-                levels.error = Some(err);
-            }
-            return Vec::new();
-        }
-        samples
-    }
+        },
+        move |_| failed.store(true, Ordering::Release),
+        None,
+    )?)
 }

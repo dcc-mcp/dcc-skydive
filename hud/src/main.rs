@@ -1,732 +1,670 @@
+#![windows_subsystem = "windows"]
+
+mod actions;
 mod audio_io;
+mod cua;
+mod decision;
+mod host;
+mod intent;
 mod live_call;
+mod recognizer;
 mod session;
+mod shortcut;
 mod voice;
 mod webrtc_peer;
 mod win_target;
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use audio_io::LocalAudio;
-use base64::Engine;
-use live_call::{DccTarget, HttpLiveTransport, LiveCallClient};
+use crate::{
+    cua::{Scope, Target},
+    intent::Intent,
+    voice::{Mode, Source, Voice},
+};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use session::{HudController, TargetWindow};
-use voice::{VoiceController, VoiceMode, VoicePhase, VoiceSnapshot};
-use tao::dpi::{LogicalPosition, LogicalSize};
-use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Window, WindowBuilder};
-use wry::WebViewBuilder;
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tao::{
+    dpi::{LogicalSize, PhysicalPosition},
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+    window::{Icon, Window, WindowBuilder},
+};
+use wry::{WebView, WebViewBuilder};
 
-#[cfg(windows)]
-use tao::platform::windows::WindowExtWindows;
-
-const HUD_HTML: &str = include_str!("../assets/hud.html");
-const OVERLAY_HTML: &str = include_str!("../assets/overlay.html");
-const TARGET_HTML: &str = include_str!("../assets/target.html");
-
-const AVATARS: &[(&str, &[u8])] = &[
-    (
-        "agent-buddy-256.png",
-        include_bytes!("../assets/avatars/agent-buddy-256.png"),
-    ),
-    (
-        "agent-buddy-classic-idle.png",
-        include_bytes!("../assets/avatars/agent-buddy-classic-idle.png"),
-    ),
-    (
-        "agent-buddy-classic-look.png",
-        include_bytes!("../assets/avatars/agent-buddy-classic-look.png"),
-    ),
-    (
-        "agent-buddy-classic-work.png",
-        include_bytes!("../assets/avatars/agent-buddy-classic-work.png"),
-    ),
-    (
-        "agent-buddy-classic-happy.png",
-        include_bytes!("../assets/avatars/agent-buddy-classic-happy.png"),
-    ),
-    (
-        "agent-buddy-classic-warn.png",
-        include_bytes!("../assets/avatars/agent-buddy-classic-warn.png"),
-    ),
-];
-
-const HUD_WIDTH: f64 = 396.0;
-const HUD_HEIGHT_COLLAPSED: f64 = 80.0;
-const HUD_HEIGHT_TRACE: f64 = 156.0;
-const HUD_HEIGHT_EXPANDED: f64 = 446.0;
-
-fn hud_html_with_avatars() -> String {
-    let mut html = HUD_HTML.replace("__AVATAR_MAP__", &avatar_map_json());
-    // No runtime asset dependencies: embed official Agent Buddy PNGs as data URIs.
-    html = html.replace("__BUDDY_ICON__", &data_uri(AVATARS[0].1));
-    html
-}
-
-fn avatar_map_json() -> String {
-    let entries: Vec<String> = AVATARS
-        .iter()
-        .map(|(name, bytes)| format!("\"{name}\":\"{}\"", data_uri(bytes)))
-        .collect();
-    format!("{{{}}}", entries.join(","))
-}
-
-fn data_uri(bytes: &[u8]) -> String {
-    format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    )
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum IpcMessage {
+type Emit = Arc<dyn Fn(Value) + Send + Sync>;
+const TOKENS: &str = include_str!("../assets/tokens.css");
+const WIDTH: f64 = 512.;
+const OPEN: f64 = 468.;
+const SMALL: f64 = 120.;
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Command {
     Ready,
-    DragWindow,
-    SubmitPrompt { prompt: String },
-    RequestListening,
-    ClearOverlays,
-    Pause,
-    ResumeGuidance,
+    Catalog { agent: String },
+    Configure { choice: host::Choice },
+    Intelligence { enabled: bool },
+    Drag,
+    Resize { expanded: bool },
+    Close,
     Stop,
-    ToggleExpanded,
-    ToggleTrace,
-    ToggleAvatar,
-    ToggleReducedMotion,
-    RequestControlMode,
-    RefreshTargets,
-    SelectTarget { hwnd: u64 },
-    ObservedInput { x: f32, y: f32, label: String },
-    StartVoiceCall,
-    ToggleMute,
     Hangup,
-    InterruptVoice,
-    VoiceUtterance { text: String },
-    ToggleVoiceExpanded,
+    Submit { text: String },
+    Listen { device: String },
+    File { index: usize },
+    Call { device: String },
+    Ask { text: String },
+    Interrupt,
+    Mute { muted: bool },
+}
+#[derive(Copy, Clone)]
+enum Lane {
+    View,
+    Voice(u64),
+    Window(u64),
+    Plan(u64),
+}
+enum EventMsg {
+    Ui(Command),
+    Update(Lane, Value),
+    Shortcut(bool),
+    Decision(u64, Result<decision::Decision>),
+    Foreground(Option<(u32, u64)>),
 }
 
-enum UserEvent {
-    Ipc(IpcMessage),
+struct App {
+    proxy: EventLoopProxy<EventMsg>,
+    hud: WebView,
+    overlay: WebView,
+    panel: Window,
+    guide: Window,
+    prior: Option<(u32, u64)>,
+    scope: Option<Scope>,
+    queued: Option<(Intent, String)>,
+    planning: Option<tokio::sync::watch::Sender<Mode>>,
+    plan_epoch: u64,
+    intelligent: bool,
+    start_listening: bool,
+    hidden_for_input: bool,
+    target: Option<Target>,
+    session: Option<session::Session>,
+    voice: Option<Voice>,
+    agent: live_call::Conversation,
+    window_epoch: u64,
+    voice_epoch: u64,
+    bound: bool,
+    busy: bool,
+    remote: bool,
+    files: Vec<PathBuf>,
+    hide: Option<Instant>,
+    shortcuts: (bool, bool),
+    closing: Option<Instant>,
+    workers: usize,
 }
 
-struct CliArgs {
-    with_demo_target: bool,
-    demo_target_only: bool,
-    telemetry_path: Option<PathBuf>,
-    live_origin: Option<String>,
-    live_token: Option<String>,
-    test_audio: bool,
-}
+impl App {
+    fn callback(&self, lane: Lane) -> Emit {
+        let proxy = self.proxy.clone();
+        Arc::new(move |value| {
+            let _ = proxy.send_event(EventMsg::Update(lane, value));
+        })
+    }
+    fn show(&self, value: Value) {
+        let _ = self
+            .hud
+            .evaluate_script(&format!("window.receive({value})"));
+    }
+    fn warn(&self, message: &str) {
+        self.show(json!({"op":"warning","message":message}));
+    }
+    fn clear(&mut self) {
+        self.hide = None;
+        win_target::overlay(&self.guide, None);
+    }
+    fn stop_voice(&mut self, mode: Mode) {
+        self.voice_epoch += 1;
+        if let Some(v) = self.voice.take() {
+            v.signal(mode);
+        }
+        self.remote = false;
+        self.show(json!({"op":"ended"}));
+    }
+    fn reset(&mut self) {
+        self.restore_panel();
+        self.plan_epoch += 1;
+        if let Some(cancel) = self.planning.take() {
+            let _ = cancel.send(Mode::Stop);
+        }
+        self.queued = None;
+        self.scope = None;
+        self.session = None;
+        self.bound = false;
+        self.busy = false;
+        self.target = None;
+        self.window_epoch += 1;
+        self.stop_voice(Mode::Stop);
+        self.clear();
+        self.show(json!({"op":"stopped"}));
+    }
+    fn start(&mut self, input: Source) -> Result<()> {
+        ensure!(self.voice.is_none(), "请先结束当前语音或任务");
+        self.remote = matches!(&input, Source::Live(..) | Source::Text(..));
+        if self.remote {
+            ensure!(!self.busy && self.session.is_none(), "请先结束本地窗口控制");
+        }
+        self.voice_epoch += 1;
+        self.workers += 1;
+        let kind = match input {
+            Source::Live(..) => "rtc",
+            Source::Local(_) => "mic",
+            Source::File(_) => "file",
+            Source::Text(..) => "text",
+        };
+        self.voice = Some(Voice::start(
+            input,
+            self.callback(Lane::Voice(self.voice_epoch)),
+        ));
+        self.show(json!({"op":"starting","kind":kind}));
+        Ok(())
+    }
 
-fn parse_args() -> CliArgs {
-    let mut with_demo_target = false;
-    let mut demo_target_only = false;
-    let mut telemetry_path = None;
-    let mut live_origin = None;
-    let mut live_token = None;
-    let mut test_audio = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--with-demo-target" => with_demo_target = true,
-            "--demo-target-only" => demo_target_only = true,
-            "--test-audio" => test_audio = true,
-            "--telemetry" => {
-                if let Some(p) = args.next() {
-                    telemetry_path = Some(PathBuf::from(p));
+    fn agent_target(&mut self) -> Result<Option<u32>> {
+        ensure!(
+            self.voice.is_none() && !self.busy,
+            "请先结束本地语音或等待当前操作完成"
+        );
+        ensure!(self.planning.is_none(), "请先等待当前任务完成");
+        let pid = self.target.as_ref().map(|t| t.pid);
+        self.window_epoch += 1;
+        self.session = None;
+        self.bound = false;
+        self.clear();
+        self.show(json!({"op":"agent","pid":pid}));
+        Ok(pid)
+    }
+    fn submit(&mut self, text: &str, file: bool) -> Result<()> {
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 2048,
+            "请简短描述要执行的操作"
+        );
+        self.show(json!({"op":"user","text":text}));
+        let cmd = intent::parse(text);
+        if cmd == Some(Intent::Stop) {
+            self.reset();
+            return Ok(());
+        }
+        ensure!(!self.remote, "请先结束实时通话或等待智能任务完成");
+        if cmd == Some(Intent::Cancel) && self.busy {
+            self.reset();
+            return Ok(());
+        }
+        ensure!(!self.busy, "上一步仍在处理，此指令没有排队");
+        ensure!(
+            !file || cmd != Some(Intent::Confirm),
+            "录音不能确认操作，请检查后手动确认"
+        );
+        if let Some(intent @ (Intent::Confirm | Intent::Cancel | Intent::Clear)) = cmd {
+            ensure!(self.bound, "没有等待确认的操作");
+            return self.submit_window(intent, text);
+        }
+        self.plan_epoch += 1;
+        let epoch = self.plan_epoch;
+        let (tx, rx) = tokio::sync::watch::channel(Mode::Listen);
+        self.planning = Some(tx);
+        self.busy = true;
+        self.show(json!({"op":"working"}));
+        let proxy = self.proxy.clone();
+        let speak = self.callback(Lane::Plan(epoch));
+        let known = self
+            .target
+            .as_ref()
+            .map(|t| (t.pid, t.window_id))
+            .or(self.prior);
+        let agent = self.agent.clone();
+        let allow = self.intelligent;
+        let text = text.to_owned();
+        self.workers += 1;
+        tokio::spawn(async move {
+            let result = decision::resolve(text, known, agent, allow, rx, &speak).await;
+            let _ = proxy.send_event(EventMsg::Decision(epoch, result));
+        });
+        Ok(())
+    }
+    fn dispatch(&mut self, epoch: u64, result: Result<decision::Decision>) -> Result<()> {
+        self.workers = self.workers.saturating_sub(1);
+        if epoch != self.plan_epoch {
+            return Ok(());
+        }
+        self.planning = None;
+        self.busy = false;
+        match result {
+            Ok(decision::Decision::Route(t, scope, cmd, caption)) => {
+                if self.bound
+                    && self.scope == Some(scope)
+                    && self
+                        .target
+                        .as_ref()
+                        .is_some_and(|old| old.pid == t.pid && old.window_id == t.window_id)
+                {
+                    return self.submit_window(cmd, &caption);
+                }
+                self.clear();
+                self.window_epoch += 1;
+                self.bound = false;
+                self.queued = Some((cmd, caption));
+                self.scope = Some(scope);
+                self.workers += 1;
+                self.busy = true;
+                self.target = Some(t.clone());
+                self.show(json!({"op":"binding","name":t.title,"pid":t.pid}));
+                self.session = Some(session::Session::start(
+                    t,
+                    scope,
+                    self.callback(Lane::Window(self.window_epoch)),
+                ));
+            }
+            other => {
+                self.window_epoch += 1;
+                self.session = None;
+                self.scope = None;
+                self.bound = false;
+                self.target = None;
+                self.clear();
+                if let decision::Decision::Reply(message) = other? {
+                    self.show(json!({"op":"result","message":message}));
                 }
             }
-            "--live-origin" => {
-                if let Some(v) = args.next() {
-                    live_origin = Some(v);
-                }
-            }
-            "--live-token" => {
-                if let Some(v) = args.next() {
-                    live_token = Some(v);
-                }
-            }
-            _ => {}
+        }
+        Ok(())
+    }
+    fn submit_window(&mut self, intent: Intent, caption: &str) -> Result<()> {
+        if intent == Intent::Confirm && self.scope == Some(Scope::Pointer) {
+            self.panel.set_visible(false);
+            self.hidden_for_input = true;
+        }
+        self.session
+            .as_ref()
+            .context("请重新连接目标窗口")?
+            .submit(intent, caption.to_owned())?;
+        self.busy = true;
+        self.clear();
+        self.show(json!({"op":"working"}));
+        Ok(())
+    }
+    fn restore_panel(&mut self) {
+        if self.hidden_for_input {
+            self.hidden_for_input = false;
+            win_target::show_without_activation(&self.panel);
         }
     }
-    CliArgs {
-        with_demo_target,
-        demo_target_only,
-        telemetry_path,
-        live_origin,
-        live_token,
-        test_audio,
-    }
-}
-
-fn window_hwnd(window: &Window) -> u64 {
-    #[cfg(windows)]
-    {
-        window.hwnd() as u64
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = window;
-        0
-    }
-}
-
-fn append_telemetry(path: &Option<PathBuf>, controller: &HudController, event: &str) {
-    let Some(path) = path else { return };
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let snap = controller.snapshot();
-        let line = serde_json::json!({
-            "event": event,
-            "state": snap.state,
-            "gate_mode": snap.gate_mode,
-            "gate_generation": snap.gate_generation,
-            "target_hwnd": snap.target.as_ref().map(|t| format!("0x{:X}", t.hwnd)),
-            "callout_count": snap.callouts.len(),
-            "step_count": snap.steps.len(),
-            "feedback_ms": snap.last_feedback_ms,
-            "audio_level": snap.audio_level,
-            "sdk_status": snap.capabilities.sdk_status,
-        });
-        let _ = writeln!(file, "{line}");
-    }
-}
-
-fn main() {
-    let args = parse_args();
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-
-    if args.demo_target_only {
-        let target_window = WindowBuilder::new()
-            .with_title("Skydive Disposable Target")
-            .with_inner_size(LogicalSize::new(1380.0, 780.0))
-            .with_position(LogicalPosition::new(80.0, 60.0))
-            .build(&event_loop)
-            .expect("failed to create disposable target window");
-
-        let _target_webview = WebViewBuilder::new()
-            .with_html(TARGET_HTML)
-            .build(&target_window)
-            .expect("failed to create disposable target webview");
-
-        event_loop.run(move |event, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
-            if let Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } = event
-            {
-                *control_flow = ControlFlow::Exit;
+    fn command(&mut self, cmd: Command) -> Result<()> {
+        match cmd {
+            Command::Ready => {
+                let inputs = audio_io::inputs();
+                let names: Vec<_> = self
+                    .files
+                    .iter()
+                    .filter_map(|p| p.file_name())
+                    .map(|n| n.to_string_lossy())
+                    .collect();
+                self.show(
+                    json!({"op":"ready","inputs":inputs,"files":names,"hotkeys":self.shortcuts,
+                    "available":recognizer::model_dir().join("tokens.txt").is_file(),
+                    "choice":self.agent.choice,"intelligent":self.intelligent,"online":true}),
+                );
+                if std::mem::take(&mut self.start_listening) && !inputs.is_empty() {
+                    self.start(Source::Local(String::new()))?;
+                }
             }
-        });
+            Command::Catalog { agent } => {
+                let mut choice = self.agent.choice.clone();
+                if choice.agent != agent {
+                    choice = host::Choice {
+                        agent,
+                        ..Default::default()
+                    }
+                }
+                let host = self.agent.host.clone();
+                let emit = self.callback(Lane::View);
+                tokio::spawn(async move {
+                    match host.catalog(&choice).await {
+                        Ok(data) => emit(data),
+                        Err(err) => emit(json!({"op":"warning","message":err.to_string()})),
+                    }
+                });
+            }
+            Command::Configure { choice } => {
+                ensure!(!self.busy && !self.remote, "请在任务结束后切换模型");
+                dcc_skydive::cuemesh::checked_id(&choice.agent)?;
+                self.agent.choose(choice);
+                self.show(json!({"op":"configured","choice":self.agent.choice}));
+            }
+            Command::Intelligence { enabled } => self.intelligent = enabled,
+            Command::Resize { expanded } => {
+                self.panel
+                    .set_inner_size(LogicalSize::new(WIDTH, if expanded { OPEN } else { SMALL }));
+                if expanded {
+                    place_on_screen(&self.panel, false)
+                }
+            }
+            Command::Drag => {
+                let _ = self.panel.drag_window();
+            }
+            Command::Stop => self.reset(),
+            Command::Close => {
+                self.reset();
+                self.closing = Some(Instant::now() + Duration::from_secs(12));
+                self.panel.set_visible(false);
+            }
+            Command::Submit { text } => self.submit(&text, false)?,
+            Command::Listen { device } => self.start(Source::Local(device))?,
+            Command::File { index } => self.start(Source::File(
+                self.files.get(index).context("音频文件不可用")?.clone(),
+            ))?,
+            Command::Call { device } => {
+                let pid = self.agent_target()?;
+                self.start(Source::Live(self.agent.clone(), pid, device))?;
+            }
+            Command::Ask { text } => {
+                ensure!(
+                    !text.trim().is_empty() && text.len() <= 8192,
+                    "请先输入要交给 CueMesh 的任务"
+                );
+                let pid = self.agent_target()?;
+                self.show(json!({"op":"user","text":text}));
+                self.start(Source::Text(self.agent.clone(), pid, text))?;
+            }
+            Command::Hangup => self.stop_voice(Mode::Hangup),
+            Command::Mute { muted } => {
+                if let Some(v) = &self.voice {
+                    v.signal(if muted { Mode::Mute } else { Mode::Listen })
+                }
+            }
+            Command::Interrupt => {
+                if let Some(v) = &self.voice {
+                    v.signal(Mode::Interrupt)
+                }
+            }
+        }
+        Ok(())
     }
+    fn update(&mut self, lane: Lane, value: Value) -> Result<()> {
+        let op = value["op"].as_str().unwrap_or_default();
+        if matches!(op, "released" | "ended") {
+            self.workers = self.workers.saturating_sub(1);
+        }
+        match lane {
+            Lane::Plan(id) if id != self.plan_epoch => {
+                if op == "backend" {
+                    self.show(value)
+                }
+                return Ok(());
+            }
+            Lane::Voice(id) if id != self.voice_epoch => {
+                if op == "backend" {
+                    self.show(value)
+                }
+                return Ok(());
+            }
+            Lane::Window(id) if id != self.window_epoch => {
+                if op == "released" {
+                    self.show(value)
+                }
+                return Ok(());
+            }
+            _ => (),
+        }
+        match op {
+            "bound" => {
+                self.bound = true;
+                self.busy = false;
+                self.show(value);
+                if let Some((cmd, caption)) = self.queued.take() {
+                    self.submit_window(cmd, &caption)?;
+                }
+                return Ok(());
+            }
+            "lost" => {
+                self.reset();
+            }
+            "result" => {
+                self.restore_panel();
+                self.busy = false;
+                self.clear();
+                if let Some(overlay) = value.get("overlay") {
+                    let grid = overlay["grid"] == true;
+                    let rect = serde_json::from_value(overlay["rect"].clone())?;
+                    self.overlay.evaluate_script(&format!("hint({grid})"))?;
+                    win_target::overlay(&self.guide, Some(rect));
+                    self.hide =
+                        Some(Instant::now() + Duration::from_secs(if grid { 30 } else { 5 }));
+                }
+            }
+            "ended" => {
+                self.voice = None;
+                self.remote = false;
+            }
+            "final" => {
+                return self.submit(
+                    value["text"].as_str().unwrap_or_default(),
+                    value["file"] == true,
+                );
+            }
+            _ => (),
+        }
+        self.show(value);
+        Ok(())
+    }
+}
 
-    let target_window_opt = if args.with_demo_target {
-        let win = WindowBuilder::new()
-            .with_title("Skydive Disposable Target")
-            .with_inner_size(LogicalSize::new(1380.0, 780.0))
-            .with_position(LogicalPosition::new(80.0, 60.0))
-            .build(&event_loop)
-            .expect("failed to create disposable target window");
-        Some(win)
+fn place_on_screen(panel: &Window, initial: bool) {
+    if let Some(m) = panel.current_monitor().or_else(|| panel.primary_monitor()) {
+        let pos = m.position();
+        let size = m.size();
+        let panel_size = panel.outer_size();
+        let max_x = pos.x + size.width.saturating_sub(panel_size.width + 24) as i32;
+        let max_y = pos.y + size.height.saturating_sub(panel_size.height + 96) as i32;
+        let mut origin = panel.outer_position().unwrap_or(pos);
+        if initial {
+            origin = PhysicalPosition::new(max_x, pos.y + 64)
+        }
+        origin.x = origin.x.clamp(pos.x, max_x);
+        origin.y = origin.y.clamp(pos.y, max_y);
+        panel.set_outer_position(origin);
+    }
+}
+
+fn smoke(args: &[String]) -> Result<()> {
+    let _ = cua::verify_bundle()?;
+    let mut rec = recognizer::Recognizer::load(&recognizer::model_dir())?;
+    ensure!(args.len() == 3, "--self-test WAV EXPECTED");
+    let heard = rec.transcribe(std::path::Path::new(&args[1]))?;
+    ensure!(
+        heard.len() == 1
+            && intent::parse(&heard[0]).is_some()
+            && intent::parse(&heard[0]) == intent::parse(&args[2]),
+        "unexpected speech result {heard:?}"
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let desktop = if args.as_slice() == ["--desktop"] {
+        Some(Arc::new(host::Desktop::read()?))
     } else {
         None
     };
-
-    let _target_webview = target_window_opt.as_ref().map(|win| {
-        WebViewBuilder::new()
-            .with_html(TARGET_HTML)
-            .build(win)
-            .expect("failed to create disposable target webview")
+    if args.first().is_some_and(|a| a == "--self-test") {
+        return smoke(&args);
+    }
+    let files = if args.first().is_some_and(|a| a == "--voice-files") {
+        args[1..].iter().take(20).map(PathBuf::from).collect()
+    } else {
+        Vec::new()
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let _guard = runtime.enter();
+    let event_loop = EventLoopBuilder::<EventMsg>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let prior = proxy.clone();
+    runtime.spawn(async move {
+        if let Ok(items) = cua::windows().await {
+            let target = items
+                .iter()
+                .find(|w| w.is_foreground)
+                .map(|t| (t.pid, t.window_id));
+            let _ = prior.send_event(EventMsg::Foreground(target));
+        }
     });
-
-    let hud_window = WindowBuilder::new()
-        .with_title("Skydive HUD")
+    let hot = proxy.clone();
+    let shortcuts = win_target::shortcuts(move |stop| {
+        let _ = hot.send_event(EventMsg::Shortcut(stop));
+    });
+    let icon = Icon::from_resource(1, None).ok();
+    let panel = WindowBuilder::new()
+        .with_title("DCC Buddy")
+        .with_window_icon(icon.clone())
+        .with_taskbar_icon(icon)
         .with_decorations(false)
+        .with_visible(false)
         .with_transparent(true)
         .with_always_on_top(true)
         .with_resizable(false)
-        .with_inner_size(LogicalSize::new(HUD_WIDTH, HUD_HEIGHT_COLLAPSED))
-        .with_position(LogicalPosition::new(80.0, 850.0))
-        .build(&event_loop)
-        .expect("failed to create HUD window");
-
-    let overlay_window = WindowBuilder::new()
-        .with_title("Skydive Overlay")
+        .with_inner_size(LogicalSize::new(WIDTH, OPEN))
+        .build(&event_loop)?;
+    place_on_screen(&panel, true);
+    let guide = WindowBuilder::new()
+        .with_title("DCC Buddy · 指引")
         .with_decorations(false)
+        .with_skip_taskbar(true)
+        .with_visible(false)
         .with_transparent(true)
         .with_always_on_top(true)
-        .with_visible(false)
-        .with_inner_size(LogicalSize::new(320.0, 200.0))
-        .with_position(LogicalPosition::new(0.0, 0.0))
-        .build(&event_loop)
-        .expect("failed to create overlay window");
-
-    let hud_hwnd = window_hwnd(&hud_window);
-    let overlay_hwnd = window_hwnd(&overlay_window);
-
-    win_target::make_hud_no_taskbar_topmost(hud_hwnd);
-    win_target::make_overlay_click_through(overlay_hwnd);
-
-    let ipc_proxy = proxy.clone();
-    let hud_webview = WebViewBuilder::new()
-        .with_html(hud_html_with_avatars())
+        .with_resizable(false)
+        .build(&event_loop)?;
+    win_target::configure_overlay(&guide);
+    let ipc = proxy.clone();
+    let html = include_str!("../assets/hud.html")
+        .replace("__SELECTOR__", include_str!("../assets/selector.js"))
+        .replace("__TOKENS__", TOKENS)
+        .replace(
+            "__PORTRAIT__",
+            &STANDARD.encode(include_bytes!("../assets/classic-waiting.webp")),
+        )
+        .replace(
+            "__ICON__",
+            &STANDARD.encode(include_bytes!("../assets/app-64.png")),
+        );
+    let hud = WebViewBuilder::new()
+        .with_html(html)
         .with_transparent(true)
+        .with_devtools(false)
+        .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:text/html"))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |req| {
-            if let Ok(msg) = serde_json::from_str::<IpcMessage>(req.body()) {
-                let _ = ipc_proxy.send_event(UserEvent::Ipc(msg));
+            if req.body().len() < 16384
+                && let Ok(c) = serde_json::from_str(req.body())
+            {
+                let _ = ipc.send_event(EventMsg::Ui(c));
             }
         })
-        .build(&hud_window)
-        .expect("failed to create HUD webview");
-
-    let overlay_webview = WebViewBuilder::new()
-        .with_html(OVERLAY_HTML)
+        .build(&panel)?;
+    let overlay = WebViewBuilder::new()
+        .with_html(include_str!("../assets/overlay.html").replace("__TOKENS__", TOKENS))
         .with_transparent(true)
-        .build(&overlay_window)
-        .expect("failed to create overlay webview");
-
-    let mut own_hwnds = vec![hud_hwnd, overlay_hwnd];
-    if let Some(win) = target_window_opt.as_ref() {
-        own_hwnds.push(window_hwnd(win));
-    }
-
-    let mut controller = HudController::default();
-    let mut cached_targets = win_target::list_own_disposable_targets(&own_hwnds);
-    let mut last_poll = Instant::now();
-    let mut pending_guide_at: Option<Instant> = None;
-    let mut audio = LocalAudio::new(args.test_audio);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-
-    let mut voice = VoiceController::default();
-    let dcc_target = cached_targets.iter().find(|t| t.disposable).map(|disposable| DccTarget {
-        app: "skydive-sandbox".to_string(),
-        instance_id: format!("0x{:X}", disposable.hwnd),
-        pid: disposable.pid,
-    });
-    if let Some(origin) = args.live_origin.as_deref()
-        && let Ok(transport) = HttpLiveTransport::new(origin.to_string(), args.live_token.clone())
-    {
-        let client = LiveCallClient::new(Arc::new(transport));
-        voice = VoiceController::default()
-            .with_client(client, dcc_target)
-            .with_test_audio(args.test_audio);
-        controller.set_live_call_capability(origin);
-    }
-    let live_ready = voice.client().is_some();
-    let telemetry_path = args.telemetry_path.clone();
-    let append_voice_telemetry = |path: &Option<PathBuf>, event: &str, voice: &VoiceController| {
-        let Some(path) = path else { return };
-        let snap = voice.snapshot();
-        let line = serde_json::json!({
-            "event": event,
-            "voice_phase": snap.phase,
-            "voice_mode": snap.mode,
-            "call_id": snap.call_id,
-            "session_id": snap.session_id,
-            "muted": snap.muted,
-            "expanded": snap.expanded,
-            "mic_amplitude": snap.mic_amplitude,
-            "playback_amplitude": snap.playback_amplitude,
-            "turns": snap.turns.len(),
-            "interrupt_receipt": snap.interrupt_receipt,
-            "hangup_receipt": snap.hangup_receipt,
-            "first_feedback_ms": snap.first_feedback_ms,
-            "first_response_audio_ms": snap.first_response_audio_ms,
-            "stop_to_local_silence_ms": snap.stop_to_local_silence_ms,
-            "backend_cancel_ms": snap.backend_cancel_ms,
-            "status": snap.status,
-            "error": snap.error,
-            "test_audio": snap.test_audio,
-        });
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{line}");
-        }
+        .with_devtools(false)
+        .build(&guide)?;
+    panel.set_visible(true);
+    let mut agent = live_call::Conversation::default();
+    let start_listening = desktop.as_ref().is_some_and(|d| d.listen);
+    agent.choose(
+        desktop
+            .as_ref()
+            .map(|d| d.choice.clone())
+            .unwrap_or_else(host::Choice::initial),
+    );
+    agent.host.desktop = desktop;
+    let mut app = App {
+        proxy,
+        hud,
+        overlay,
+        panel,
+        guide,
+        queued: None,
+        prior: None,
+        scope: None,
+        planning: None,
+        plan_epoch: 0,
+        start_listening,
+        hidden_for_input: false,
+        intelligent: agent.host.desktop.is_some(),
+        target: None,
+        session: None,
+        voice: None,
+        agent,
+        window_epoch: 0,
+        voice_epoch: 0,
+        bound: false,
+        busy: false,
+        remote: false,
+        files,
+        hide: None,
+        shortcuts,
+        closing: None,
+        workers: 0,
     };
-
-    let push_state = |ctrl: &HudController,
-                      voice: &VoiceController,
-                      live_ready: bool,
-                      targets: &[TargetWindow],
-                      hud_wv: &wry::WebView,
-                      ov_wv: &wry::WebView,
-                      ov_hwnd: u64,
-                      hud_win: &Window| {
-        let mut snap = ctrl.snapshot();
-        let vsnap: VoiceSnapshot = voice.snapshot();
-        if vsnap.mic_amplitude > snap.audio_level {
-            snap.audio_level = vsnap.mic_amplitude;
-        } else if vsnap.playback_amplitude > snap.audio_level {
-            snap.audio_level = vsnap.playback_amplitude;
-        }
-        let snap_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
-        let voice_json = serde_json::to_string(&vsnap).unwrap_or_else(|_| "{}".to_string());
-        let targets_json = serde_json::to_string(targets).unwrap_or_else(|_| "[]".to_string());
-        let js = format!(
-            "window.__liveReady = {live_ready}; window.__skydiveUpdate && window.__skydiveUpdate({snap_json}, {targets_json}, {voice_json});"
-        );
-        let _ = hud_wv.evaluate_script(&js);
-
-        // Discrete mode heights avoid client-area churn during live capture while
-        // keeping idle compact and hiding the empty trace panel.
-        let height = if vsnap.expanded || snap.expanded {
-            HUD_HEIGHT_EXPANDED
-        } else if snap.trace_visible && !snap.steps.is_empty() {
-            HUD_HEIGHT_TRACE
-        } else {
-            HUD_HEIGHT_COLLAPSED
-        };
-        let current = hud_win.inner_size();
-        let expected = (height * hud_win.scale_factor()) as u32;
-        if current.height != expected {
-            hud_win.set_inner_size(LogicalSize::new(HUD_WIDTH, height));
-        }
-
-        let ov_visible = snap.scope_visible;
-        if let Some(ref target) = snap.target {
-            win_target::place_overlay_window(ov_hwnd, target.rect, ov_visible);
-        } else {
-            win_target::place_overlay_window(ov_hwnd, [0, 0, 1, 1], false);
-        }
-        let callouts_json =
-            serde_json::to_string(&snap.callouts).unwrap_or_else(|_| "[]".to_string());
-        let ov_js = format!(
-            "window.__skydiveOverlay && window.__skydiveOverlay({callouts_json}, {});",
-            snap.reduced_motion
-        );
-        let _ = ov_wv.evaluate_script(&ov_js);
-    };
-
-    if let Some(disposable) = cached_targets.iter().find(|t| t.disposable).cloned() {
-        controller.select_target(disposable);
-        append_telemetry(&telemetry_path, &controller, "auto_select_disposable");
-    }
-
-    event_loop.run(move |event, _, control_flow| {
-        let next_tick = Instant::now() + Duration::from_millis(45);
-        *control_flow = ControlFlow::WaitUntil(next_tick);
-
-        match event {
-            Event::UserEvent(UserEvent::Ipc(msg)) => {
-                let event_name;
-                match msg {
-                    IpcMessage::Ready => {
-                        cached_targets = win_target::list_own_disposable_targets(&own_hwnds);
-                        if controller.target().is_none()
-                            && let Some(t) = cached_targets.iter().find(|t| t.disposable).cloned()
-                        {
-                            controller.select_target(t);
-                        }
-                        event_name = "ready";
-                    }
-                    IpcMessage::DragWindow => {
-                        let _ = hud_window.drag_window();
-                        return;
-                    }
-                    IpcMessage::SubmitPrompt { prompt } => {
-                        controller.submit_prompt(&prompt);
-                        if controller.state() == session::HudState::Thinking {
-                            pending_guide_at = Some(Instant::now() + Duration::from_millis(260));
-                        }
-                        event_name = "submit_prompt";
-                    }
-                    IpcMessage::RequestListening => {
-                        controller.request_listening();
-                        event_name = "request_listening";
-                    }
-                    IpcMessage::ClearOverlays => {
-                        pending_guide_at = None;
-                        controller.clear_overlays();
-                        event_name = "clear_overlays";
-                    }
-                    IpcMessage::Pause => {
-                        pending_guide_at = None;
-                        controller.pause();
-                        event_name = "pause";
-                    }
-                    IpcMessage::ResumeGuidance => {
-                        controller.resume_guidance();
-                        event_name = "resume_guidance";
-                    }
-                    IpcMessage::Stop => {
-                        pending_guide_at = None;
-                        controller.stop();
-                        event_name = "stop";
-                    }
-                    IpcMessage::ToggleExpanded => {
-                        controller.toggle_expanded();
-                        event_name = "toggle_expanded";
-                    }
-                    IpcMessage::ToggleTrace => {
-                        controller.toggle_trace();
-                        event_name = "toggle_trace";
-                    }
-                    IpcMessage::ToggleAvatar => {
-                        controller.toggle_avatar();
-                        event_name = "toggle_avatar";
-                    }
-                    IpcMessage::ToggleReducedMotion => {
-                        controller.toggle_reduced_motion();
-                        event_name = "toggle_reduced_motion";
-                    }
-                    IpcMessage::RequestControlMode => {
-                        controller.request_control_mode();
-                        event_name = "request_control_mode";
-                    }
-                    IpcMessage::RefreshTargets => {
-                        cached_targets = win_target::list_own_disposable_targets(&own_hwnds);
-                        event_name = "refresh_targets";
-                    }
-                    IpcMessage::SelectTarget { hwnd } => {
-                        pending_guide_at = None;
-                        cached_targets = win_target::list_own_disposable_targets(&own_hwnds);
-                        if let Some(found) = cached_targets.iter().find(|t| t.hwnd == hwnd).cloned()
-                        {
-                            controller.select_target(found);
-                        }
-                        event_name = "select_target";
-                    }
-                    IpcMessage::ObservedInput { x, y, label } => {
-                        controller.record_observed_input(x, y, &label);
-                        event_name = "observed_input";
-                    }
-                    IpcMessage::StartVoiceCall => {
-                        let (pc, offer_sdp) = match rt.block_on(webrtc_peer::create_offer(
-                            Duration::from_millis(800),
-                        )) {
-                            Ok(negotiated) => negotiated,
-                            Err(err) => {
-                                voice.apply_event(&live_call::LiveEvent {
-                                    seq: u64::MAX,
-                                    event: "live.session.warning".to_string(),
-                                    data: serde_json::json!({"error": err.to_string()}),
-                                });
-                                append_voice_telemetry(&telemetry_path, "webrtc_offer_failed", &voice);
-                                event_name = "voice_offer_failed";
-                                append_telemetry(&telemetry_path, &controller, event_name);
-                                push_state(
-                                    &controller,
-                                    &voice,
-                                    live_ready,
-                                    &cached_targets,
-                                    &hud_webview,
-                                    &overlay_webview,
-                                    overlay_hwnd,
-                                    &hud_window,
-                                );
-                                return;
-                            }
-                        };
-                        match voice.start_voice_call(&offer_sdp) {
-                            Ok(call_value) => {
-                                if let Some(answer) = call_value.get("sdp").and_then(serde_json::Value::as_str) {
-                                    let _ = rt.block_on(webrtc_peer::apply_answer(&pc, answer));
-                                }
-                                if let Err(err) = audio.start_capture() {
-                                    voice.set_muted(true);
-                                    voice.apply_event(&live_call::LiveEvent {
-                                        seq: u64::MAX,
-                                        event: "live.session.warning".to_string(),
-                                        data: serde_json::json!({"error": err}),
-                                    });
-                                } else {
-                                    let _ = audio.start_playback();
-                                }
-                                controller.set_audio_level(0.0);
-                            }
-                            Err(err) => {
-                                let _ = rt.block_on(async { pc.close().await });
-                                voice.apply_event(&live_call::LiveEvent {
-                                    seq: u64::MAX,
-                                    event: "live.session.warning".to_string(),
-                                    data: serde_json::json!({"error": err.to_string()}),
-                                });
-                            }
-                        }
-                        event_name = "start_voice_call";
-                    }
-                    IpcMessage::ToggleMute => {
-                        let next = !voice.muted();
-                        voice.set_muted(next);
-                        if next {
-                            audio.stop_capture();
-                        } else if let Err(err) = audio.start_capture() {
-                            voice.set_muted(true);
-                            voice.apply_event(&live_call::LiveEvent {
-                                seq: u64::MAX,
-                                event: "live.session.warning".to_string(),
-                                data: serde_json::json!({"error": err}),
-                            });
-                        }
-                        event_name = "toggle_mute";
-                    }
-                    IpcMessage::Hangup => {
-                        audio.stop_capture();
-                        audio.stop_playback();
-                        if let Err(err) = voice.hangup() {
-                            voice.apply_event(&live_call::LiveEvent {
-                                seq: u64::MAX,
-                                event: "live.session.warning".to_string(),
-                                data: serde_json::json!({"error": err.to_string()}),
-                            });
-                        }
-                        controller.set_audio_level(0.0);
-                        event_name = "hangup";
-                    }
-                    IpcMessage::InterruptVoice => {
-                        audio.stop_playback();
-                        if let Err(err) = voice.interrupt() {
-                            voice.apply_event(&live_call::LiveEvent {
-                                seq: u64::MAX,
-                                event: "live.session.warning".to_string(),
-                                data: serde_json::json!({"error": err.to_string()}),
-                            });
-                        }
-                        controller.set_audio_level(0.0);
-                        event_name = "interrupt_voice";
-                    }
-                    IpcMessage::VoiceUtterance { text } => {
-                        if voice.mode() == VoiceMode::Voice {
-                            if let Err(err) = voice.submit_final_utterance(&text) {
-                                voice.apply_event(&live_call::LiveEvent {
-                                    seq: u64::MAX,
-                                    event: "live.session.warning".to_string(),
-                                    data: serde_json::json!({"error": err.to_string()}),
-                                });
-                            }
-                            event_name = "voice_utterance";
-                        } else {
-                            controller.submit_prompt(&text);
-                            if controller.state() == session::HudState::Thinking {
-                                pending_guide_at = Some(Instant::now() + Duration::from_millis(260));
-                            }
-                            event_name = "submit_prompt";
-                        }
-                    }
-                    IpcMessage::ToggleVoiceExpanded => {
-                        voice.toggle_expanded();
-                        controller.toggle_expanded();
-                        event_name = "toggle_voice_expanded";
-                    }
+    event_loop.run(move |event, _, flow| {
+        let result = match event {
+            Event::UserEvent(EventMsg::Ui(cmd)) if app.closing.is_none() => app.command(cmd),
+            Event::UserEvent(EventMsg::Update(lane, value)) => app.update(lane, value),
+            Event::UserEvent(EventMsg::Decision(id, d)) => app.dispatch(id, d),
+            Event::UserEvent(EventMsg::Foreground(target)) => {
+                if target.is_some() {
+                    app.prior = target;
                 }
-                append_telemetry(&telemetry_path, &controller, event_name);
-                append_voice_telemetry(&telemetry_path, event_name, &voice);
-                push_state(
-                    &controller,
-                    &voice,
-                    live_ready,
-                    &cached_targets,
-                    &hud_webview,
-                    &overlay_webview,
-                    overlay_hwnd,
-                    &hud_window,
-                );
+                Ok(())
             }
-            Event::MainEventsCleared => {
-                let mut state_changed = false;
-                if let Some(due) = pending_guide_at
-                    && Instant::now() >= due
-                {
-                    pending_guide_at = None;
-                    controller.show_guidance_for_prompt();
-                    append_telemetry(&telemetry_path, &controller, "show_guidance");
-                    state_changed = true;
-                }
-
-                if voice.is_active() {
-                    let samples = if voice.muted() {
-                        Vec::new()
-                    } else {
-                        audio.capture_frame()
-                    };
-                    let mic_level = voice.capture_pcm16(&samples, 0.1);
-                    let out_samples = audio.playback_frame();
-                    let playback_level = voice.playback_pcm16(&out_samples, 0.1);
-                    if !out_samples.is_empty() && voice.phase() == VoicePhase::Thinking {
-                        voice.note_response_audio_started();
-                    }
-                    controller.set_audio_level(mic_level.max(playback_level));
-                    if mic_level > 0.001 || playback_level > 0.001 {
-                        state_changed = true;
-                    }
-                    match voice.poll_events() {
-                        Ok(accepted) if accepted > 0 => {
-                            append_voice_telemetry(&telemetry_path, "voice_sse", &voice);
-                            state_changed = true;
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            voice.apply_event(&live_call::LiveEvent {
-                                seq: u64::MAX,
-                                event: "live.session.warning".to_string(),
-                                data: serde_json::json!({"error": err.to_string()}),
-                            });
-                            append_voice_telemetry(&telemetry_path, "voice_sse_error", &voice);
-                            state_changed = true;
-                        }
-                    }
-                    if voice.phase() == VoicePhase::Listening && out_samples.is_empty() {
-                        // Keep raw capture active only while the microphone is unmuted.
-                    }
+            Event::UserEvent(EventMsg::Shortcut(stop)) if app.closing.is_none() => {
+                if stop {
+                    app.reset()
                 } else {
-                    controller.set_audio_level(0.0);
+                    app.panel.set_minimized(false);
+                    app.panel.set_visible(true);
+                    app.panel.set_focus();
                 }
-
-                if last_poll.elapsed() >= Duration::from_millis(80) {
-                    last_poll = Instant::now();
-                    if let Some(target_hwnd) = controller.target().map(|t| t.hwnd) {
-                        match win_target::query_target_rect(target_hwnd) {
-                            Some(rect) => {
-                                if controller.update_target_rect(rect)
-                                    && !controller.callouts().is_empty()
-                                {
-                                    win_target::place_overlay_window(overlay_hwnd, rect, true);
-                                }
-                            }
-                            None => {
-                                pending_guide_at = None;
-                                controller.invalidate_target();
-                                append_telemetry(&telemetry_path, &controller, "target_invalid");
-                                state_changed = true;
-                            }
-                        }
-                    }
-                }
-
-                if state_changed {
-                    push_state(
-                        &controller,
-                        &voice,
-                        live_ready,
-                        &cached_targets,
-                        &hud_webview,
-                        &overlay_webview,
-                        overlay_hwnd,
-                        &hud_window,
-                    );
-                }
+                Ok(())
             }
             Event::WindowEvent {
-                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
-            } if window_id == hud_window.id()
-                || target_window_opt
-                    .as_ref()
-                    .is_some_and(|w| w.id() == window_id) =>
-            {
-                *control_flow = ControlFlow::Exit;
-            }
-            _ => {}
+            } => app.command(Command::Close),
+            _ => Ok(()),
+        };
+        if let Err(err) = result {
+            app.warn(&err.to_string())
         }
+        if app.hide.is_some_and(|t| Instant::now() >= t) {
+            app.clear()
+        }
+        *flow = if let Some(deadline) = app.closing {
+            if app.workers == 0 || Instant::now() >= deadline {
+                ControlFlow::Exit
+            } else {
+                ControlFlow::WaitUntil(deadline)
+            }
+        } else if let Some(t) = app.hide {
+            ControlFlow::WaitUntil(t)
+        } else {
+            ControlFlow::Wait
+        };
     });
 }

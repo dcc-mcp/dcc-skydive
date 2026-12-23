@@ -1,347 +1,382 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN" data-dcc-theme="dark">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Skydive Island</title>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>DCC Buddy</title>
 <style>
-  :root {
-    --border: rgba(125, 211, 252, 0.28);
-    --text: #edf4fa;
-    --muted: #93a8bc;
-    --dim: #64748b;
-    --cyan: #65d6ef;
-    --state-color: #64748b;
-    --amp: 0;
-    --font: "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-    --mono: "Cascadia Code", Consolas, "SF Mono", monospace;
-  }
-
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body {
-    width: 100%; height: 100%; overflow: hidden; background: transparent;
-    color: var(--text); font-family: var(--font); -webkit-font-smoothing: antialiased;
-    user-select: none;
-  }
-
-  .shell {
-    width: 100%; height: 100%;
-    display: flex; flex-direction: column;
-    background: radial-gradient(circle at 14% 50%, rgba(56,189,248,0.14), transparent 46%),
-                linear-gradient(180deg, rgba(11,19,30,0.96), rgba(7,12,20,0.96));
-    border: 1px solid var(--border); border-radius: 26px;
-    box-shadow: 0 14px 38px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.08);
-    overflow: hidden;
-  }
-
-  .island-bar {
-    display: flex; align-items: center; gap: 8px;
-    padding: 8px 12px; min-height: 62px; cursor: grab;
-  }
-  .island-bar:active { cursor: grabbing; }
-
-  .orb-wrap {
-    position: relative; width: 46px; height: 46px; flex: 0 0 46px;
-    display: grid; place-items: center;
-  }
-  .orb {
-    width: calc(30px + var(--amp) * 12px);
-    height: calc(30px + var(--amp) * 12px);
-    border-radius: calc(15px + var(--amp) * 8px);
-    background: radial-gradient(circle at 32% 30%, #e0f2fe 0%, var(--state-color) 44%, rgba(8,13,22,0.92) 88%);
-    box-shadow: 0 0 0 1px rgba(186,230,253,0.36), 0 0 calc(12px + var(--amp) * 22px) var(--state-color);
-    transition: width 70ms linear, height 70ms linear, border-radius 70ms linear, box-shadow 70ms linear;
-  }
-  .orb-ring {
-    position: absolute; inset: 2px; border-radius: 50%;
-    border: 1px dashed color-mix(in srgb, var(--state-color) 58%, transparent);
-    opacity: calc(0.35 + var(--amp) * 0.65);
-    transform: scale(calc(1 + var(--amp) * 0.25));
-    pointer-events: none;
-  }
-
-  .caption-col { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding-left: 4px; }
-  .state-row { display: flex; align-items: center; gap: 6px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--state-color); box-shadow: 0 0 7px var(--state-color); }
-  .state-label { font-size: 11px; font-weight: 650; white-space: nowrap; }
-  .caption-text {
-    font-size: 10.5px; color: var(--muted);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .caption-text.warning { color: #fbbf24; }
-
-  .icon-btn {
-    width: 32px; height: 32px; flex: 0 0 32px;
-    display: inline-grid; place-items: center; padding: 0;
-    border-radius: 10px; border: 1px solid rgba(148,163,184,0.24);
-    background: rgba(30,41,59,0.72); color: #cbd5e1;
-    transition: background 110ms ease, border-color 110ms ease, transform 70ms ease;
-  }
-  .icon-btn svg { width: 16px; height: 16px; display: block; }
-  .icon-btn:hover:not(:disabled) { background: rgba(51,65,85,0.86); border-color: rgba(125,211,252,0.44); }
-  .icon-btn:active:not(:disabled) { transform: translateY(1px); }
-  .icon-btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
-  .icon-btn:disabled { opacity: 0.38; cursor: not-allowed; }
-  .icon-btn[aria-pressed="true"] { background: rgba(14,165,233,0.26); border-color: rgba(56,189,248,0.62); color: #e0f2fe; }
-  .icon-btn.mic-on { background: rgba(52,211,153,0.25); border-color: rgba(52,211,153,0.66); color: #d1fae5; }
-  .icon-btn.stop { background: rgba(244,63,94,0.2); border-color: rgba(251,113,133,0.64); color: #ffe4e6; }
-  .icon-btn.stop svg { width: 13px; height: 13px; }
-
-  /* Voice mode hides the composer; text mode shows it. */
-  .composer { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-  body[data-mode="voice"] .composer { display: none; }
-  .prompt-input {
-    width: 190px; height: 30px; padding: 0 9px; border-radius: 9px;
-    border: 1px solid rgba(148,163,184,0.26);
-    background: rgba(15,23,38,0.9); color: var(--text);
-    font-family: var(--font); font-size: 11.5px; outline: none; user-select: text;
-  }
-  .prompt-input::placeholder { color: var(--dim); }
-  .prompt-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(101,214,239,0.18); }
-
-  .expanded-view {
-    display: none; flex-direction: column; gap: 8px;
-    padding: 10px 12px; border-top: 1px solid rgba(125,211,252,0.18);
-    background: rgba(7,12,20,0.96); flex: 1 1 auto; overflow-y: auto;
-  }
-  body.expanded .expanded-view { display: flex; }
-  .section-title {
-    font-family: var(--mono); font-size: 9px; letter-spacing: 0.08em;
-    color: var(--cyan); text-transform: uppercase;
-  }
-  .transcript {
-    display: flex; flex-direction: column; gap: 6px; max-height: 168px; overflow-y: auto;
-  }
-  .turn {
-    padding: 6px 9px; border-radius: 9px; font-size: 11px; line-height: 1.35;
-    border: 1px solid rgba(148,163,184,0.14); background: rgba(15,23,38,0.76);
-  }
-  .turn.user { border-left: 2px solid var(--cyan); }
-  .turn.assistant { border-left: 2px solid #34d399; }
-  .turn-meta {
-    font-family: var(--mono); font-size: 8.5px; letter-spacing: 0.05em;
-    color: var(--muted); margin-bottom: 2px;
-  }
-  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-  .card {
-    padding: 7px 9px; border-radius: 9px;
-    border: 1px solid rgba(148,163,184,0.16); background: rgba(15,23,38,0.72);
-  }
-  .kv { display: flex; justify-content: space-between; font-size: 10px; line-height: 1.5; gap: 8px; }
-  .kv span:first-child { color: var(--muted); }
-  .kv span:last-child { color: var(--text); font-family: var(--mono); font-size: 9.5px; }
-  .steps { display: flex; flex-direction: column; gap: 2px; }
-  .step {
-    display: grid; grid-template-columns: 22px minmax(80px,1.2fr) minmax(70px,1fr) 52px 72px;
-    gap: 6px; align-items: center; padding: 2px 5px; font-size: 10.5px;
-    border-left: 2px solid transparent; color: #9bb0c2;
-  }
-  .step.active { background: rgba(24,50,63,0.85); border-left-color: var(--cyan); }
-  .step.done { border-left-color: #70d7bb; }
-  .step.stopped { border-left-color: #f69da5; }
-  .step span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .buddy-row { display: flex; align-items: center; gap: 8px; }
-  #buddy-img { width: 36px; height: 36px; object-fit: contain; filter: drop-shadow(0 4px 5px rgba(0,0,0,0.6)); }
-  .buddy-meta { font-family: var(--mono); font-size: 8px; color: var(--cyan); }
-  .buddy-text { font-size: 10px; line-height: 1.3; color: #e2edf6; }
-
-  @media (prefers-reduced-motion: reduce) {
-    *, *:before, *:after { animation: none !important; transition: none !important; }
-  }
-</style>
-</head>
-<body class="motion-on" data-state="idle" data-mode="text">
-<div class="shell">
-  <div class="island-bar" id="drag-bar">
-    <div class="orb-wrap" title="Measured audio amplitude orb">
-      <div class="orb-ring"></div>
-      <div class="orb"></div>
-    </div>
-
-    <div class="caption-col">
-      <div class="state-row"><span class="dot"></span><span class="state-label" id="state-label">Quiet</span></div>
-      <span class="caption-text" id="caption-text">Ready</span>
-    </div>
-
-    <form class="composer" id="prompt-form">
-      <input id="prompt-input" class="prompt-input" type="text" placeholder="Ask or guide..." aria-label="Guidance request" autocomplete="off" />
-      <button type="submit" class="icon-btn" id="send-btn" aria-label="Send guidance request" title="Send (Enter)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
-      </button>
-    </form>
-
-    <button type="button" class="icon-btn" id="mic-btn" aria-label="Start voice call" title="Start voice call (explicit microphone permission)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>
-    </button>
-    <button type="button" class="icon-btn" id="mute-btn" aria-label="Mute microphone" title="Mute microphone (call stays active)">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="m16 9 5 6M21 9l-5 6"/></svg>
-    </button>
-    <button type="button" class="icon-btn" id="hangup-btn" aria-label="End voice call" title="Hang up / switch to text">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.9a2 2 0 0 1-.5 2.1L8.1 9.9a16 16 0 0 0 6 6l1.2-1.2a2 2 0 0 1 2.1-.5c.9.3 1.9.6 2.9.7a2 2 0 0 1 1.7 2z"/></svg>
-    </button>
-    <button type="button" class="icon-btn stop" id="stop-btn" aria-label="Stop task immediately" title="Stop task (Esc)">
-      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
-    </button>
-    <button type="button" class="icon-btn" id="expand-btn" aria-label="Expand conversation and details" title="Expand / collapse" aria-expanded="false">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-    </button>
-  </div>
-
-  <div class="expanded-view">
-    <div class="section-title">Conversation · same session</div>
-    <div class="transcript" id="transcript"></div>
-    <div class="kv-grid">
-      <div class="card">
-        <div class="section-title">Live Call</div>
-        <div class="kv"><span>Phase</span><span id="kv-phase">quiet</span></div>
-        <div class="kv"><span>Mode</span><span id="kv-mode">text</span></div>
-        <div class="kv"><span>Call ID</span><span id="kv-call">none</span></div>
-        <div class="kv"><span>Session</span><span id="kv-session">voice-session-1</span></div>
-        <div class="kv"><span>Mic level</span><span id="kv-mic">0.00</span></div>
-        <div class="kv"><span>Output level</span><span id="kv-playback">0.00</span></div>
-      </div>
-      <div class="card">
-        <div class="section-title">Timing &amp; Gate</div>
-        <div class="kv"><span>First feedback</span><span id="kv-first">--</span></div>
-        <div class="kv"><span>Speech response</span><span id="kv-response">--</span></div>
-        <div class="kv"><span>Stop to silence</span><span id="kv-silence">--</span></div>
-        <div class="kv"><span>Backend cancel</span><span id="kv-cancel">--</span></div>
-        <div class="kv"><span>Target</span><span id="kv-target">none</span></div>
-        <div class="kv"><span>Capability</span><span id="kv-cap">not_connected</span></div>
-      </div>
-    </div>
-    <div class="section-title">Task trace &amp; receipts</div>
-    <div class="steps" id="steps"></div>
-    <div class="buddy-row">
-      <img id="buddy-img" src="__BUDDY_ICON__" alt="Agent Buddy companion" />
-      <div><div class="buddy-meta" id="buddy-meta">AGENT BUDDY / IDLE</div><div class="buddy-text" id="buddy-text">Ready.</div></div>
-    </div>
-  </div>
+__TOKENS__
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{background:transparent;color:var(--dcc-text);height:100%;margin:0;overflow:hidden}
+body,input,button,select,textarea{font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif}
+body{padding:6px;user-select:none}
+main{height:100%;display:flex;flex-direction:column;border:1px solid var(--dcc-line);background:linear-gradient(130deg,#162b43 0%,var(--dcc-panel) 40%,#101e34 100%);border-radius:var(--dcc-radius-16);box-shadow:0 2px 5px #0004;padding:10px 14px;gap:8px}
+header,.row,.flex,footer{display:flex;align-items:center;gap:8px;min-width:0}
+header{flex:none;height:48px}
+h1{margin:0;font:650 16px/22px "Segoe UI",sans-serif;letter-spacing:.1px;white-space:nowrap}
+.grow{flex:1;min-width:0}
+small,.label{display:block;color:var(--dcc-secondary);font-size:12px;line-height:18px}
+button,select,textarea{border:none;color:var(--dcc-text);background:var(--dcc-inset);border-radius:var(--dcc-radius-8)}
+button,select{display:inline-flex;justify-content:center;align-items:center;height:40px;gap:6px;white-space:nowrap;padding:0 12px;cursor:pointer;transition:background var(--dcc-press),color var(--dcc-press)}
+button:hover,select:hover{background:var(--dcc-line)}
+button:active{color:var(--dcc-pressed)}
+button svg{width:19px;height:19px;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
+button.icon{background:none;width:36px;padding:0;flex:none;color:var(--dcc-secondary)}
+button.icon:hover,button.active{color:var(--dcc-action);background:var(--dcc-inset)}
+button.stop{color:var(--dcc-danger);background:#482c41;height:42px;min-width:78px}
+button.stop:hover{background:#65334b}
+button.stop svg{fill:currentColor;width:14px}
+button.primary{background:var(--dcc-action);color:var(--dcc-on-action);font-weight:650}
+button.primary:hover{background:var(--dcc-hover)}
+button:disabled,select:disabled{opacity:.52;cursor:default}
+button:focus-visible,select:focus-visible,textarea:focus-visible{outline:var(--dcc-focus-width) solid var(--dcc-focus);outline-offset:var(--dcc-focus-offset)}
+#drag{cursor:move}
+#mic{position:relative;isolation:isolate;flex:none;width:44px;height:44px;border-radius:50%;padding:0;background:#24405b;color:var(--dcc-action);box-shadow:inset 0 0 0 1px #57d4f34d}
+#mic:before{content:"";position:absolute;inset:2px;border-radius:50%;z-index:-1;transform:scale(calc(1 + .21 * var(--rms,0)));background:radial-gradient(circle at 28% 18%,#abebff,#3fc9e3 48%,#4877cf);opacity:0}
+#mic.live:before{opacity:1}
+#mic.live{color:var(--dcc-on-action);box-shadow:0 0 15px #16b9e651}
+#mic.output:before{background:radial-gradient(circle at 28% 18%,#e8f9ff,#93d0ff,#7d91fa)}
+#mic svg{width:22px;height:22px}
+#state{display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden}
+#state:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.liveText{color:var(--dcc-success)}
+#summary{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--dcc-secondary);line-height:24px;min-height:24px}
+#summary.warn,.warn{color:var(--dcc-warning)}
+#summary.good,.good{color:var(--dcc-success)}
+select{min-width:0;text-overflow:ellipsis;padding:0 6px 0 10px}
+#scope{width:86px}
+#details{display:flex;flex:1;min-height:0;flex-direction:column;gap:8px}
+#route{font:12px/18px Consolas,monospace;color:var(--dcc-secondary);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;user-select:text}
+#timeline{overflow:auto;flex:1;min-height:0;scrollbar-width:thin;scrollbar-color:var(--dcc-line) transparent;padding:4px 4px 0 0;user-select:text}
+#intro{display:flex;align-items:center;gap:18px;height:100%;padding:2px 10px}
+#intro img{width:74px;height:74px;object-fit:contain}
+#intro p{font-size:13px;color:var(--dcc-secondary);margin:6px 0}
+#intro strong{font-size:16px}
+.bubble{max-width:92%;width:fit-content;overflow-wrap:anywhere;white-space:pre-line;margin:0 0 10px;padding:4px 2px;line-height:1.6}
+.mine{margin-left:auto;padding:7px 12px;border-radius:12px 12px 3px 12px;background:var(--dcc-inset)}
+.note{font-size:12px;color:var(--dcc-secondary)}
+#question{background:var(--dcc-canvas);border:1px solid var(--dcc-line);border-radius:12px;padding:6px 8px;gap:6px}
+textarea{resize:none;line-height:22px;padding:8px;height:42px;background:transparent;user-select:text;scrollbar-width:thin}
+textarea::placeholder{color:var(--dcc-secondary)}
+#send{width:40px;padding:0;flex:none}
+#settings{flex:1;overflow:auto;min-height:0;padding:2px;scrollbar-width:thin}
+#settings .row{margin:7px 0}
+#settings small{font-size:12px}
+#binding{padding:0 14px}
+#actions{border-top:1px solid var(--dcc-line);padding-top:8px}
+#actions button{height:34px}
+#confirmation{display:flex;align-items:center;gap:8px}
+#confirmation span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#avatar{width:20px;height:20px}
+#expand svg{transition:transform var(--dcc-enter) var(--dcc-ease)}
+.compact #expand svg{transform:rotate(180deg)}
+.compact #details{display:none}
+.compact main{justify-content:center;gap:6px}
+.compact #gear,.compact #exit{display:none}
+.compact #summary{color:var(--dcc-text)}
+#targetName{max-width:235px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#clear{width:32px;height:32px}
+@media (prefers-reduced-motion:reduce){#mic:before{transform:none}*{transition:none!important}}
+#modelsPanel{overflow-y:auto;min-height:0;flex:1;scrollbar-width:thin;padding:3px}
+#modelsPanel .row{margin-bottom:8px}
+#models{margin-bottom:8px}
+#models section>div:first-child{display:flex;justify-content:space-between;color:var(--dcc-secondary);font-size:12px}
+#models .relative{position:relative;margin:4px 0}
+#models .relative>svg{position:absolute;top:11px;left:10px;color:var(--dcc-secondary)}
+#models input{border:1px solid var(--dcc-line);color:var(--dcc-text);width:100%;background:var(--dcc-canvas);border-radius:8px;padding:5px 10px 5px 30px}
+#models .dcc-scroll-thin{overflow:auto;max-height:128px;scrollbar-width:thin}
+#models button{width:100%;height:34px;background:transparent;color:var(--dcc-secondary);justify-content:space-between;text-align:left}
+#models button:hover{background:var(--dcc-inset)}
+#models button[aria-pressed=true]{background:var(--dcc-inset);color:var(--dcc-action)}
+#models button span:first-child{flex:1;text-overflow:ellipsis;min-width:0;overflow:hidden}
+#models button span:nth-child(2){font-size:11px}
+#testFiles{display:flex;gap:4px;overflow-x:auto;flex:none;scrollbar-width:thin}
+#testFiles button{height:32px;font-size:12px;padding:0 8px}
+#targetRow button{height:34px;font-size:13px}
+#picker{min-width:0;max-width:310px;overflow:hidden;text-overflow:ellipsis;display:block;text-align:left}
+#picker svg{width:15px;height:15px;vertical-align:middle;margin-right:6px}
+#ai[aria-pressed=true]{color:var(--dcc-success)}
+#ai{flex:none;margin-left:auto}
+#intro{padding:0 4px}
+#intro img{height:84px;width:84px}
+#intro p{line-height:1.8}
+#confirmation{padding:4px 0}
+#confirmation span{white-space:normal;max-height:44px}
+#route{font-size:11px}
+body{background:transparent}
+</style></head>
+<body>
+<main>
+<header>
+<button id="mic" title="开启本地语音" aria-label="开启本地语音" data-icon="mic"></button>
+<div id="drag" class="grow"><h1>DCC Buddy</h1><small id="state" role="status">麦克风关闭</small></div>
+<button hidden class="icon" id="interrupt" data-icon="break" title="打断回复" aria-label="打断回复"></button>
+<button hidden class="icon" id="hangup" data-icon="hangup" title="挂断通话，保留任务" aria-label="挂断通话"></button>
+<button class="icon" id="gear" title="语音和智能任务" aria-label="语音和智能任务" data-icon="tune"></button>
+<button class="icon" id="expand" title="收起" aria-label="收起" data-icon="up"></button>
+<button id="stop" class="stop" title="停止语音和操作 · Esc" data-icon="stop">停止</button>
+<button id="exit" class="icon" title="关闭 DCC Buddy" aria-label="关闭" data-icon="close"></button>
+</header>
+<div class="row"><div id="summary" class="grow" aria-live="polite">说出要做的事，我会找到对应的应用</div>
+<button class="icon" hidden id="clear" title="清除指引" aria-label="清除指引" data-icon="close"></button></div>
+<section id="details">
+<div class="row" id="targetRow">
+<button id="picker" data-icon="tune" title="切换运行器与模型">模型与运行器</button>
+<button class="grow" id="ai" aria-pressed="false" title="允许把复杂任务的文字发送给 CueMesh">本地模式</button>
 </div>
+<div id="modelsPanel" hidden>
+  <div class="row"><label for="runtime">运行器</label><select id="runtime" class="grow"></select><button class="icon" id="reload" title="刷新运行器" aria-label="刷新运行器" data-icon="refresh"></button></div>
+  <div id="models"></div>
+  <div class="row"><select id="effort" class="grow" aria-label="推理力度"></select><select id="tier" class="grow" aria-label="速度"></select><button id="done" class="primary">完成</button></div>
+</div>
+<div id="testFiles" hidden></div><small id="route">本地识别 · 尚未共享画面</small>
+<div id="timeline" role="log" aria-label="会话记录">
+<div id="intro"><img src="data:image/webp;base64,__PORTRAIT__" alt="小L"><div class="grow"><strong id="title">今天想做什么？</strong><p id="example">“把 PPT 这页标题改成微软雅黑”<br>“在 Blender 里做一个马克杯”</p><small>也可以说“打开计算器”或“按下 Shift 加 A”</small></div></div>
+</div>
+<div id="settings" hidden>
+<div class="row"><label for="device">麦克风</label><select class="grow" id="device"></select></div>
 
-<script>
-  const AVATARS = __AVATAR_MAP__;
-  const COLORS = {
-    idle: "#64748b", listening: "#38bdf8", thinking: "#7dd3fc", guiding: "#34d399",
-    working: "#22d3ee", awaiting_approval: "#e7c47c", paused: "#f59e0b",
-    stopped: "#fb7185", warning: "#fbbf24", success: "#34d399",
-    dialing: "#38bdf8", speaking: "#34d399", disconnected: "#94a3b8", error: "#fb7185"
-  };
-  let currentVoice = null;
-
-  function send(msg) {
-    if (window.ipc && typeof window.ipc.postMessage === "function") {
-      window.ipc.postMessage(JSON.stringify(msg));
-    }
-  }
-  const ms = (v) => v === null || v === undefined ? "--" : `${Number(v).toFixed(2)} ms`;
-
-  window.__skydiveUpdate = function(snapshot, targets, voice) {
-    currentVoice = voice;
-    document.body.dataset.mode = voice.mode;
-    document.body.classList.toggle("expanded", Boolean(voice.expanded));
-    const phase = voice.phase;
-    document.body.dataset.state = phase;
-    const amplitude = Math.max(0, Math.min(1, Math.max(voice.mic_amplitude, voice.playback_amplitude)));
-    document.documentElement.style.setProperty("--amp", String(amplitude));
-    document.documentElement.style.setProperty("--state-color", COLORS[phase] || COLORS[snapshot.state] || "#64748b");
-
-    document.getElementById("state-label").textContent = voice.phase_label;
-    const caption = document.getElementById("caption-text");
-    caption.textContent = voice.error || voice.status || snapshot.caption;
-    caption.classList.toggle("warning", Boolean(voice.error) || phase === "error" || phase === "disconnected");
-
-    const inCall = voice.mode === "voice" && Boolean(voice.call_id);
-    const mic = document.getElementById("mic-btn");
-    mic.disabled = !Boolean(window.__liveReady) && !inCall;
-    mic.classList.toggle("mic-on", inCall && !voice.muted);
-    mic.setAttribute("aria-pressed", String(inCall && !voice.muted));
-    mic.setAttribute("aria-label", inCall ? "Voice call active" : "Start voice call");
-    mic.title = inCall ? "Voice call active" : "Start voice call (explicit microphone permission)";
-    document.getElementById("mute-btn").disabled = !inCall;
-    document.getElementById("mute-btn").setAttribute("aria-pressed", String(voice.muted));
-    document.getElementById("mute-btn").setAttribute("aria-label", voice.muted ? "Unmute microphone" : "Mute microphone");
-    document.getElementById("hangup-btn").disabled = !inCall;
-    document.getElementById("stop-btn").setAttribute("aria-label", "Stop task immediately");
-    document.getElementById("expand-btn").setAttribute("aria-expanded", String(Boolean(voice.expanded)));
-
-    const transcript = document.getElementById("transcript");
-    transcript.innerHTML = "";
-    for (const turn of voice.turns || []) {
-      const row = document.createElement("div");
-      row.className = `turn ${turn.role}`;
-      const meta = document.createElement("div");
-      meta.className = "turn-meta";
-      meta.textContent = `${turn.role.toUpperCase()} · ${turn.route}${turn.run_id ? " · " + turn.run_id : ""}${turn.cancelled ? " · CANCELLED" : ""}`;
-      const text = document.createElement("div");
-      text.textContent = turn.text;
-      row.append(meta, text);
-      transcript.appendChild(row);
-    }
-
-    const steps = document.getElementById("steps");
-    steps.innerHTML = "";
-    for (const [i, s] of (snapshot.steps || []).entries()) {
-      const row = document.createElement("div");
-      row.className = `step ${s.status}`;
-      row.innerHTML = "";
-      for (const val of [String(i + 1).padStart(2, "0"), s.label, s.detail, `[${s.route.toUpperCase()}]`, s.receipt]) {
-        const span = document.createElement("span");
-        span.textContent = val;
-        row.appendChild(span);
-      }
-      steps.appendChild(row);
-    }
-
-    document.getElementById("kv-phase").textContent = phase;
-    document.getElementById("kv-mode").textContent = voice.mode;
-    document.getElementById("kv-call").textContent = voice.call_id || "none";
-    document.getElementById("kv-session").textContent = voice.session_id;
-    document.getElementById("kv-mic").textContent = voice.mic_amplitude.toFixed(2);
-    document.getElementById("kv-playback").textContent = voice.playback_amplitude.toFixed(2);
-    document.getElementById("kv-first").textContent = ms(voice.first_feedback_ms);
-    document.getElementById("kv-response").textContent = ms(voice.first_response_audio_ms);
-    document.getElementById("kv-silence").textContent = ms(voice.stop_to_local_silence_ms);
-    document.getElementById("kv-cancel").textContent = ms(voice.backend_cancel_ms);
-    document.getElementById("kv-target").textContent = snapshot.target ? `0x${snapshot.target.hwnd.toString(16).toUpperCase()}` : "none";
-    document.getElementById("kv-cap").textContent = snapshot.capabilities.sdk_status;
-    document.getElementById("buddy-meta").textContent = `AGENT BUDDY / ${snapshot.state_label.toUpperCase()}`;
-    document.getElementById("buddy-text").textContent = snapshot.buddy_caption;
-    const avatar = AVATARS[snapshot.buddy_asset];
-    if (avatar) document.getElementById("buddy-img").src = avatar;
-
-    if (voice.interrupt_receipt) {
-      document.getElementById("kv-cancel").title = `interrupt accepted=${voice.interrupt_receipt.accepted}, transport=${voice.interrupt_receipt.transport || "n/a"}`;
-    }
-  };
-
-  document.getElementById("drag-bar").addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button, input, form")) return;
-    send({ type: "drag_window" });
-  });
-  document.getElementById("prompt-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const input = document.getElementById("prompt-input");
-    const text = input.value.trim();
-    if (!text) return;
-    input.value = "";
-    send({ type: "voice_utterance", text });
-  });
-  document.getElementById("mic-btn").addEventListener("click", () => send({ type: "start_voice_call" }));
-  document.getElementById("mute-btn").addEventListener("click", () => send({ type: "toggle_mute" }));
-  document.getElementById("hangup-btn").addEventListener("click", () => send({ type: "hangup" }));
-  document.getElementById("stop-btn").addEventListener("click", () => {
-    if (currentVoice && currentVoice.mode === "voice") send({ type: "interrupt_voice" });
-    send({ type: "stop" });
-  });
-  document.getElementById("expand-btn").addEventListener("click", () => send({ type: "toggle_voice_expanded" }));
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      send({ type: "interrupt_voice" });
-      send({ type: "stop" });
-    }
-  });
-  send({ type: "ready" });
-</script>
-</body>
-</html>
+<small id="remoteInfo">实时通话将向 CueMesh 语音服务发送音频，绑定的 DCC 需已注册。开始后将释放本地控制。</small>
+<div class="row"><button id="call" data-icon="call">实时通话</button><button id="ask">发送文字给 CueMesh</button></div>
+<small id="session"></small><small id="shortcuts"></small>
+</div>
+<div id="confirmation" hidden><span class="grow" id="pending"></span><button id="cancel">取消</button><button class="primary" id="confirm">确认</button></div>
+<div class="flex" id="question">
+<img id="avatar" src="data:image/png;base64,__ICON__" alt="">
+<textarea class="grow" id="entry" aria-label="任务" placeholder="直接说或输入你的需求…" maxlength="2048" rows="1"></textarea>
+<button id="send" data-icon="send" class="primary" title="发送任务" aria-label="发送任务"></button>
+</div>
+<footer id="actions"><small id="targetName" class="grow">自动识别应用</small><button id="help">指令示例</button><button id="list">显示控件</button></footer>
+</section></main>
+<script>__SELECTOR__</script><script>
+'use strict'
+const $=id=>document.getElementById(id)
+const icons={
+ mic:'<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+ mute:'<path d="M3 3l18 18M9 5a3 3 0 0 1 6 1v5M5 11a7 7 0 0 0 11 6M12 18v3"/>',
+ stop:'<rect x="4" y="4" width="16" height="16" rx="3"/>',
+ up:'<path d="m6 15 6-6 6 6"/>',close:'<path d="m6 6 12 12M18 6 6 18"/>',
+ tune:'<path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>',
+ send:'<path d="M12 19V5M5 12l7-7 7 7"/>',refresh:'<path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/>',
+ call:'<path d="M6 3h3l2 6-3 2q1 3 5 5l2-3 6 2v3q0 3-3 3A17 17 0 0 1 3 6q0-3 3-3Z"/>',
+ hangup:'<path d="M3 16Q1 14 3 12q9-8 18 0 2 2 0 4l-4 1-1-4q-4-2-8 0l-1 4z"/>',
+ break:'<path d="M5 10v4M10 5v14M15 8v8M20 10v4"/>'
+}
+function icon(button,name){
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
+ svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true')
+ svg.innerHTML=icons[name];button.querySelector('svg')?.remove();button.prepend(svg)
+}
+document.querySelectorAll('[data-icon]').forEach(b=>icon(b,b.dataset.icon))
+const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fields}))
+let choice={agent:'codex',model:'',effort:'',tier:''},catalog=null,ai=false,requestedAgent='',chooser=false;let expanded=true,bound=false,kind='',muted=false,ready=false,online=false,active=false,busy=false
+let selected='',pendingTimer,levelTimer,partial
+const state=(text,live=false)=>{$('state').textContent=text;$('state').classList.toggle('liveText',live)}
+function status(text,style=''){
+ const el=$('summary')
+ el.textContent=text;el.title=text;el.className='grow '+style
+}
+let followLatest=true
+$('timeline').addEventListener('wheel',e=>{
+ const box=$('timeline')
+ followLatest=e.deltaY>=0 && box.scrollTop+box.clientHeight+e.deltaY>=box.scrollHeight-30
+})
+function log(msg,style=''){
+ if(!msg)return
+ $('intro').hidden=true
+ const box=$('timeline')
+ const p=document.createElement('div');p.className='bubble '+style;p.textContent=msg;box.append(p)
+ if(followLatest)box.scrollTop=box.scrollHeight
+ return p
+}
+function settings(open){if(chooser)showModels(false);
+ $('settings').hidden=!open;$('timeline').hidden=open;$('gear').classList.toggle('active',open)
+}
+function resize(){
+ expanded=!expanded
+ document.body.classList.toggle('compact',!expanded)
+ $('expand').ariaLabel=$('expand').title=expanded?'收起':'展开'
+ dispatch('resize',{expanded})
+}
+function pending(text=''){
+ clearTimeout(pendingTimer);$('confirmation').hidden=!text;$('pending').textContent=text
+ if(text)pendingTimer=setTimeout(()=>{pending();status('确认已过期，未执行','warn')},20000)
+}
+function refreshButtons(){
+ const rtc=kind==='rtc',locked=rtc||kind==='text',unavailable=!ready
+ $('list').disabled=locked||busy
+ $('picker').disabled=locked||busy
+ $('ai').disabled=locked||busy
+ document.querySelectorAll('#testFiles button').forEach(b=>b.disabled=!!kind||busy)
+ $('targetName').textContent=selected||'自动识别应用'
+ $('targetName').title=selected
+ $('mic').disabled=!!kind&&!['mic','rtc'].includes(kind)||(!kind&&unavailable)
+ $('mic').title=$('mic').ariaLabel=rtc?(muted?'解除静音':'静音'):kind==='mic'?'关闭本地麦克风':unavailable?'设备或语音模型不可用':'开启本地语音'
+ $('mic').classList.toggle('live',active&&!muted)
+ icon($('mic'),muted?'mute':'mic')
+ $('hangup').hidden=$('interrupt').hidden=!rtc
+ $('call').disabled=!online||!!kind||!$('device').options.length||busy
+ $('ask').disabled=!online||!!kind||busy
+ $('send').disabled=locked||busy
+ $('device').disabled=!!kind
+ $('confirm').disabled=busy
+}
+function submit(text){dispatch('submit',{text})}
+function hear(data){
+ const out=!!data.output
+ clearTimeout(levelTimer)
+ $('mic').classList.toggle('output',out)
+ $('mic').style.setProperty('--rms',Math.min(1,data.value*6))
+ if(out)state('正在播放',true)
+ levelTimer=setTimeout(()=>{$('mic').style.setProperty('--rms',0);$('mic').classList.remove('output')
+ if(kind==='rtc'&&active)state(muted?'已静音':'实时通话',!muted)},300)
+}
+function paintChoice(){
+  $('picker').textContent=choice.agent+'  /  '+(choice.model||'默认模型')
+  $('picker').title=$('picker').textContent
+  $('ai').textContent=ai?'智能规划已开启':'本地模式'
+  $('ai').setAttribute('aria-pressed',String(ai))
+}
+function requestCatalog(agent){
+ requestedAgent=agent
+ $('done').disabled=true
+ status('正在读取 CueMesh 运行器和模型…')
+ dispatch('catalog',{agent})
+}
+function showModels(open){
+ chooser=open
+ $('modelsPanel').hidden=!open
+ $('timeline').hidden=open
+ $('question').hidden=open
+ $('actions').hidden=open
+ $('settings').hidden=true
+ $('gear').classList.remove('active')
+ if(open)requestCatalog(choice.agent)
+}
+function renderCatalog(e){
+ if(e.choice.agent!==requestedAgent)return
+ catalog=e
+ const options=(node,items,placeholder,current)=>{
+    node.replaceChildren()
+    if(placeholder)node.add(new Option(placeholder,''))
+    items.forEach(item=>{
+      const val=typeof item==='string'?item:item.value
+      node.add(new Option(item.label||val,val))
+    })
+    node.value=current
+ }
+ options($('runtime'),e.runtimes.map(v=>({value:v.id,label:v.name||v.id})),'',e.choice.agent)
+ options($('effort'),e.efforts||[],'默认推理力度',e.choice.effort)
+ options($('tier'),e.tiers||[],'默认速度',e.choice.tier)
+ const draw=()=>window.renderModels({models:e.models,model:e.choice.model},model=>{e.choice.model=model;draw()})
+ draw()
+ $('done').disabled=false
+ status('选择模型后点完成，应用到下一次任务')
+}
+function live(e){
+ const v=e.data||{}
+ switch(e.event){
+ case 'live.transcript.done':log(v.text,'mine');status('CueMesh 正在处理');break
+ case 'live.reply.delta':
+    if(!partial)partial=log(' ','')
+    partial.textContent+=v.delta||'';break
+ case 'live.reply.done':
+    if(partial)partial.textContent=v.text||partial.textContent;else log(v.text)
+    partial=null;status(v.failed?'任务失败':'收到回复',v.failed?'warn':'');break
+ case 'live.transcript.rejected':status('转写被拒绝，请检查绑定','warn');break
+ case 'live.interrupted':status('后台已响应打断');break
+ default:if(e.event.includes('approval'))log('等待批准，请在 CueMesh 原会话核对','warn')
+ }
+}
+window.receive=e=>{
+ let msg=e.message||''
+ switch(e.op){
+ case 'ready':
+    online=e.online;ready=e.available&&e.inputs.length>0
+    if(e.inputs.length)$('device').add(new Option('系统默认输入',''))
+    for(const name of e.inputs)$('device').add(new Option(name,name))
+    if(!ready)state(!e.available?'缺少语音模型':'麦克风不可用')
+    $('shortcuts').textContent='呼出 '+(e.hotkeys[0]?'Ctrl + Alt + Space':'快捷键被占用')+'　停止 '+(e.hotkeys[1]?'Ctrl + Alt + Esc':'Esc')
+    $('testFiles').hidden=!e.files.length
+    e.files.forEach((n,i)=>{
+      const button=document.createElement('button')
+      button.textContent='录音 · '+n.replace(/.wav$/i,'')
+      button.onclick=()=>{settings(false);dispatch('file',{index:i})}
+      $('testFiles').append(button)
+    })
+    choice=e.choice;ai=e.intelligent;paintChoice();break
+ case 'catalog':renderCatalog(e);break
+ case 'configured':choice=e.choice;paintChoice();status('已切换到 '+(choice.model||choice.agent));break
+ case 'binding':busy=true;selected=e.name+' · '+e.pid;status('正在核对所选窗口…');break
+ case 'bound':
+    bound=true;busy=false;$('route').textContent=e.binding;$('route').title=e.binding
+    status('已定位 · '+selected,'good');break
+ case 'starting':kind=e.kind;state(({mic:'正在加载语音',rtc:'正在协商连接',text:'正在等待回复',file:'正在识别录音'})[kind]);break
+ case 'listening':active=true;state(e.rtc?'实时通话':'本地聆听中',true);break
+ case 'partial':status(e.text);return
+ case 'mute':muted=e.muted;state(muted?'已静音':'实时通话',!muted);break
+ case 'level':hear(e);return
+ case 'user':followLatest=true;log(e.text,'mine');break
+ case 'assistant':log(msg);status('收到回复');break
+ case 'status':case 'quiet':status(msg);break
+ case 'working':busy=true;pending();status('正在处理…');break
+ case 'result':
+    busy=false;pending(e.pending?msg:'')
+    $('clear').hidden=!e.overlay
+    status(msg,e.warning?'warn':e.verified?'good':'')
+    log(msg,e.warning?'warn':e.verified?'good':'')
+    if(e.timing)log('观察 '+e.timing[0]+' ms · 执行 '+e.timing[1]+' ms · 回读 '+e.timing[2]+' ms','note')
+    break
+ case 'warning':case 'lost':status(msg,'warn');log(msg,'warn');busy=false;break
+ case 'ended':
+    kind='';active=false;muted=false;partial=null
+    state(ready?'麦克风关闭':'麦克风不可用')
+    if(e.error){status(e.error,'warn');log(e.error,'warn')}
+    break
+ case 'stopped':
+    selected='';bound=false;busy=false;pending();$('clear').hidden=true
+    $('route').textContent='本地语音 · 未共享画面';status('已停止 · 下一次指令将重新定位应用');break
+ case 'released': log(e.ok?'窗口授权已释放':'窗口释放未确认，请检查目标','note');break
+ case 'backend':log(msg,'note');break
+ case 'agent':bound=false;pending();$('route').textContent=e.pid?'CueMesh · DCC 进程 '+e.pid:'CueMesh · 未绑定应用';settings(false);break
+ case 'session':$('session').textContent='会话 '+e.id;break
+ case 'live':live(e);return
+ }
+ refreshButtons()
+}
+$('drag').onpointerdown=e=>{if(e.button===0)dispatch('drag')}
+$('exit').onclick=()=>dispatch('close')
+$('expand').onclick=resize
+$('stop').onclick=()=>dispatch('stop')
+$('gear').onclick=()=>settings($('settings').hidden)
+$('picker').onclick=()=>showModels(!chooser)
+$('runtime').onchange=()=>requestCatalog($('runtime').value)
+$('reload').onclick=()=>requestCatalog($('runtime').value||choice.agent)
+$('done').onclick=()=>{
+ if(!catalog||catalog.choice.agent!==requestedAgent)return
+ dispatch('configure',{choice:{...catalog.choice,effort:$('effort').value,tier:$('tier').value}})
+ showModels(false)
+}
+$('ai').onclick=()=>{
+ ai=!ai;paintChoice();dispatch('intelligence',{enabled:ai})
+ status(ai?'复杂任务会把文字发给所选模型，画面保留在本机':'仅本地识别和指令，不发送给模型')
+}
+$('help').onclick=()=>{
+ settings(false)
+ log('说“打开 PowerPoint”“在 Blender 里做一个马克杯”或“显示网格”。\n组合键示例 · 按下 Ctrl 加 Shift 加 S\n要执行操作，请核对目标再说“确认”。随时说“停止”可接管。')
+}
+$('list').onclick=()=>{settings(false);submit($('list').textContent)}
+$('confirm').onclick=()=>submit('确认')
+$('cancel').onclick=()=>submit('取消')
+$('clear').onclick=()=>submit('清除')
+$('send').onclick=()=>{const msg=$('entry').value.trim();if(msg){submit(msg);$('entry').value=''}}
+$('entry').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('send').click()}}
+document.onkeydown=e=>{if(e.key==='Escape'&&!e.isComposing)dispatch('stop')}
+$('mic').onclick=()=>kind==='rtc'?dispatch('mute',{muted:!muted}):kind==='mic'?dispatch('hangup'):dispatch('listen',{device:$('device').value})
+$('hangup').onclick=()=>dispatch('hangup')
+$('interrupt').onclick=()=>dispatch('interrupt')
+$('ask').onclick=()=>dispatch('ask',{text:$('entry').value.trim()})
+$('call').onclick=()=>dispatch('call',{device:$('device').value})
+dispatch('ready')
+</script></body></html>
