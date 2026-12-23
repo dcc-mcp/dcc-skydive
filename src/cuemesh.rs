@@ -143,7 +143,13 @@ impl Client {
     fn build(base_url: String, token: String) -> Result<Self, Error> {
         let base = normalize_endpoint(&base_url)?;
         let origin = base.origin();
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if matches!(base.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+            || matches!(base.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback()||ip.to_ipv4_mapped().is_some_and(|v|v.is_loopback()))
+        {
+            builder = builder.no_proxy();
+        }
+        let http = builder
             .timeout(Duration::from_secs(10))
             .redirect(redirect::Policy::none())
             .build()

@@ -517,6 +517,8 @@ impl Machine {
         }
         if cmd == Intent::Confirm {
             let plan = pending.context("没有等待确认的操作")?;
+            let fence = Fence(self.gate.clone(), self.gate.lock().unwrap().generation());
+            fence.check()?;
             if let Action::Document(op) = &plan.action {
                 return self.document(lease, op, Some(&plan)).await;
             }
@@ -534,6 +536,7 @@ impl Machine {
                     "请还原目标窗口"
                 );
                 if fresh["state"]["foreground"] != true {
+                    fence.check()?;
                     lease
                         .call("change_window_state", json!({"operation":"activate"}))
                         .await

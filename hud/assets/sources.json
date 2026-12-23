@@ -3,10 +3,35 @@
   "artwork": "https://github.com/dcc-mcp/artwork/tree/29a830a3b32e3745afbcadd706adbb9e85d6ba18",
   "desktop": "https://github.com/dcc-mcp/dcc-mcp-desktop/tree/6eaa964f116f6b78cff8fd34d247925c251afacd",
   "files": [
-    {"file":"assets/app.ico","source":"studio/brand/desktop/app.ico","sha256":"7c498dee9eaaf755161dd6964304ddea5feddb371e0f48d532fb1b3726d9ae5c"},
-    {"file":"assets/app-64.png","source":"studio/brand/buddy/app-64.png","sha256":"00cd936b8b800c0ee3598933ee7dca520ff6957fcdc78dd72f4acd35615ca2e2"},
-    {"file":"assets/tokens.css","source":"studio/ui/tokens.css","sha256":"e7608365c29d3410247bbb59c4cf671ce18bda3542c6b9a8ecee434884bc0649"},
-    {"file":"assets/classic-waiting.webp","source":"studio/portraits/classic-waiting.webp","sha256":"55577f3f9652a4cb50e60f485343a8d2b442f5de8266899bbad40207db6ad8bd"},
-    {"file":"web/AgentModelSelector.tsx","source":"src/components/guidance/AgentModelSelector.tsx","sha256":"2f1eebc0f48040405c79109bdce6c9f250152ef3871cedb22fffbf3cc4b1fc2f"}
+    {
+      "file": "assets/app.ico",
+      "source": "studio/brand/desktop/app.ico",
+      "sha256": "7c498dee9eaaf755161dd6964304ddea5feddb371e0f48d532fb1b3726d9ae5c"
+    },
+    {
+      "file": "assets/app-64.png",
+      "source": "studio/brand/buddy/app-64.png",
+      "sha256": "00cd936b8b800c0ee3598933ee7dca520ff6957fcdc78dd72f4acd35615ca2e2"
+    },
+    {
+      "file": "assets/tokens.css",
+      "source": "studio/ui/tokens.css",
+      "sha256": "e7608365c29d3410247bbb59c4cf671ce18bda3542c6b9a8ecee434884bc0649"
+    },
+    {
+      "file": "assets/classic-waiting.webp",
+      "source": "studio/portraits/classic-waiting.webp",
+      "sha256": "55577f3f9652a4cb50e60f485343a8d2b442f5de8266899bbad40207db6ad8bd"
+    },
+    {
+      "file": "web/AgentModelSelector.tsx",
+      "source": "src/components/guidance/AgentModelSelector.tsx",
+      "sha256": "2f1eebc0f48040405c79109bdce6c9f250152ef3871cedb22fffbf3cc4b1fc2f"
+    },
+    {
+      "file": "assets/voice-cat.png",
+      "source": "ImageGen generated 2026-12-23",
+      "sha256": "2791374f6810e900f2e66da3d0d5933d88006b2de706ec6eb5a14cbed9c33171"
+    }
   ]
 }

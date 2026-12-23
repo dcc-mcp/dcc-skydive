@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod actions;
 mod audio_io;
@@ -48,9 +48,9 @@ use wry::{WebView, WebViewBuilder};
 
 type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 const TOKENS: &str = include_str!("../assets/tokens.css");
-const WIDTH: f64 = 512.;
-const OPEN: f64 = 468.;
-const SMALL: f64 = 120.;
+const WIDTH: f64 = 412.;
+const OPEN: f64 = 546.;
+const SMALL: f64 = 244.;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
@@ -70,6 +70,7 @@ enum Command {
     Ask { text: String },
     Interrupt,
     Mute { muted: bool },
+    Output { muted: bool },
 }
 #[derive(Copy, Clone)]
 enum Lane {
@@ -101,6 +102,7 @@ struct App {
     intelligent: bool,
     start_listening: bool,
     hidden_for_input: bool,
+    output_muted: Arc<std::sync::atomic::AtomicBool>,
     target: Option<Target>,
     session: Option<session::Session>,
     voice: Option<Voice>,
@@ -163,6 +165,10 @@ impl App {
     }
     fn start(&mut self, input: Source) -> Result<()> {
         ensure!(self.voice.is_none(), "请先结束当前语音或任务");
+        ensure!(
+            self.files.is_empty() || !matches!(&input, Source::Local(_) | Source::Live(..)),
+            "录音验收模式不使用麦克风，请从正常入口启动语音"
+        );
         self.remote = matches!(&input, Source::Live(..) | Source::Text(..));
         if self.remote {
             ensure!(!self.busy && self.session.is_none(), "请先结束本地窗口控制");
@@ -178,6 +184,7 @@ impl App {
         self.voice = Some(Voice::start(
             input,
             self.callback(Lane::Voice(self.voice_epoch)),
+            self.output_muted.clone(),
         ));
         self.show(json!({"op":"starting","kind":kind}));
         Ok(())
@@ -293,14 +300,15 @@ impl App {
         Ok(())
     }
     fn submit_window(&mut self, intent: Intent, caption: &str) -> Result<()> {
-        if intent == Intent::Confirm && self.scope == Some(Scope::Pointer) {
-            self.panel.set_visible(false);
-            self.hidden_for_input = true;
-        }
+        let hide = intent == Intent::Confirm && self.scope == Some(Scope::Pointer);
         self.session
             .as_ref()
             .context("请重新连接目标窗口")?
             .submit(intent, caption.to_owned())?;
+        if hide {
+            self.panel.set_visible(false);
+            self.hidden_for_input = true;
+        }
         self.busy = true;
         self.clear();
         self.show(json!({"op":"working"}));
@@ -315,7 +323,11 @@ impl App {
     fn command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
             Command::Ready => {
-                let inputs = audio_io::inputs();
+                let inputs = if self.files.is_empty() {
+                    audio_io::inputs()
+                } else {
+                    Vec::new()
+                };
                 let names: Vec<_> = self
                     .files
                     .iter()
@@ -394,6 +406,11 @@ impl App {
                 if let Some(v) = &self.voice {
                     v.signal(if muted { Mode::Mute } else { Mode::Listen })
                 }
+            }
+            Command::Output { muted } => {
+                self.output_muted
+                    .store(muted, std::sync::atomic::Ordering::Release);
+                self.show(json!({"op":"output","muted":muted}));
             }
             Command::Interrupt => {
                 if let Some(v) = &self.voice {
@@ -519,6 +536,10 @@ fn main() -> Result<()> {
         return smoke(&args);
     }
     let files = if args.first().is_some_and(|a| a == "--voice-files") {
+        ensure!(
+            args.len() > 1,
+            "--voice-files requires at least one WAV file"
+        );
         args[1..].iter().take(20).map(PathBuf::from).collect()
     } else {
         Vec::new()
@@ -562,7 +583,7 @@ fn main() -> Result<()> {
     let shortcuts = platform::shortcuts(move |stop| {
         let _ = hot.send_event(EventMsg::Shortcut(stop));
     });
-    let panel = WindowBuilder::new().with_title("DCC Buddy");
+    let panel = WindowBuilder::new().with_title("DCC Buddy · Voice");
     #[cfg(windows)]
     let panel = {
         let icon = Icon::from_resource(1, None).ok();
@@ -574,7 +595,7 @@ fn main() -> Result<()> {
         .with_transparent(true)
         .with_always_on_top(true)
         .with_resizable(false)
-        .with_inner_size(LogicalSize::new(WIDTH, OPEN))
+        .with_inner_size(LogicalSize::new(WIDTH, SMALL))
         .build(&event_loop)?;
     place_on_screen(&panel, true);
     let guide = WindowBuilder::new();
@@ -591,11 +612,12 @@ fn main() -> Result<()> {
     platform::configure_overlay(&guide);
     let ipc = proxy.clone();
     let html = include_str!("../assets/hud.html")
+        .replace("__STYLES__", include_str!("../assets/island.css"))
         .replace("__SELECTOR__", include_str!("../assets/selector.js"))
         .replace("__TOKENS__", TOKENS)
         .replace(
-            "__PORTRAIT__",
-            &STANDARD.encode(include_bytes!("../assets/classic-waiting.webp")),
+            "__CAT__",
+            &STANDARD.encode(include_bytes!("../assets/voice-cat.png")),
         )
         .replace(
             "__ICON__",
@@ -643,6 +665,7 @@ fn main() -> Result<()> {
         plan_epoch: 0,
         start_listening,
         hidden_for_input: false,
+        output_muted: Default::default(),
         intelligent: agent.host.desktop.is_some(),
         target: None,
         session: None,

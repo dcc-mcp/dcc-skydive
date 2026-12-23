@@ -80,9 +80,12 @@ public static class DccBuddyPowerPoint
         if (request.scope == "selection") {
             dynamic selection = win.Selection;
             Check((int)selection.Type == 3 && (int)selection.TextRange.Length > 0, "select_text");
+            Check((int)selection.ShapeRange.Count == 1, "select_text");
+            fingerprint.Append('|').Append((int)selection.ShapeRange[1].Id);
             ranges.Add(selection.TextRange);
         } else if (request.scope == "title") {
             Check((int)slide.Shapes.HasTitle != 0, "no_title");
+            fingerprint.Append('|').Append((int)slide.Shapes.Title.Id);
             ranges.Add(slide.Shapes.Title.TextFrame.TextRange);
         } else {
             Check(request.scope == "slide", "invalid_scope");

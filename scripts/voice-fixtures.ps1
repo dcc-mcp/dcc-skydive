@@ -28,6 +28,10 @@ for($i=0;$i -lt $voices.Count;$i++) {
         Write-VoiceWav zh-undo '撤销'
         Write-VoiceWav zh-confirm '确认执行'
         Write-VoiceWav zh-click '点击四十五'
+        Write-VoiceWav zh-plan '帮我在语音测试画布里把标题填成蓝天，然后打开网格'
+        Write-VoiceWav zh-clarify '帮我把字体改一下'
+        Write-VoiceWav zh-cancel '取消操作'
+        Write-VoiceWav zh-interrupt '现在停止执行'
         break
     }
 }

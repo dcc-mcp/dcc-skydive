@@ -62,6 +62,45 @@ pub struct Model {
     value: String,
     label: String,
 }
+/// Only public catalog fields are deserialized. Do not open credential or config files.
+fn local_models() -> Vec<Model> {
+    #[derive(Deserialize)]
+    struct Cache {
+        models: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        slug: String,
+        display_name: String,
+        visibility: String,
+    }
+    let Some(home) = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|s| PathBuf::from(s).join(".codex"))
+        })
+    else {
+        return vec![];
+    };
+    let Ok(file) = std::fs::File::open(home.join("models_cache.json")) else {
+        return vec![];
+    };
+    use std::io::Read;
+    let Ok(cache) = serde_json::from_reader::<_, Cache>(file.take(8 * 1024 * 1024)) else {
+        return vec![];
+    };
+    cache
+        .models
+        .into_iter()
+        .filter(|m| m.visibility == "list" && !m.slug.is_empty() && m.slug.len() <= 200)
+        .take(128)
+        .map(|m| Model {
+            value: m.slug,
+            label: m.display_name,
+        })
+        .collect()
+}
 
 impl Desktop {
     pub fn read() -> Result<Self> {
@@ -116,7 +155,11 @@ impl Host {
         let c = self.connect().await?;
         let id = checked_id(&chosen.agent)?;
         let url = format!("/api/v1/agents/{id}/run-options");
-        let (r, o) = tokio::try_join!(c.get::<Value>("/api/v1/runtimes"), c.get::<Value>(&url))?;
+        let (r, o, agents) = tokio::try_join!(
+            c.get::<Value>("/api/v1/runtimes"),
+            c.get::<Value>(&url),
+            c.get::<Value>("/api/v1/agents")
+        )?;
         let slots = r["runtimes"]
             .as_array()
             .context("缺少 CueMesh 运行器目录")?;
@@ -124,7 +167,8 @@ impl Host {
             .iter()
             .filter_map(|entry| {
                 let agent = checked_id(entry["agent_id"].as_str()?).ok()?;
-                Some(json!({"id":agent,"name":entry["name"],"provider":entry["provider"]}))
+                let status = availability(&agents,agent);
+                Some(json!({"id":agent,"name":entry["name"],"provider":entry["provider"],"status":status}))
             })
             .collect();
         let mut models = vec![json!({"value":"","label":"使用运行器默认模型"})];
@@ -135,6 +179,14 @@ impl Host {
                 if !model.value.is_empty() && model.value != "default" && model.value.len() <= 200 {
                     models.push(json!({"value":model.value,"label":model.label,"provider":id}));
                 }
+            }
+        }
+        if self.desktop.is_none()
+            && id == "codex"
+            && o["models"].as_array().is_some_and(Vec::is_empty)
+        {
+            for item in local_models() {
+                models.push(json!({"value":item.value,"label":item.label,"provider":id}));
             }
         }
         for item in o["models"].as_array().into_iter().flatten() {
@@ -157,6 +209,52 @@ impl Host {
             json!({"op":"catalog","runtimes":runtimes,"models":models,"efforts":o["efforts"],"tiers":o["tiers"],"choice":chosen}),
         )
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Availability {
+    Ready,
+    Checking,
+    Unavailable,
+}
+
+fn availability(agents: &Value, id: &str) -> Availability {
+    let item = agents["agents"]
+        .as_array()
+        .and_then(|list| list.iter().find(|item| item["id"] == id));
+    match item {
+        Some(a) if a["can_chat"] == false => Availability::Unavailable,
+        // A cached positive result stays usable while a background refresh runs.
+        Some(a) if a["available"] == true => Availability::Ready,
+        Some(a) if a["available_pending"] == true => Availability::Checking,
+        None if agents["discovery_pending"] == true => Availability::Checking,
+        _ => Availability::Unavailable,
+    }
+}
+
+/// Only poll the read-only discovery endpoint. Session creation is never retried.
+pub async fn wait_for_agent(c: &Client, id: &str, emit: &crate::Emit) -> Result<()> {
+    checked_id(id)?;
+    let mut first = true;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let agents: Value = c.get("/api/v1/agents").await?;
+            match availability(&agents, id) {
+                Availability::Ready => return Ok(()),
+                Availability::Unavailable => bail!("{id} 暂不可用，请在设置中选择已就绪的运行器"),
+                Availability::Checking => {
+                    if first {
+                        emit(json!({"op":"status","message":format!("正在连接 {id}…")}));
+                        first = false;
+                    }
+                    sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+    })
+    .await
+    .context("运行器仍在启动，未创建会话。请稍后再试")?
 }
 
 async fn owned() -> Result<Client> {
@@ -231,4 +329,21 @@ async fn owned() -> Result<Client> {
         return Ok(c);
     }
     bail!("等待 CueMesh 超时")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_does_not_create_or_retry_a_session_while_unavailable() {
+        use Availability::*;
+        let mut agents = json!({"agents":[{"id":"codex","can_chat":true,"available":false,"available_pending":true}]});
+        assert_eq!(availability(&agents, "codex"), Checking);
+        agents["agents"][0]["available"] = json!(true);
+        assert_eq!(availability(&agents, "codex"), Ready);
+        agents["agents"][0]["can_chat"] = json!(false);
+        assert_eq!(availability(&agents, "codex"), Unavailable);
+        assert_eq!(availability(&agents, "unconfigured"), Unavailable);
+    }
 }

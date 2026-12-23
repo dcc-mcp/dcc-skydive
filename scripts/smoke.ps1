@@ -14,6 +14,11 @@ try {
     $process=Start-Process msiexec.exe -WindowStyle Hidden -ArgumentList $parameters -PassThru -Wait
     if ($process.ExitCode -ne 0){throw "MSI administrative extraction failed $($process.ExitCode)"}
     $installed=Join-Path $msi 'DccBuddy/Voice'
+    $expected = @(Get-ChildItem $portable -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($portable,$_.FullName) })
+    $actual = @(Get-ChildItem $installed -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($installed,$_.FullName) })
+    if ((Compare-Object $expected $actual) -or $expected -notcontains 'dcc-buddy-powerpoint.exe') {
+        throw 'Package inventories differ or the document adapter is missing'
+    }
     foreach ($file in Get-ChildItem $portable -Recurse -File) {
         $peer=Join-Path $installed ([IO.Path]::GetRelativePath($portable, $file.FullName))
         if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash $peer).Hash) {throw "MSI mismatch for $($file.Name)"}
@@ -21,7 +26,12 @@ try {
     foreach ($bin in @($installed,$portable)) {
         $audio=(Resolve-Path "$Fixtures/stop.wav").Path
         $test=Start-Process "$bin/dcc-buddy-voice.exe" -ArgumentList @('--self-test',('"' + $audio + '"'),'stop') -WindowStyle Hidden -PassThru
-        if (!$test.WaitForExit(60000) -or $test.ExitCode -ne 0){ throw "Packaged speech test failed for $bin" }
+        if (!$test.WaitForExit(60000)){
+            $test.Kill($true)
+            $test.WaitForExit()
+            throw "Packaged speech test timed out for $bin"
+        }
+        if ($test.ExitCode -ne 0){ throw "Packaged speech test failed for $bin" }
         & "$bin/cua/dcc-cua.exe" --version
         if ($LASTEXITCODE -ne 0){throw 'DCC-CUA runtime failed'}
         & "$bin/dccmcp.exe" --version

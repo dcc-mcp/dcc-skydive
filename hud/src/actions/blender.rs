@@ -207,7 +207,8 @@ async fn cli(args: &[&str]) -> Result<Value> {
     #[cfg(target_os = "macos")]
     let exe = crate::cua::verified_exe(
         "dccmcp",
-        "65008bf5f2c94416c64fbf9d95dbff061edb3c3897e2f6b6013911959a66a1af",
+        option_env!("DCC_BUDDY_MCP_SHA256")
+            .unwrap_or("65008bf5f2c94416c64fbf9d95dbff061edb3c3897e2f6b6013911959a66a1af"),
     )?;
     let out = timeout(
         Duration::from_secs(25),

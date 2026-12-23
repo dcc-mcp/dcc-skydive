@@ -110,7 +110,10 @@ impl Scope {
 }
 
 pub fn verify_bundle() -> Result<PathBuf> {
+    #[cfg(windows)]
     let dir = std::env::current_exe()?.with_file_name("cua");
+    #[cfg(target_os = "macos")]
+    let dir = std::env::current_exe()?.with_file_name("../Helpers");
     for (name, sha) in BINARIES {
         verify_file(&dir.join(name), sha).with_context(|| format!("请检查发行包中的 {name}"))?;
     }

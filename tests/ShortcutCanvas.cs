@@ -29,7 +29,8 @@ internal static class ShortcutCanvas {
         };
         window.PreviewKeyDown += delegate(object src, KeyEventArgs e) {
             var key=e.Key==Key.System?e.SystemKey:e.Key;
-            if (!e.IsRepeat && !key.ToString().StartsWith("Left") && !key.ToString().StartsWith("Right")) {
+            if (!e.IsRepeat && key != Key.LeftShift && key != Key.RightShift
+                && key != Key.LeftCtrl && key != Key.RightCtrl && key != Key.LeftAlt && key != Key.RightAlt) {
                 var win = Keyboard.IsKeyDown(Key.LWin) || Keyboard.IsKeyDown(Key.RWin);
                 report("DOWN    " + (win ? "Win + " : "") + (Keyboard.Modifiers==ModifierKeys.None ? "" : Keyboard.Modifiers+" + ") + key);
             }

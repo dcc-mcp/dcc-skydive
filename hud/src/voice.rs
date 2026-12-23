@@ -56,7 +56,11 @@ impl Voice {
     pub fn signal(&self, mode: Mode) {
         let _ = self.0.send(mode);
     }
-    pub fn start(source: Source, emit: Emit) -> Self {
+    pub fn start(
+        source: Source,
+        emit: Emit,
+        output: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let (tx, rx) = watch::channel(Mode::Listen);
         // Keep CPAL streams and the Opus codec on their owning thread.
         let handle = tokio::runtime::Handle::current();
@@ -65,7 +69,7 @@ impl Voice {
                 let res = match source {
                     Source::Local(device) => local(device, rx, &emit).await,
                     Source::File(path) => file(path, rx, &emit).await,
-                    Source::Live(c, pid, device) => c.live(pid, device, rx, &emit).await,
+                    Source::Live(c, pid, device) => c.live(pid, device, rx, &emit, output).await,
                     Source::Text(c, pid, text) => c.text(pid, text, rx, &emit).await,
                 };
                 emit(json!({"op":"ended","error":res.err().map(|e|e.to_string())}));

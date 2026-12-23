@@ -202,11 +202,14 @@ fn single(raw: &str) -> Option<Intent> {
         .trim_end_matches(['。', '！', '!', '.', '？', '?'])
         .trim();
     match normalize(cmd).as_str() {
-        "stop" | "停止" | "停下" | "立即停止" | "停止操作" | "停" => {
+        "stop" | "停止" | "停下" | "立即停止" | "停止操作" | "停" | "停止执行" | "现在停止执行"
+        | "马上停止" | "停一下" | "不要执行" | "先停一下" => {
             return Some(Stop);
         }
-        "取消" | "cancel" | "算了" => return Some(Cancel),
-        "确认" | "确认执行" | "confirm" => return Some(Confirm),
+        "取消" | "取消操作" | "取消执行" | "cancel" | "算了" => return Some(Cancel),
+        "确认" | "确认执行" | "confirm" if !raw.ends_with(['?', '？']) => {
+            return Some(Confirm);
+        }
         "清除" | "隐藏网格" | "clear" | "hidegrid" => return Some(Clear),
         "显示控件" | "列出控件" | "listcontrols" | "help" | "帮助" => return Some(List),
         "显示网格" | "网格" | "showgrid" | "grid" => return Some(Grid),

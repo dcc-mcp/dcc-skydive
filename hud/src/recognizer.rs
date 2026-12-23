@@ -16,9 +16,11 @@ pub struct Transcript {
 }
 
 pub fn model_dir() -> PathBuf {
-    std::env::current_exe()
-        .expect("executable location")
-        .with_file_name("model")
+    let exe = std::env::current_exe().expect("executable location");
+    #[cfg(target_os = "macos")]
+    return exe.with_file_name("../Resources/model");
+    #[cfg(windows)]
+    exe.with_file_name("model")
 }
 impl Recognizer {
     pub fn reset(&mut self) {
@@ -102,9 +104,7 @@ impl Recognizer {
         self.stream
             .accept_waveform(rate as i32, &vec![0.; rate as usize / 2]);
         let mut out = Vec::new();
-        let mut samples = wave.samples().to_vec();
-        samples.resize(samples.len() + rate as usize * 2, 0.);
-        for chunk in samples.chunks((rate / 50) as usize) {
+        for chunk in wave.samples().chunks((rate / 50) as usize) {
             if let Some(t) = self.push(rate, chunk)?
                 && t.complete
             {
@@ -112,6 +112,8 @@ impl Recognizer {
             }
         }
         // A file has an explicit end. Do not use this path for a partial microphone utterance.
+        self.stream
+            .accept_waveform(rate as i32, &vec![0.; rate as usize * 2]);
         self.stream.input_finished();
         while self.model.is_ready(&self.stream) {
             self.model.decode(&self.stream);

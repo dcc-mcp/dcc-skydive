@@ -3,6 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test "$(uname -m)" = arm64
+version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' hud/Cargo.toml)
+test -n "$version"
+if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
+  test "${GITHUB_REF_NAME%%-*}" = "v$version"
+fi
 export CARGO_TARGET_DIR="$PWD/target"
 export SHERPA_ONNX_ARCHIVE_DIR="$PWD/.work/mac"
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -21,29 +26,41 @@ fetch "$github/dcc-mcp/dcc-mcp-cli/releases/download/v0.23.4/dccmcp-0.23.4-macos
 fetch "$github/dcc-mcp/cuemesh/releases/download/v0.14.1/cuemesh-v0.14.1-macos-aarch64.tar.gz" 27988773685e1f6ac7d63726b5491cd94c7d33698eda658bc31e92a60f09ba28
 npm ci --prefix hud/web --no-audit --no-fund
 npm run build --prefix hud/web
+# The upstream CLI is universal. Only the ARM slice is needed by this bundle.
+unzip -qo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-0.23.4-macos-universal2.zip" dccmcp -d "$SHERPA_ONNX_ARCHIVE_DIR"
+lipo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp" -thin arm64 -output "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64"
+codesign --force -s - "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64"
+DCC_BUDDY_MCP_SHA256=$(shasum -a 256 "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64" | cut -d' ' -f1)
+export DCC_BUDDY_MCP_SHA256
 cargo build --release --manifest-path hud/Cargo.toml --locked
 cargo test --release --manifest-path hud/Cargo.toml --locked
 app="$PWD/dist/DCC Buddy Voice.app"
 bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
-mkdir -p "$bin/cua" "$bin/model" "$resources/notices"
+helpers="$app/Contents/Helpers"
+mkdir -p "$bin" "$helpers" "$resources/model" "$resources/notices"
 cp target/release/dcc-buddy-voice "$bin/"
 cp -L target/release/*.dylib "$bin/"
 cp notices/*.txt hud/assets/selector.js.LEGAL.txt "$resources/notices/"
 cp README.md LICENSE "$resources/"
-tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/dcc-cua-1.35.0-aarch64-apple-darwin.tar.gz" -C "$bin/cua" dcc-cua libdcc_cua_sdk.dylib
+tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/dcc-cua-1.35.0-aarch64-apple-darwin.tar.gz" -C "$helpers" dcc-cua libdcc_cua_sdk.dylib
 tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/cuemesh-v0.14.1-macos-aarch64.tar.gz" -C "$bin" cuemesh
-unzip -qo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-0.23.4-macos-universal2.zip" dccmcp -d "$bin"
+cp "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64" "$bin/dccmcp"
 tar -xjf "$SHERPA_ONNX_ARCHIVE_DIR/$model.tar.bz2" -C "$SHERPA_ONNX_ARCHIVE_DIR"
-cp "$SHERPA_ONNX_ARCHIVE_DIR/$model/"{tokens.txt,encoder.int8.onnx,decoder.onnx,joiner.int8.onnx} "$bin/model/"
-chmod +x "$bin/cua/dcc-cua" "$bin/cuemesh" "$bin/dccmcp"
+cp "$SHERPA_ONNX_ARCHIVE_DIR/$model/"{tokens.txt,encoder.int8.onnx,decoder.onnx,joiner.int8.onnx} "$resources/model/"
+chmod +x "$helpers/dcc-cua" "$bin/cuemesh" "$bin/dccmcp"
 cp scripts/Info.plist "$app/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
+for lib in "$bin"/*.dylib; do
+  codesign --force -s - "$lib"
+done
 codesign --force -s - "$app"
 codesign --verify "$app"
-"$bin/cua/dcc-cua" --version
+"$helpers/dcc-cua" --version
 "$bin/cuemesh" --version
 "$bin/dccmcp" --version
 "$bin/dcc-buddy-voice" --check-bundle
-ditto -c -k --keepParent "$app" dist/dcc-buddy-voice-0.1.0-macos-arm64.zip
-(cd dist && shasum -a 256 dcc-buddy-voice-0.1.0-macos-arm64.zip > SHA256SUMS-mac)
+archive="dcc-buddy-voice-$version-macos-arm64.zip"
+ditto -c -k --keepParent "$app" "dist/$archive"
+(cd dist && shasum -a 256 "$archive" > SHA256SUMS-mac)

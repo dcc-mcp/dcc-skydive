@@ -63,6 +63,41 @@ fn validate_answer(
     Ok(sdp.to_owned())
 }
 
+#[derive(Default)]
+struct PlaybackGate {
+    interrupted: bool,
+    heard_new_speech: bool,
+    last_response: Option<String>,
+}
+
+impl PlaybackGate {
+    fn interrupt(&mut self) {
+        self.interrupted = true;
+        self.heard_new_speech = false;
+    }
+    fn admit(&mut self, event: &Value) -> bool {
+        match event["type"].as_str() {
+            Some("input_audio_buffer.speech_started") => self.heard_new_speech = true,
+            Some("response.created") => {
+                let Some(id) = event["response"]["id"].as_str() else {
+                    return false;
+                };
+                if self.last_response.as_deref() == Some(id)
+                    || (self.interrupted && !self.heard_new_speech)
+                {
+                    return false;
+                }
+                self.last_response = Some(id.to_owned());
+                self.interrupted = false;
+                self.heard_new_speech = false;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 impl Conversation {
     pub fn choose(&mut self, choice: crate::host::Choice) {
         if self.choice.agent != choice.agent {
@@ -96,6 +131,8 @@ impl Conversation {
             };
             if let Some(ref value) = requested {
                 checked_id(value)?;
+            } else {
+                crate::host::wait_for_agent(&client, &agent, emit).await?;
             }
             let session = client.open_session(requested.as_deref(), &agent).await?;
             ensure!(
@@ -193,6 +230,7 @@ impl Conversation {
         device: String,
         mut mode: watch::Receiver<Mode>,
         emit: &Emit,
+        output_muted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         let (client, session, target) = self.attach(pid, emit).await?;
         let mut peer = Peer::new().await?;
@@ -200,20 +238,37 @@ impl Conversation {
             let mut body=json!({"sessionId":session,"sdp":peer.offer().await?,"permissionMode":"approval","source":"dcc-buddy"});
             if let Some(t)=&target {body["dccTarget"]=t.clone()}
             for (key,value) in [("model",&self.choice.model),("effort",&self.choice.effort)] {if !value.is_empty(){body[key]=json!(value)}}
-            if mode.has_changed().unwrap_or(true){return Ok(())}
+            if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
             let answer=client.negotiate(body).await?;
             let call=checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
             let media=async{
                 let sdp=validate_answer(&answer,&session,&target,call)?;
-                tokio::select!{
-                    biased;
-                    _=mode.changed()=>return Ok(()),
-                    result=peer.answer(sdp)=>result?,
+                let mut muted=false;
+                {
+                    let handshake=peer.answer(sdp);
+                    tokio::pin!(handshake);
+                    loop{
+                        tokio::select!{
+                            biased;
+                            update=mode.changed()=>{
+                                if update.is_err(){return Ok(())}
+                                match *mode.borrow_and_update(){
+                                    Mode::Stop|Mode::Hangup=>return Ok(()),
+                                    Mode::Mute=>muted=true,
+                                    Mode::Listen=>muted=false,
+                                    Mode::Interrupt=>(),
+                                }
+                            },
+                            result=&mut handshake=>{result?;break;},
+                        }
+                    }
                 }
+                if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
                 let mut capture=Capture::open(&device)?;
                 let mut speaker=Some(Speaker::open()?);
                 let mut mic_started=false;
-                let mut muted=false;
+                let mut playback=PlaybackGate::default();
+                emit(json!({"op":"mute","muted":muted}));
                 let mut last_level=Instant::now();
                 let mut last_output=None;
                 let mut last_frame=Instant::now();
@@ -230,7 +285,9 @@ impl Conversation {
                                 Mode::Stop|Mode::Hangup=>break,
                                 Mode::Mute|Mode::Listen=>{muted=action==Mode::Mute;emit(json!({"op":"mute","muted":muted}));}
                                 Mode::Interrupt=>{
+                                    playback.interrupt();
                                     speaker=None;
+                                    while peer.audio.try_recv().is_ok(){}
                                     emit(json!({"op":"quiet","message":"本地已静音，正在请求打断"}));
                                     let _=timeout(Duration::from_millis(120),peer.cancel_audio()).await;
                                     let c=client.clone();let id=call.to_owned();let notify=emit.clone();
@@ -257,7 +314,7 @@ impl Conversation {
                         }
                         pcm=peer.audio.recv()=>{
                             let pcm=pcm.context("远端音频已断开")?;
-                            if let Some(out)=&speaker{
+                            if let Some(out)=&speaker && !output_muted.load(Ordering::Acquire){
                                 let level=rms(&pcm);
                                 if out.queue.try_send(pcm).is_ok() && level>0.003{
                                     last_output=Some(Instant::now());
@@ -268,8 +325,11 @@ impl Conversation {
                         event=peer.data.recv()=>{
                             let Some(event)=event else {bail!("RTC 数据通道已关闭")};
                             let Ok(evt)=serde_json::from_str::<Value>(&event) else {continue};
+                            if playback.admit(&evt)&&speaker.is_none(){
+                                while peer.audio.try_recv().is_ok(){}
+                                speaker=Some(Speaker::open()?);
+                            }
                             match evt["type"].as_str(){
-                                Some("response.created") if speaker.is_none()=>{speaker=Some(Speaker::open()?);}
                                 Some("conversation.item.input_audio_transcription.completed")=>{
                                     // Supply final events only. CueMesh deduplicates its own provider transcript pump.
                                     if let (Some(text),Some(id))=(evt["transcript"].as_str(),evt["item_id"].as_str()) &&
@@ -293,14 +353,34 @@ impl Conversation {
                 }
                 Ok::<(),anyhow::Error>(())
             }.await;
-            let stop=*mode.borrow()==Mode::Stop;
-            if stop {interrupt(&client,call,emit).await}
-            let hangup=client.end_call(call,false).await;
+            let hangup=finish(&client,call,emit,&mut mode).await;
             emit(json!({"op":"backend","message":if hangup.is_ok(){"通话已结束，会话保留"}else{"未收到挂断回执，请在原会话核对"}}));
             media
         }.await;
         peer.close().await;
         result
+    }
+}
+
+async fn finish(c: &Client, id: &str, emit: &Emit, mode: &mut watch::Receiver<Mode>) -> Result<()> {
+    let mut stopped = *mode.borrow_and_update() == Mode::Stop;
+    if stopped {
+        interrupt(c, id, emit).await;
+    }
+    let close = c.end_call(id, false);
+    tokio::pin!(close);
+    loop {
+        tokio::select! {
+            biased;
+            update=mode.changed(),if !stopped=>{
+                if update.is_err(){stopped=true;}
+                else if *mode.borrow_and_update()==Mode::Stop{
+                    stopped=true;
+                    interrupt(c,id,emit).await;
+                }
+            }
+            response=&mut close=>return response.map(|_|()).map_err(Into::into),
+        }
     }
 }
 
@@ -338,7 +418,22 @@ async fn follow(client: Client, id: String, emit: Emit) -> Result<()> {
     let mut cursor = 0;
     let mut failures = 0;
     loop {
-        let mut response = client.live_events(&id, cursor).await?;
+        let mut response = match client.live_events(&id, cursor).await {
+            Ok(value) => value,
+            Err(e) if failures >= 3 => return Err(e.into()),
+            Err(e) => {
+                let text = e.to_string();
+                if ["401", "403", "404", "410"]
+                    .iter()
+                    .any(|s| text.contains(&format!("status {s}")))
+                {
+                    return Err(e.into());
+                }
+                failures += 1;
+                sleep(Duration::from_millis(200 * failures)).await;
+                continue;
+            }
+        };
         let mut bytes = Vec::new();
         while let Ok(Some(chunk)) = response.chunk().await {
             failures = 0;
@@ -368,6 +463,17 @@ async fn follow(client: Client, id: String, emit: Emit) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_responses_cannot_restart_interrupted_audio() {
+        let mut gate = PlaybackGate::default();
+        let response = |id| json!({"type":"response.created","response":{"id":id}});
+        assert!(gate.admit(&response("first")));
+        gate.interrupt();
+        assert!(!gate.admit(&response("late")));
+        gate.admit(&json!({"type":"input_audio_buffer.speech_started"}));
+        assert!(!gate.admit(&response("first")));
+        assert!(gate.admit(&response("new")));
+    }
     // Explicit, local acceptance only. Feed a harmless synthetic utterance into
     // the actual provider. No microphone, speaker or desktop is accessed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

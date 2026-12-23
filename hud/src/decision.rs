@@ -98,6 +98,15 @@ fn local(text: &str) -> Option<Proposal> {
         "然后",
         "顺便",
         "同时",
+        "以及",
+        "还有",
+        "并且",
+        "和",
+        "加一个",
+        "and",
+        "、",
+        "，",
+        ",",
     ]
     .iter()
     .any(|q| n.contains(q))
@@ -507,6 +516,27 @@ pub async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a locally configured, signed-in CueMesh runtime"]
+    async fn configured_planner_builds_a_multi_control_edit() -> Result<()> {
+        let mut agent = Conversation::default();
+        agent.choose(crate::host::Choice::initial());
+        let (_signal, mut mode) = watch::channel(Mode::Listen);
+        let emit: Emit = std::sync::Arc::new(|_| {});
+        let started = Instant::now();
+        let plan=model(&agent,"In the Voice Canvas application, fill the Title field with blue sky, then toggle the Grid checkbox.",&mut mode,&emit).await?;
+        let (app, cmd, _) = proposal_to_intent(plan)?;
+        ensure!(normalize(&app) == "voicecanvas", "unexpected application");
+        let Intent::Act(Action::Batch(steps)) = cmd else {
+            bail!("no multi-action plan")
+        };
+        ensure!(
+            matches!(steps.as_slice(),[Action::Fill(k,v),Action::Toggle(name)] if normalize(k)=="title"&&normalize(v)=="bluesky"&&normalize(name)=="grid"),
+            "unexpected control plan"
+        );
+        eprintln!("two-step proposal verified in {:?}", started.elapsed());
+        Ok(())
+    }
     #[test]
     fn ambiguous_is_not_first_match() {
         let sample = |n| Target {
@@ -528,6 +558,7 @@ mod tests {
         assert!(local("帮我把PPT这页标题字体改成微软雅黑").is_some());
         assert!(local("在 Blender 里做一个马克杯").is_some());
         assert!(local("不要在 Blender 里做一个马克杯").is_none());
+        assert!(local("在 Blender 中创建立方体和球体").is_none());
         assert!(local("PPT标题颜色改为蓝色").is_none());
         assert!(local("把PPT所有页的标题字体改成宋体").is_none());
         assert!(
