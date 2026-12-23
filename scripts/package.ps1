@@ -2,11 +2,15 @@ param(
     [Parameter(Mandatory)][string]$Bin,
     [string]$Directory = "$PSScriptRoot/../.work/vendor",
     [string]$Output = "$PSScriptRoot/../dist",
-    [string]$Version = '0.1.1',
+    [string]$Version,
     [string]$Cua,
     [string]$CueMesh
 )
 $ErrorActionPreference = 'Stop'
+$manifest = Get-Content -LiteralPath "$PSScriptRoot/../hud/Cargo.toml"
+$clientVersion = ($manifest | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
+if (!$Version) { $Version = $clientVersion }
+if ($Version -ne $clientVersion) { throw 'Requested version differs from the voice client' }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected an MSI version' }
 $base = "dcc-buddy-voice-$Version-windows-x64"
 $root = (New-Item -ItemType Directory -Force $Output).FullName

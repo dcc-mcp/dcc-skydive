@@ -2,6 +2,8 @@
 
 ## Build
 
+Windows uses a fixed upgrade family and compares the three MSI version fields. Bump the package version for a changed Windows release, including a revised preview. The smoke test opens the MSI read-only and verifies the upgrade table, package labels and CLI version before accepting the artifacts. It does not install over the user's working environment.
+
 Windows x64, stable Rust MSVC, Visual Studio C++ Build Tools, CMake, Node 22 or 24, npm, Git and PowerShell 7 are required. Run from the checkout with vx. CI builds the pinned Windows keyboard implementation and embeds the digest of that executable.
 
 ```powershell
