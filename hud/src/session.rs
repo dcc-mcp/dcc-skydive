@@ -353,6 +353,7 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
     if let Action::Modified(modifiers, inner) = action {
         let mut body = params(inner, s, grid)?;
         body["action"]["modifiers"] = json!(modifiers);
+        crate::cua::NATIVE.validate_raw(&body["action"])?;
         return Ok(body);
     }
     let coord = |index| grid.context("请先显示网格")?.pixel(index, s);
@@ -374,7 +375,17 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
             Action::Type(t) => a["text"] = json!(t),
             Action::Keys(k) if !cfg!(windows) => {
                 a["action"] = json!("key_sequence");
-                a["keys"] = json!([k.join("+")]);
+                a["keys"] = json!([crate::cua::NATIVE.wire_chord(k)?]);
+            }
+            Action::Sequence(sequence) if !cfg!(windows) => {
+                let keys = sequence
+                    .iter()
+                    .map(|chord| {
+                        let keys = chord.split('+').map(str::to_owned).collect::<Vec<_>>();
+                        crate::cua::NATIVE.wire_chord(&keys)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                a["keys"] = json!(keys);
             }
             Action::Keys(k) | Action::Sequence(k) => a["keys"] = json!(k),
             Action::Hold(keys, duration) => {
@@ -415,6 +426,7 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
             }
             _ => unreachable!(),
         }
+        crate::cua::NATIVE.validate_raw(&a)?;
     }
     body["action"] = a;
     Ok(body)
@@ -574,7 +586,7 @@ impl Machine {
                 plan.at.elapsed() < Duration::from_secs(20),
                 "确认已过期，未发送"
             );
-            if self.scope == Scope::Pointer && cfg!(windows) {
+            if self.scope == Scope::Pointer {
                 let fresh = lease
                     .call("get_window_state", json!({}))
                     .await
@@ -584,6 +596,10 @@ impl Machine {
                     "请还原目标窗口"
                 );
                 if fresh["state"]["foreground"] != true {
+                    ensure!(
+                        crate::cua::NATIVE.can_activate(),
+                        "请先将授权窗口置于前台，再发出指令"
+                    );
                     fence.check()?;
                     lease
                         .call("change_window_state", json!({"operation":"activate"}))

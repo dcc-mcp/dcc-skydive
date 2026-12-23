@@ -2,7 +2,7 @@
 
 Speak a complete goal or type it in DCC Buddy. The client resolves the app, checks its window and asks when the target is ambiguous. Say **停止** or **stop** to stop further actions. The optional [Computer Use mode](docs/computer-use.md) uses the active window image, keyboard and mouse. It requires no application plugin.
 
-**Windows x64 · Apple Silicon and Intel Mac previews** · [Releases](https://github.com/dcc-mcp/dcc-skydive/releases) · [Build and verification](docs/release.md) · [Reference research](docs/skydive-research.md) · [Skydive 架构和实测时延](docs/skydive-latency.zh-CN.md)
+**Windows x64 · Apple Silicon · Intel Mac · Linux x64 previews** · [Releases](https://github.com/dcc-mcp/dcc-skydive/releases) · [Build and verification](docs/release.md) · [Reference research](docs/skydive-research.md) · [Skydive 架构和实测时延](docs/skydive-latency.zh-CN.md)
 
 ## Setup
 
@@ -63,7 +63,15 @@ The preview has a bounded action set. Passwords, privileged surfaces, system-wid
 
 To limit observation and operations to an existing instance, launch with `--target PID WINDOW_ID` or choose **只操作当前目标** in settings after locating a document. A host-bound instance cannot switch to another app through a voice request.
 
-The native Mac previews use bundle IDs to open installed applications. Try “Spotlight Calculator” to request the app directly. Command chords are sent as guarded key sequences. The Mac build uses ad hoc signing. Interactive validation and notarization are pending. PowerPoint document editing, Windows modifier gestures and the Desktop launch button are Windows-specific.
+### Native control across platforms
+
+| Platform | How the client observes a permitted window | Available input in pixel mode |
+| --- | --- | --- |
+| Windows x64 | Retained window stream and a new observation immediately before input | Keyboard, text, hover, clicks, drags and scrolls. Selected gestures allow modifiers. |
+| macOS arm64 and x64 | A fresh, exact-window snapshot per observation. Keep the target in front and grant Accessibility and Screen Recording. | Hover, primary click, primary drag and a limited key sequence including Command and F1–F12. |
+| Linux x64 | Retained stream on a local non-composited X11 session. Keep the target in front. | Hover, primary click, primary drag and key sequences with Ctrl, Alt, Shift and F1–F24 where the base layout supports them. |
+
+The Mac preview is ad hoc signed and awaits notarization. On Linux, extract the complete tarball and run `./dcc-buddy-voice` in its directory. A GTK window opening on Wayland or XWayland does not enable computer control. Mac and Linux builds pass through native CI. Interactive acceptance on those desktops is pending. The two-application transfer experiment, the multi-control speech shortcut, the Desktop launch button and PowerPoint document editing currently require Windows. See [the test boundaries](docs/release.md).
 
 For networks requiring a configured relay, the RTC peer reads `DCC_BUDDY_TURN_URL`, `DCC_BUDDY_TURN_USER` and `DCC_BUDDY_TURN_CREDENTIAL` at connection time. A service answer alone does not prove an audio path. Use local speech recognition and CueMesh text planning when realtime connectivity is unavailable.
 

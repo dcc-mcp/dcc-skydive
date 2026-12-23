@@ -1515,7 +1515,7 @@ fn place_on_screen(panel: &Window, initial: bool) {
 }
 
 fn smoke(args: &[String]) -> Result<()> {
-    let _ = cua::verify_bundle()?;
+    cua::check_driver()?;
     host::verify_bundle()?;
     let mut rec = recognizer::Recognizer::load(&recognizer::model_dir())?;
     ensure!(args.len() == 3, "--self-test WAV EXPECTED");
@@ -1558,7 +1558,7 @@ fn main() -> Result<()> {
         "无效的启动参数"
     );
     if args.as_slice() == ["--check-bundle"] {
-        cua::verify_bundle()?;
+        cua::check_driver()?;
         host::verify_bundle()?;
         recognizer::Recognizer::load(&recognizer::model_dir())?;
         return Ok(());

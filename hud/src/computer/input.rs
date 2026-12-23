@@ -280,7 +280,7 @@ impl Step {
                     "此键可能离开窗口或产生不可逆操作，请手动确认"
                 );
                 if !cfg!(windows) {
-                    json!({"action":"key_sequence","keys":[chord.join("+")]})
+                    json!({"action":"key_sequence","keys":[crate::cua::NATIVE.wire_chord(&chord)?]})
                 } else {
                     json!({"action":if chord.len()==1{"keypress"}else{"keyboard_shortcut"},"keys":chord})
                 }
@@ -294,6 +294,7 @@ impl Step {
             }
             _ => bail!("该步骤不能转为键鼠动作"),
         };
+        crate::cua::NATIVE.validate_raw(&a)?;
         a["input_kind"] = json!("raw_input");
         a["delivery_mode"] = json!("foreground");
         a["intent"] = json!("DCC Buddy user-delegated visual action in an exact window");

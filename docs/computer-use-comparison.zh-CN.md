@@ -53,6 +53,9 @@ Computer Use 指智能体观察界面、决定操作、执行并检查结果的�
 * 第 55 次走逐步看图路线，15.422 秒发出第一个编辑。第二步点击被真实遮挡挡住，网格未改变。第 57 次同一句合成中文由智能体一次返回两个目标状态。小模核对语句中的名称、值和顺序，并在推理期间本地预读。6.624 秒发出首个输入，8.951 秒完成全部回读。第 58 次重拨同一会话复述，检查后零写入。完整时间见[分段样本](../benchmarks/windows-voice/README.md)。这是不同构建的单次数据，不能把差额全部归给某项优化。
 * 第 59 次在核实应答的服务、会话、模型与目标后先建立静默连接。网络连接先于智能体就绪 2.314 秒。实际样本在两个条件满足之后发送。独立读取任务提前准备，操作回执之后才读取新值，用时 216 毫秒。网络先连通的时间不代表端到端提速。
 * Maya 的无障碍接口在测试中返回过拒绝，但界面状态仍然变化。当前数值组试验只借助无障碍树读取字段身份、边界、原值、焦点和最终值。智能体给出相邻字段组和新数值，前台键鼠每次使用新观察，提交一项后核对整组，发现其他值变化就停止。不向 Maya 发送 MEL、Python 或场景插件命令。
+* [第 68 次实验](../benchmarks/windows-voice/case-68.csv)中，十个对象的三轴都已回读。前七组耗时中位数从 15.927 秒降至 9.338 秒。独立菜单遮挡父窗口后，继续点击被拒绝。接手人员通过 DCC-CUA 在独立菜单打开“导出当前选择”，在新建 Blender 测试实例导入同一个 FBX，并从界面逐项核对十个名称和 30 个坐标。坐标从厘米换算为米，轴顺序由 (x,y,z) 变为 (x,−z,y)。自动化统计仍为部分完成。
+* 同一实验中，Blender 路径栏收到键鼠回执后仍显示原值。接手人员在文件浏览器中逐层选择目录完成导入。不能用“已经发出路径”代替“已选择指定文件”。
+* 复核了 [Mac 的精确窗口限制](https://github.com/dcc-mcp/dcc-cua/blob/v1.35.0/crates/dcc-cua-core/src/runtime/session/unix_pixels.rs#L122-L139)和 [X11 取帧](https://github.com/dcc-mcp/dcc-cua/blob/00e77920c9673b92c2eab593cbc46f0ae82f8e13/crates/dcc-cua-core/src/runtime/session/unix_pixels.rs#L7-L43)。Mac 改为同一窗口逐次观察。X11 保留受限预取。两端只给模型列出随包驱动可以执行的前台操作。
 
 [OpenAI 的 Skydive 说明](https://openai.com/index/meet-skydive/)披露了连续桌面视频与流式音频处理。公开说明没有给出内部无障碍树的使用比例。普通 [OpenAI Computer Use 接口](https://developers.openai.com/api/docs/guides/tools-computer-use/)和 [Gemini Computer Use](https://aistudio.google.com/docs/computer-use) 也提供截图驱动的工作方式。仅凭同一种模型名称或系统无障碍权限，无法推出使用了同一种实时链路。
 

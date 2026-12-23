@@ -56,6 +56,12 @@ Run `bash scripts/macos.sh` on the intended native Mac. It accepts Apple Silicon
 
 Mac builds verify the downloaded driver archive, sign any unsigned nested helper, then pin its post-signature digest in the client. The final bundle is verified recursively and includes a component receipt at `Contents/Resources/notices/native-components.sha256`. Missing hashes or changed files fail the bundle check.
 
+### Cross-platform verification
+
+The offline package check runs the bundled, digest-verified `dcc-cua manifest` and validates the OS, architecture, version, exact PID and window selectors, input action set on Unix and guarded key sequence contract. A whole-desktop fallback fails this check. This runs in the packaged Windows speech test and in `--check-bundle` on both Mac architectures and Linux. No microphone, session login or window control is involved.
+
+The Mac pixel backend in the pinned [driver](https://github.com/dcc-mcp/dcc-cua/blob/v1.35.0/crates/dcc-cua-core/src/runtime/session/observation.rs#L682-L693) rejects live capture on this route. The client keeps its exact lease and obtains fresh snapshots. X11 can prefetch. Both require an already foreground window and reject unsupported gestures. A Mac test should also verify Retina coordinates, Command shortcuts, and refusal after a Space or focus change. On Linux separately test local X11, an obscured target and an unsupported Wayland session. For each desktop collect a continuous StageCut capture per authorized window and verify the resulting application state independently.
+
 - The [X-ASR model](https://huggingface.co/GilgameshWind/X-ASR-zh-en) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) run locally. Only final utterances become commands. SAPI generates local test recordings. Real microphone quality requires separate measurement.
 - [webrtc-rs](https://github.com/webrtc-rs/webrtc) transports 48 kHz mono Opus in 20 ms frames. Measure loopback separately from negotiation, recognition, scheduling, dispatch and readback.
 - DCC-CUA validates each window, task and observation. Record native assistant and target separately using StageCut exact-window recordings. Review timing and content before sharing. Never capture unrelated user data.

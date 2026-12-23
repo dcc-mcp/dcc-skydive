@@ -11,6 +11,8 @@ use tokio::{
 };
 
 pub const VERSION: &str = "1.35.0";
+mod native;
+pub(crate) use native::{NATIVE, check_driver};
 
 #[derive(Debug)]
 pub(crate) struct FocusLeft;
@@ -127,27 +129,7 @@ impl Scope {
             Self::Field => (&["set_text"], "semantic", "task_grant"),
             Self::Form => (&["set_text", "toggle"], "semantic", "task_grant"),
             Self::Menu => (&["click"], "semantic", "task_grant"),
-            Self::Pointer | Self::Computer if !cfg!(windows) => (
-                &["move", "click", "drag", "key_sequence"],
-                "raw_input",
-                "raw_input",
-            ),
-            Self::Pointer | Self::Computer => (
-                &[
-                    "move",
-                    "click",
-                    "right_click",
-                    "double_click",
-                    "drag",
-                    "scroll",
-                    "keypress",
-                    "keyboard_shortcut",
-                    "key_sequence",
-                    "type",
-                ],
-                "raw_input",
-                "raw_input",
-            ),
+            Self::Pointer | Self::Computer => (NATIVE.actions(), "raw_input", "raw_input"),
         };
         Value::Array(names.iter().map(|a|json!({"action":a,"input_kind":kind,"authorization_category":tier,"secret_input":false})).collect())
     }
@@ -675,29 +657,7 @@ impl Lease {
             serial: 0,
         };
         let pixel = matches!(scope, Scope::Pointer | Scope::Computer);
-        let mut methods = vec![
-            "get_window_state",
-            if pixel {
-                "snapshot"
-            } else {
-                "accessibility_snapshot"
-            },
-        ];
-        if scope == Scope::Document {
-            methods = vec!["get_window_state"];
-        } else if scope != Scope::Guide {
-            methods.push("execute_action")
-        }
-        if pixel && !cfg!(target_os = "linux") {
-            methods.push("change_window_state")
-        }
-        if scope == Scope::Computer {
-            methods.extend([
-                "live_observation_start",
-                "live_observation_state",
-                "live_observation_stop",
-            ]);
-        }
+        let methods = NATIVE.methods(scope);
         let grant=lease.request("start_task",json!({
             "application_label":"DCC Buddy","surface":"window","target_process_id":lease.target.pid,
             "target_window_handle":lease.target.window_id,
@@ -728,6 +688,10 @@ impl Lease {
         self.scoped("snapshot", json!({}), true).await
     }
     pub async fn start_feed(&mut self) -> Result<()> {
+        if !NATIVE.live_frames() {
+            crate::timing::mark("window_snapshot_mode");
+            return Ok(());
+        }
         self.call(
             "live_observation_start",
             json!({"request":{"fps":30,"max_dimension":4096}}),
