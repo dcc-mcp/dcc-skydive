@@ -45,6 +45,7 @@ pub(super) enum Step {
         text: String,
     },
     SetField(super::field::Edit),
+    NumericFields(super::numbers::Fields),
     ExchangePath {
         part: super::exchange::PathPart,
     },

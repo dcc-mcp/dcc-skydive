@@ -3,9 +3,12 @@
 //! not evidence that the rest of a user's goal was completed.
 pub(crate) mod exchange;
 mod field;
+mod focus;
 mod form;
 mod frame;
 mod input;
+mod menu;
+mod numbers;
 mod preview;
 use crate::{
     Emit,
@@ -185,16 +188,24 @@ pub struct Outcome {
 pub struct Updates {
     words: Arc<Mutex<Option<Vec<String>>>>,
     awaiting: Arc<watch::Sender<bool>>,
+    review: focus::Review,
 }
 impl Default for Updates {
     fn default() -> Self {
         Self {
             words: Arc::new(Mutex::new(Some(Vec::new()))),
             awaiting: Arc::new(watch::channel(false).0),
+            review: focus::Review::default(),
         }
     }
 }
 impl Updates {
+    pub fn pending_focus(&self) -> bool {
+        self.review.pending()
+    }
+    pub fn answer_focus(&self, id: Option<&str>, approve: bool) -> bool {
+        self.review.respond(id, approve)
+    }
     pub fn hold(&self) {
         if self.words.lock().unwrap().is_some() {
             self.awaiting.send_replace(true);
@@ -493,11 +504,14 @@ impl Turn<'_> {
             lease.start_feed().await?;
         }
         let mut history = Vec::new();
+        if prepared && self.exchange.is_some() {
+            history.push("The user authorized a fresh inspection after a focus change. The last command may have taken effect partially. Re-count existing objects and inspect their values first. Do not replay earlier steps or recreate existing objects.".into());
+        }
         let mut previous: Option<Frame> = None;
         let mut after_input: Option<Frame> = None;
         let mut changed = false;
         let mut unchanged = 0;
-        let mut last_action = None;
+        let mut last_action: Option<serde_json::Value> = None;
         let started = Instant::now();
         let limit = if self.exchange.is_some() { 80 } else { 30 };
         for i in 1..=limit {
@@ -527,9 +541,18 @@ impl Turn<'_> {
                 last_action = None;
                 history.push("Switched to the exact, authorized application window or its file dialog. Reinspect.".to_owned());
             }
-            let frame = match after_input.take() {
-                Some(frame) => frame,
-                None => Frame::read(lease).await?,
+            let frame = {
+                let _clear = self
+                    .exchange
+                    .as_ref()
+                    .map(|_| InputWindow::acquire(self.emit));
+                match after_input.take() {
+                    Some(frame) => frame,
+                    None if self.exchange.is_some() => {
+                        Frame::settled(lease, previous.as_ref()).await?
+                    }
+                    None => Frame::read(lease).await?,
+                }
             };
             if let Some(old) = previous.take() {
                 let diff = old.changed(&frame);
@@ -566,6 +589,24 @@ impl Turn<'_> {
                 stage.instruct(&mut prompt, &lease.target)?;
             }
             let jpeg = frame.jpeg()?;
+            let probe = if self
+                .exchange
+                .as_ref()
+                .is_some_and(|stage| stage.source_editor(&lease.target))
+                && last_action.as_ref().is_some_and(|action| {
+                    matches!(
+                        action["action"].as_str(),
+                        Some("click" | "keyboard_shortcut")
+                    )
+                }) {
+                Some(numbers::Probe::start(
+                    &lease.target,
+                    &frame,
+                    self.mode.clone(),
+                ))
+            } else {
+                None
+            };
             timing::mark("frame_ready");
             let reply = self.think(&prompt, Some(&jpeg)).await?;
             let next: Next = parse(&reply)?;
@@ -626,6 +667,20 @@ impl Turn<'_> {
                 next.step.respects_user_limit(&self.goal, &next.purpose),
                 "这一步超出仅移动指针的要求，未执行"
             );
+            if let Step::NumericFields(fields) = &next.step {
+                status(self.emit, &next.purpose);
+                fields.apply(self, lease, &frame, actions, probe).await?;
+                history.push(format!(
+                    "Step {i}: {}. Verified the complete numeric group: {}.",
+                    next.purpose,
+                    serde_json::to_string(fields)?
+                ));
+                changed = true;
+                last_action = None;
+                previous = Some(frame);
+                continue;
+            }
+            drop(probe);
             if let Step::SetField(edit) = &next.step {
                 ensure!(self.exchange.is_none(), "跨应用传输只接受可见的键鼠操作");
                 let mut target = lease.target.clone();
@@ -665,7 +720,15 @@ impl Turn<'_> {
             let clear = InputWindow::acquire(self.emit);
             let fresh = frame.refresh(lease).await?;
             running(self.mode)?;
-            if self.updates.merge(&mut self.goal) || !frame.same_surface(&fresh) {
+            let changed_goal = self.updates.merge(&mut self.goal);
+            if changed_goal || !frame.same_surface(&fresh) {
+                timing::mark(if changed_goal {
+                    "stale_goal"
+                } else if !frame.same_window(&fresh) {
+                    "stale_window"
+                } else {
+                    "stale_pixels"
+                });
                 timing::mark("stale_step_discarded");
                 history.push("No input sent: task or view changed. Inspect the new frame.".into());
                 continue;
@@ -688,7 +751,13 @@ impl Turn<'_> {
             } else {
                 lease.input_with_frame(&fresh.id, &action).await
             }
-            .map_err(|e| anyhow::anyhow!("本次输入未获回执，不会重试 · {e}"))?;
+            .map_err(|e| {
+                if e.is::<cua::FocusLeft>() {
+                    e
+                } else {
+                    anyhow::anyhow!("本次输入未获回执，不会重试 · {e}")
+                }
+            })?;
             ensure!(
                 receipt["success"] == true && receipt["status"] == "succeeded",
                 "此次输入未获确认，已停止"
@@ -706,6 +775,20 @@ impl Turn<'_> {
             drop(clear);
             *actions += 1;
             running(self.mode)?;
+            if matches!(next.step,Step::Click{ref modifiers,..} if modifiers.is_empty())
+                && self
+                    .exchange
+                    .as_ref()
+                    .is_some_and(|s| s.source_editor(&lease.target))
+                && menu::after_click(self, lease).await?
+            {
+                *actions += 1;
+                last_action = None;
+                history.push("The selected-object export dialog appeared in a separate window after the menu command. Verify it before entering the assigned location.".to_owned());
+                previous = None;
+                changed = true;
+                continue;
+            }
             if self.exchange.is_none() {
                 after_input = Some(Frame::after(lease, receipt, &fresh).await?);
             }
@@ -748,7 +831,7 @@ pub async fn run(
         running(turn.mode)?;
         decision::allowed_application(&target.app_name)?;
         emit(
-            json!({"op":"computer_bound","binding":format!("provider=dcc-cua runtime={} pid={} hwnd={}",cua::VERSION,target.pid,target.window_id),"name":target.app_name,"pid":target.pid,"window":target.window_id}),
+            json!({"op":"computer_bound","binding":format!("provider=dcc-cua runtime={} pid={} hwnd={}",cua::VERSION,target.pid,target.window_id),"name":target.app_name,"pid":target.pid,"window":target.window_id,"bounds":target.bounds}),
         );
         let result = async {
             let prepared = match preview.take() {

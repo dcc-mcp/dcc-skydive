@@ -11,6 +11,15 @@ use tokio::{
 };
 
 pub const VERSION: &str = "1.35.0";
+
+#[derive(Debug)]
+pub(crate) struct FocusLeft;
+impl std::fmt::Display for FocusLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("焦点已离开授权窗口，已停止。请核对已发出的操作。")
+    }
+}
+impl std::error::Error for FocusLeft {}
 const fn digest(value: Option<&'static str>) -> &'static str {
     match value {
         Some(hash) => hash,
@@ -73,8 +82,12 @@ pub struct Target {
     pub minimized: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowBounds {
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
     pub width: u32,
     pub height: u32,
 }
@@ -101,6 +114,7 @@ pub enum Scope {
     Controls,
     Field,
     Form,
+    Menu,
     Pointer,
     Computer,
     Document,
@@ -112,6 +126,7 @@ impl Scope {
             Self::Controls => (&["click", "toggle", "set_text"], "semantic", "task_grant"),
             Self::Field => (&["set_text"], "semantic", "task_grant"),
             Self::Form => (&["set_text", "toggle"], "semantic", "task_grant"),
+            Self::Menu => (&["click"], "semantic", "task_grant"),
             Self::Pointer | Self::Computer if !cfg!(windows) => (
                 &["move", "click", "drag", "key_sequence"],
                 "raw_input",
@@ -587,6 +602,20 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
             .as_str()
             .or_else(|| v["message"].as_str())
             .unwrap_or("请求未获准");
+        // Observation and physical input fences describe the same focus loss
+        // differently. Neither receipt permits an automatic retry.
+        if (v["code"] == "fresh_observation_required" && reason.contains("target_not_foreground"))
+            || (v["code"] == "target_unavailable" && reason.contains("TargetNotForeground"))
+        {
+            crate::timing::mark(
+                if v.pointer("/details/input_sent").and_then(Value::as_str) == Some("not_sent") {
+                    "focus_left_before_input"
+                } else {
+                    "focus_left_check_effect"
+                },
+            );
+            return Err(FocusLeft.into());
+        }
         if v["code"] == "interactive_desktop_unavailable"
             || reason.contains("InteractiveDesktopUnavailable")
         {
@@ -779,6 +808,34 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focus_fences_are_distinct_from_an_obstruction_or_a_missing_target() {
+        for (code, reason, focus) in [
+            (
+                "fresh_observation_required",
+                "fresh-observation-required: target_not_foreground",
+                true,
+            ),
+            (
+                "target_unavailable",
+                "TargetUnavailable: guarded physical input failed: TargetNotForeground",
+                true,
+            ),
+            (
+                "target_unavailable",
+                "guarded physical input failed: TargetOccluded",
+                false,
+            ),
+            ("target_unavailable", "window disappeared", false),
+            ("backend_unavailable", "TargetNotForeground", false),
+        ] {
+            let wire = json!({"id":3,"result":{"isError":true,"structuredContent":{"code":code,"message":reason,"details":{"input_sent":"unknown"}}}});
+            assert_eq!(
+                unwrap_result(&wire, 3).unwrap_err().is::<FocusLeft>(),
+                focus
+            );
+        }
+    }
     #[test]
     fn cli_launch_failures_use_the_public_error_code_and_never_echo_the_path() {
         let error = launch_pid(

@@ -319,14 +319,15 @@ impl Conversation {
         Ok(())
     }
 
-    /// Negotiate transport while the existing agent acknowledges the protocol.
-    /// No SDP is applied and no local audio is captured until both gates pass.
+    /// Start a silent network connection after identity verification. Neither
+    /// microphone frames nor playback are admitted until the planner is ready.
     pub async fn negotiate(
         &self,
         client: &Client,
         body: Value,
         mode: &mut watch::Receiver<Mode>,
         emit: &Emit,
+        on_answer: impl FnOnce(&Value) + Send,
     ) -> Result<Value> {
         ensure!(
             !self.computer || body.get("dccTarget").is_none(),
@@ -344,6 +345,11 @@ impl Conversation {
             async {
                 let answer = client.negotiate(body).await?;
                 crate::timing::mark("voice_service_answer");
+                if mode.has_changed().is_ok()
+                    && !matches!(*mode.borrow(), Mode::Stop | Mode::Hangup)
+                {
+                    on_answer(&answer);
+                }
                 Ok(answer)
             },
             move |mut stop| async move { agent.prepare_role(&sid, &mut stop, &notify).await },
@@ -425,7 +431,7 @@ impl Conversation {
             let (sdp,(client,session,target))=tokio::try_join!(peer.offer(),self.attach(pid,emit))?;
             let body=self.offer(&session,sdp,&target,false);
             if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
-            let answer=self.negotiate(&client,body,&mut mode,emit).await?;
+            let answer=self.negotiate(&client,body,&mut mode,emit, |_| {}).await?;
             let call=checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
             let media=async{
                 let sdp=self.verify_answer(&answer,&session,&target,call)?;

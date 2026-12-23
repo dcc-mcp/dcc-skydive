@@ -14,6 +14,7 @@ mod intent;
 mod interruption;
 mod live_call;
 mod mandarin;
+mod panel_position;
 #[cfg(windows)]
 #[path = "win_target.rs"]
 mod platform;
@@ -92,6 +93,10 @@ enum Command {
         id: u64,
         approve: bool,
     },
+    FocusReview {
+        id: String,
+        approve: bool,
+    },
     Dismiss {
         id: u64,
     },
@@ -168,6 +173,8 @@ struct App {
     armed_fixture: bool,
     run_direct: bool,
     computer_updates: Option<computer::Updates>,
+    work_area: Option<panel_position::Rect>,
+    yielded: bool,
     preview: Option<computer::Preview>,
     visual_goal: Option<String>,
     live_goal: String,
@@ -254,7 +261,7 @@ impl App {
             && self
                 .computer_updates
                 .as_ref()
-                .is_some_and(computer::Updates::held);
+                .is_some_and(|u| u.held() || u.pending_focus());
         self.preview = None;
         if self.desktop_events.take().is_some() {
             self.show(json!({"op":"rtc_close","id":self.voice_epoch}))
@@ -722,6 +729,8 @@ impl App {
         });
         let authorized = self.run_direct;
         self.computer_updates = visual.then(computer::Updates::default);
+        self.work_area = None;
+        self.yielded = false;
         let updates = self.computer_updates.clone();
         let preview = self.preview.take();
         if visual {
@@ -919,6 +928,16 @@ impl App {
             Stop => self.reset(),
             Hangup => self.command(Command::Hangup)?,
             Interrupt => self.command(Command::Interrupt)?,
+            Approve | Cancel
+                if self
+                    .computer_updates
+                    .as_ref()
+                    .is_some_and(computer::Updates::pending_focus) =>
+            {
+                if let Some(current) = &self.computer_updates {
+                    current.answer_focus(None, action == Approve);
+                }
+            }
             Approve | Cancel if self.pending => self.submit(
                 if action == Approve {
                     "确认"
@@ -1071,6 +1090,11 @@ impl App {
                 self.show(json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs}));
             }
             Command::Continue { id, computer } => self.resume(id, computer)?,
+            Command::FocusReview { id, approve } => {
+                if let Some(current) = &self.computer_updates {
+                    current.answer_focus(Some(&id), approve);
+                }
+            }
             Command::Review { id, approve } => {
                 if self.pending && id == self.review_id {
                     self.submit(if approve { "确认" } else { "取消" }, false)?;
@@ -1122,6 +1146,9 @@ impl App {
                     && state.len() <= 32
                     && let Some(tx) = &self.desktop_events
                 {
+                    if state == "connected" {
+                        timing::mark("rtc_transport_connected");
+                    }
                     let _ = tx.try_send(desktop_peer::Event { state, sdp });
                 }
             }
@@ -1200,7 +1227,12 @@ impl App {
         match op {
             "computer_yield" => {
                 if self.computer_updates.is_some() {
-                    platform::yield_pointer(&self.panel, value["active"] == true);
+                    let yield_now = value["active"] == true
+                        && panel_position::needs_yield(&self.panel, self.work_area);
+                    if yield_now != self.yielded {
+                        platform::yield_pointer(&self.panel, yield_now);
+                        self.yielded = yield_now;
+                    }
                 }
                 return Ok(());
             }
@@ -1209,6 +1241,10 @@ impl App {
                 return Ok(());
             }
             "computer_bound" => {
+                self.work_area =
+                    serde_json::from_value::<cua::WindowBounds>(value["bounds"].clone())
+                        .ok()
+                        .and_then(|bounds| panel_position::avoid(&self.panel, &bounds));
                 if let (Some(pid), Some(window)) = (value["pid"].as_u64(), value["window"].as_u64())
                 {
                     self.prior = Some((pid as u32, window))
@@ -1672,6 +1708,8 @@ fn main() -> Result<()> {
         armed_fixture: false,
         run_direct: false,
         computer_updates: None,
+        work_area: None,
+        yielded: false,
         preview: None,
         visual_goal: None,
         live_goal: String::new(),

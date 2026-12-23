@@ -179,15 +179,17 @@ function approval(text='',id=0){
  reviewId=id
  clearInterval(approvalTimer)
  pending=!!text;$('approval').hidden=!pending
+ const resuming=typeof id==='string'
+ $('confirm').textContent=resuming?'复核后继续':'确认'
  if(pending){
    $('pending').textContent=text.split(' · 请在')[0]
    $('destination').textContent=target
    $('destination').title=target
-   const until=performance.now()+20000
+   const until=performance.now()+(resuming?60000:20000)
    const tick=()=>{
      const n=Math.ceil((until-performance.now())/1000)
      $('countdown').textContent=n+' 秒内确认'
-     if(n<=0){dispatch('review',{id,approve:false});approval();notice('确认已过期，未执行','warn')}
+     if(n<=0){sendReview(false);approval();notice(resuming?'已暂停，未继续执行':'确认已过期，未执行','warn')}
    }
    tick();approvalTimer=setInterval(tick,250)
    notice()
@@ -217,6 +219,7 @@ function updatePhase(){
  if(!listening){state='process';text=kind==='rtc'?'正在连接':'准备语音'}
  else if(speaking&&!silent){state='speak';text=kind==='sample'?'样本播放':'正在说话'}
  else if(kind==='sample'){text=sampleOutput?(silent?'样本已静音':'样本停顿'):'样本输入'}
+ else if(pending&&typeof reviewId==='string'){state='mute';text='等待核对'}
  else if(busy||responsePending){state='process';text='正在处理'}
  else if(muted){state='mute';text='麦克风已静音'}
  else if(pending||draft)text='等待确认'
@@ -503,6 +506,13 @@ window.receive=e=>{
    case 'preview_binding':
      $('route').textContent=e.binding;$('route').title=e.binding
      break
+   case 'focus_review':
+     approval(msg,e.id)
+     log(msg,'warn')
+     break
+   case 'focus_review_ended':
+     if(reviewId===e.id)approval()
+     break
    case 'computer_status':
      if(page==='chat')log(msg,'note',false)
      else notice(msg,'',3600)
@@ -656,8 +666,11 @@ $('help').onclick=()=>{
  log('说出完整目标，比如“打开 Maya，在里面创建三个小球”。直接模式会执行明确的常规操作。说“停止”可阻止后续步骤，挂断会结束通话。','note')
 }
 $('list').onclick=()=>{panel('chat');submit('显示控件')}
-$('confirm').onclick=()=>{if(pending)dispatch('review',{id:reviewId,approve:true})}
-$('cancel').onclick=()=>{if(pending)dispatch('review',{id:reviewId,approve:false})}
+function sendReview(approve){
+ if(pending)dispatch(typeof reviewId==='string'?'focus_review':'review',{id:reviewId,approve})
+}
+$('confirm').onclick=()=>sendReview(true)
+$('cancel').onclick=()=>sendReview(false)
 $('clear').onclick=()=>submit('清除')
 $('send').onclick=()=>{const text=$('entry').value.trim();if(text){submit(text);$('entry').value='';$('entry').style.height=''}}
 $('entry').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(72,e.target.scrollHeight)+'px'}

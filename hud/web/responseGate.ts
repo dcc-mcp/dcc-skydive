@@ -1,3 +1,8 @@
+// A verified ICE connection can be ready before the planning contract.
+export function mediaReady(state: {active:boolean; connected:boolean; admitted:boolean}) {
+  return state.active && state.connected && state.admitted
+}
+
 // Playback is local. Stopping the backend task goes through CueMesh. An
 // optional RTC cancel applies only to a known, still-generating response.
 export class ResponseGate {

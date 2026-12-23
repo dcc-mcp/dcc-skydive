@@ -51,10 +51,14 @@ impl Frame {
     }
     async fn decode_state(target: &Target, mut state: Value) -> Result<Self> {
         ensure!(target.matches(&state["target"]), "目标窗口已变化");
-        ensure!(
-            state["desktop_lease"]["fingerprint"]["foreground"] == true,
-            "焦点已离开授权窗口，已暂停"
-        );
+        match state
+            .pointer("/desktop_lease/fingerprint/foreground")
+            .and_then(Value::as_bool)
+        {
+            Some(true) => (),
+            Some(false) => return Err(crate::cua::FocusLeft.into()),
+            None => anyhow::bail!("无法验证目标窗口焦点，已停止"),
+        }
         let geometry = &state["coordinate_space"];
         ensure!(
             geometry["kind"] == "exact_window_image_pixels",
@@ -108,10 +112,32 @@ impl Frame {
         anyhow::bail!("当前画面超过模型输入限制，未上传")
     }
     pub fn same_surface(&self, other: &Self) -> bool {
-        self.size == other.size
-            && self.title == other.title
-            && self.rect == other.rect
-            && !self.changed(other)
+        self.same_window(other) && !self.changed(other)
+    }
+    pub(super) fn same_window(&self, other: &Self) -> bool {
+        self.size == other.size && self.title == other.title && self.rect == other.rect
+    }
+    /// The input receipt can precede the application's repaint. Use the
+    /// newest frame for planning, and still revalidate before any next input.
+    pub(super) async fn settled(lease: &mut Lease, before: Option<&Self>) -> Result<Self> {
+        let started = std::time::Instant::now();
+        let mut prior = Self::read(lease).await?;
+        for _ in 0..4 {
+            let waiting = before.is_some_and(|old| old.same_surface(&prior))
+                && started.elapsed() < std::time::Duration::from_millis(450);
+            if waiting {
+                crate::timing::mark("awaiting_first_repaint");
+                tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+            }
+            let next = Self::read(lease).await?;
+            if !prior.same_surface(&next) {
+                crate::timing::mark("post_input_repaint");
+            } else if !waiting {
+                return Ok(next);
+            }
+            prior = next;
+        }
+        Ok(prior)
     }
     pub fn changed(&self, other: &Self) -> bool {
         self.size != other.size

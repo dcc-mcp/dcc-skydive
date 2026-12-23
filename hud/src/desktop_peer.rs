@@ -121,14 +121,25 @@ impl Dial {
         let body = self
             .agent
             .offer(&session, sdp, &target, self.sample.is_some());
-        let answer = self.agent.negotiate(&client, body, mode, emit).await?;
+        // Establish ICE in parallel with the remaining planner handshake.
+        // The WebView starts with a silent source and a closed output gate.
+        let id = self.id;
+        let answer = self
+            .agent
+            .negotiate(&client, body, mode, emit, |reply| {
+                if let Some(call) = reply["callId"].as_str().filter(|v| checked_id(v).is_ok())
+                    && let Ok(sdp) = self.agent.verify_answer(reply, &session, &target, call)
+                {
+                    timing::mark("desktop_answer");
+                    emit(json!({"op":"rtc_answer", "id":id, "sdp":sdp}));
+                }
+            })
+            .await?;
         let call = checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
         let media=async{
-            let sdp=self.agent.verify_answer(&answer,&session,&target,call)?;
+            self.agent.verify_answer(&answer,&session,&target,call)?;
             if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
-            timing::mark("desktop_answer");
-            emit(json!({"op":"rtc_answer","id":self.id,"sdp":sdp}));
-            let mut muted=false;
+            let mut muted=matches!(*mode.borrow(),Mode::Mute);
             let deadline=tokio::time::sleep(Duration::from_secs(28));
             tokio::pin!(deadline);
             loop{
@@ -149,6 +160,14 @@ impl Dial {
                     }
                 }
             }
+            // A slow planner can leave both a successful ICE event and a
+            // subsequent disconnect queued. Never open a device on that pair.
+            while let Ok(event) = self.events.try_recv() {
+                diagnostic(&event.state)?;
+            }
+            ensure!(!self.events.is_closed(),"通话窗口已关闭");
+            if mode.has_changed().is_err() || matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
+            emit(json!({"op":"rtc_admit","id":self.id}));
             timing::mark("desktop_connected");
             self.stream(&client,call,&session,muted,mode,emit).await
         }.await;

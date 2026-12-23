@@ -7,6 +7,7 @@ import json
 import math
 import re
 import shutil
+import statistics
 import subprocess
 from collections import defaultdict
 from pathlib import Path
@@ -108,10 +109,45 @@ def summarize(stamps, verdict):
         start <= (fresh if fresh is not None else reused) <= connected,
         "planner was not ready for the call",
     )
+    transport = first("rtc_transport_connected")
+    if transport is not None:
+        require(
+            start
+            <= one("voice_service_answer")
+            <= one("desktop_answer")
+            <= one("rtc_transport_connected")
+            <= connected
+            <= begin,
+            "sample started before the verified transport",
+        )
+    requested_read = first("independent_read_requested")
+    if requested_read is not None:
+        require(
+            one("independent_reader_ready")
+            <= one("dispatch_requested")
+            <= one("dispatch_ack")
+            <= one("independent_read_requested")
+            <= one("control_readback_verified"),
+            "independent verification used an early observation",
+        )
     wait = pending = None
     pauses, receipts = [], []
     stopped = False
+    review = None
+    review_ms = 0
+    resume_stage = None
+    positions = []
+    lookup = plan_at = None
     for t, name in stamps:
+        if name == "agent_plan_received":
+            plan_at, lookup = t, None
+        elif name == "numeric_controls_resolved":
+            lookup = t
+        elif name == "numeric_group_verified":
+            require(plan_at is not None and lookup is not None and plan_at <= lookup <= t,
+                    "numeric group has no associated decision or lookup")
+            positions.append((lookup - plan_at, t - plan_at))
+            lookup = plan_at = None
         if name == "recorder_wait":
             require(wait is None, "nested recording barrier")
             wait = t
@@ -121,9 +157,39 @@ def summarize(stamps, verdict):
             wait = None
         elif name == "local_fence_closed" and t >= begin:
             stopped = True
+        elif name == "focus_review_started":
+            require(review is None and not stopped, "invalid focus review")
+            review = t
+        elif name in ("focus_review_approved", "focus_review_declined"):
+            require(review is not None, "unrequested focus approval")
+            review_ms += t - review
+            review = None
+            if name == "focus_review_declined":
+                stopped = True
+            else:
+                resume_stage = "approved"
+        elif name == "focus_resume_replan":
+            require(
+                resume_stage == "approved" and review is None and not stopped,
+                "invalid resume",
+            )
+            # An outstanding request retains its unmatched count, never an ack.
+            pending = None
+            resume_stage = "awaiting_frame"
+        elif name == "frame_ready" and resume_stage == "awaiting_frame":
+            resume_stage = "awaiting_plan"
+        elif name == "agent_plan_received" and resume_stage is not None:
+            require(
+                resume_stage == "awaiting_plan", "resumed without a new observation"
+            )
+            resume_stage = None
         elif name in ("dispatch_requested", "exchange_launch_requested"):
             require(
-                not stopped and wait is None, "input after stop or before recording"
+                not stopped
+                and wait is None
+                and review is None
+                and resume_stage is None,
+                "input after stop, before recording or during focus review",
             )
             require(
                 first("live_plan_accepted") is not None
@@ -222,6 +288,10 @@ def summarize(stamps, verdict):
     return {
         "session": "new" if fresh is not None else "reused",
         "dial_ms": connected - start,
+        "transport_ms": None if transport is None else transport - start,
+        "independent_read_ms": None
+        if requested_read is None
+        else first("control_readback_verified") - requested_read,
         "draft_ms": relative(first("rtc_caption_rendered")),
         "final_ms": relative(final),
         "transcript_ms": relative(first("live_transcript_rendered")),
@@ -230,6 +300,11 @@ def summarize(stamps, verdict):
         "launch_ack_ms": relative(first("exchange_launch_accepted")),
         "editor_ms": relative(first("exchange_window_found")),
         "record_wait_ms": sum(b - a for a, b in pauses),
+        "focus_review_ms": review_ms,
+        "resume_count": len(by_event["focus_resume_replan"]),
+        "numeric_groups": len(by_event["numeric_group_verified"]),
+        "first7_lookup_ms": statistics.median(p[0] for p in positions[:7]) if len(positions) >= 7 else None,
+        "first7_group_ms": statistics.median(p[1] for p in positions[:7]) if len(positions) >= 7 else None,
         "input_ms": relative(issued),
         "ack_ms": relative(first_ack),
         "input_to_ack_ms": first_ack - issued if first_ack is not None else None,
@@ -362,6 +437,12 @@ def audit(manifest, media=None):
         result = summarize(events(trace), case["verdict"])
         if case["scenario"] == "form-pair":
             validate_form(case, result)
+        if case["scenario"] == "single-field" and "target_before" in case:
+            before = case["target_before"]
+            require(
+                case["target_after"] == ["白云", before[1], before[2] + 1, before[3]],
+                "unexpected independent field result",
+            )
         refs = case["media"]
         require("sample" in refs and "buddy" in refs, "missing call evidence")
         if result["attempts"] or case["verdict"] in ("verified", "unchanged"):

@@ -231,7 +231,14 @@ pub(super) struct Stage {
     location_used: bool,
 }
 impl Stage {
-    async fn bind(
+    pub(super) fn source_editor(&self, target: &Target) -> bool {
+        self.direction == Direction::Export
+            && target.pid == self.source.pid
+            && target.window_id == self.source.window_id
+            && target.app_name == self.source.app_name
+            && !is_dialog(&target.title)
+    }
+    pub(super) async fn bind(
         &mut self,
         t: &Target,
         mode: &mut watch::Receiver<Mode>,
@@ -249,7 +256,7 @@ impl Stage {
             t.window_id
         );
         emit(
-            json!({"op":"computer_bound","binding":binding,"name":t.app_name,"pid":t.pid,"window":t.window_id}),
+            json!({"op":"computer_bound","binding":binding,"name":t.app_name,"pid":t.pid,"window":t.window_id,"bounds":t.bounds}),
         );
         if self.seen.insert(t.window_id)
             && let Some(dir) = &self.policy.gate
@@ -323,7 +330,7 @@ impl Stage {
             }
             sleep(Duration::from_millis(140)).await;
         }
-        let t = next.context("焦点已离开授权进程，已暂停")?;
+        let t = next.ok_or(cua::FocusLeft)?;
         if t.window_id == lease.target.window_id {
             return Ok(false);
         }
@@ -344,6 +351,10 @@ impl Stage {
         Ok(true)
     }
     pub(super) fn instruct(&self, prompt: &mut String, t: &Target) -> Result<()> {
+        if self.source_editor(t) {
+            prompt.push_str(r#"
+For repeated object placement prefer the visible toolbar and adjacent number fields. After creating one object, place it before creating another. For 2-4 consecutive visible numeric inputs in Tab order use ONE {"action":"numeric_fields","fields":[{"label":"exact field label","before":0,"value":2.5},{"label":"next label","before":0,"value":-3}]} with JSON numbers. Copy actual labels in the screenshot language. The host verifies field names, original values and focus, enters numbers and reads back the whole group. Do not use this in a dialog or on a command line."#);
+        }
         let stage = match self.direction {
             Direction::Export => {
                 "SOURCE. Do ALL requested creation work first in this new scene. Verify count and placement visually, then export only the requested geometry. Use the app's normal file UI. Never overwrite. Once the file is ready and the source result verified, return done for this stage. The host handles the next application."
@@ -526,7 +537,7 @@ pub(crate) async fn run(
         let mut lease = Lease::start(stage.source.clone(), Scope::Computer).await?;
         turn.exchange = Some(stage);
         let mut actions = 0;
-        let result = turn.work(&mut lease, &mut actions, false).await;
+        let result = run_editor(&mut turn, &mut lease, &mut actions).await;
         let target = lease.target.clone();
         lease.stop().await?;
         let (message, verified) = result?;
@@ -563,6 +574,71 @@ pub(crate) async fn run(
         }
     }
     bail!("未完成导入，结果待核实")
+}
+
+async fn run_editor(
+    turn: &mut Turn<'_>,
+    lease: &mut Lease,
+    actions: &mut usize,
+) -> Result<(String, bool)> {
+    let mut resumed = false;
+    let started = Instant::now();
+    loop {
+        let result = turn.work(lease, actions, resumed).await;
+        let Err(error) = &result else { return result };
+        if !error.is::<cua::FocusLeft>()
+            || *actions == 0
+            || started.elapsed() > Duration::from_secs(1200)
+            || !turn
+                .exchange
+                .as_ref()
+                .is_some_and(|s| s.source_editor(&lease.target) && !s.location_used)
+        {
+            return result;
+        }
+        running(turn.mode)?;
+        let exact = Some((lease.target.pid, lease.target.window_id));
+        let before = cua::matching_windows(exact)
+            .await?
+            .pop()
+            .context("原窗口已关闭")?;
+        ensure!(
+            before.app_name == lease.target.app_name
+                && before.class_name == lease.target.class_name
+                && before.owner_window_id.unwrap_or_default() == 0
+                && !is_dialog(&before.title),
+            "窗口已更换，已停止"
+        );
+        turn.updates.review.request(turn.mode, turn.emit).await?;
+        ensure!(
+            !turn.updates.merge(&mut turn.goal),
+            "指令已变化，未沿用旧确认"
+        );
+        let current = cua::matching_windows(exact)
+            .await?
+            .pop()
+            .context("原窗口已关闭")?;
+        ensure!(
+            before.same_window(&current)
+                && before.bounds == current.bounds
+                && current.owner_window_id.unwrap_or_default() == 0,
+            "窗口内容或身份已变化，未继续"
+        );
+        running(turn.mode)?;
+        // Keep the original live lease. This path cannot start a replacement
+        // process, substitute a different window, or replay the pending input.
+        let state = lease.call("get_window_state", json!({})).await?;
+        ensure!(
+            state["state"]["exists"] == true && state["state"]["minimized"] != true,
+            "授权窗口不可用，未继续"
+        );
+        ensure!(
+            !turn.updates.merge(&mut turn.goal),
+            "指令已变化，未沿用旧确认"
+        );
+        resumed = true;
+        timing::mark("focus_resume_replan");
+    }
 }
 
 #[cfg(test)]

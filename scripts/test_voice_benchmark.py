@@ -11,7 +11,29 @@ class Acceptance(unittest.TestCase):
     def test_measured_cases_and_denominator(self):
         rows = voice.audit(SAMPLES / "samples.json")
         cases = {r["id"]: r for r in rows}
-        self.assertEqual(len(cases), 14)
+        self.assertGreaterEqual(len(cases), 21)
+        transfer = cases["case-68"]
+        self.assertEqual(transfer["numeric_groups"], 10)
+        self.assertEqual(transfer["first7_lookup_ms"], 2)
+        self.assertEqual(transfer["first7_group_ms"], 9338)
+        self.assertEqual(transfer["acks"], 80)
+        self.assertEqual(transfer["attempts"], 81)
+        self.assertEqual(transfer["verdict"], "partial")
+        self.assertEqual(cases["case-66"]["numeric_groups"], 7)
+        self.assertEqual(cases["case-66"]["first7_lookup_ms"], 4170)
+        self.assertEqual(cases["case-66"]["first7_group_ms"], 15927)
+        self.assertEqual(cases["case-66"]["acks"], 79)
+        self.assertEqual(cases["case-66"]["verdict"], "partial")
+        self.assertEqual(len(rows), len(cases))
+        self.assertEqual(cases["case-65"]["numeric_groups"], 2)
+        self.assertEqual(cases["case-65"]["verdict"], "partial")
+        self.assertEqual(cases["case-63"]["attempts"], 0)
+        self.assertEqual(cases["case-64"]["numeric_groups"], 1)
+        self.assertEqual(cases["case-64"]["acks"], 15)
+        self.assertEqual(cases["case-59"]["independent_read_ms"], 216)
+        self.assertEqual(cases["case-59"]["readback_ms"], 8518)
+        self.assertEqual(cases["case-60"]["acks"], 1)
+        self.assertEqual(cases["case-60"]["verdict"], "partial")
         self.assertEqual(cases["case-56"]["verdict"], "mismatch")
         self.assertEqual(cases["case-57"]["acks"], 2)
         self.assertEqual(cases["case-57"]["readback_ms"], 8951)
@@ -87,3 +109,14 @@ class Acceptance(unittest.TestCase):
         for event in ("step_verified", "form_readback_verified", "dispatch_ack"):
             with self.subTest(event=event), self.assertRaises(ValueError):
                 voice.summarize([(t, e) for t, e in trace if e != event], "verified")
+
+    def test_unverified_transport_and_early_readback_do_not_count(self):
+        trace = voice.events(SAMPLES / "case-59.csv")
+        for event in (
+            "voice_planner_ready",
+            "rtc_transport_connected",
+            "independent_read_requested",
+        ):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                bad = [(t if e != event else 51500, e) for t, e in trace]
+                voice.summarize(sorted(bad), "verified")

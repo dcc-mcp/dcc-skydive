@@ -5,7 +5,12 @@ import { transformSync } from 'esbuild'
 
 const source = readFileSync(new URL('./responseGate.ts', import.meta.url), 'utf8')
 const {code} = transformSync(source, {loader:'ts', format:'esm'})
-const {ResponseGate} = await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'))
+const {ResponseGate,mediaReady} = await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'))
+test('transport readiness alone never opens the input or playback gates',()=>{
+  for(const active of [false,true]) for(const connected of [false,true]) for(const admitted of [false,true]){
+    assert.equal(mediaReady({active,connected,admitted}),active&&connected&&admitted)
+  }
+})
 const created = id => ({type:'response.created',response:{id}})
 const done = id => ({type:'response.done',response:{id}})
 

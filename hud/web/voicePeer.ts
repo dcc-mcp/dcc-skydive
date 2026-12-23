@@ -1,12 +1,12 @@
 import { dialVoiceCall, type VoiceDial, type PeerConnectionLike } from './desktop/peer'
-import { ResponseGate } from './responseGate'
+import { ResponseGate, mediaReady } from './responseGate'
 
 type Command = { op:string; id:number; sdp?:string; data?:string; muted?:boolean; silent?:boolean; interrupt?:boolean }
 type Call = {
   id:number; context:AudioContext; transmit:MediaStreamAudioDestinationNode;
   dial?:VoiceDial; pc?:RTCPeerConnection; output:GainNode; analyser:AnalyserNode;
   incoming?:MediaStreamAudioSourceNode; active:boolean; muted:boolean; playback:ResponseGate;
-  speakerOff:boolean; connected:boolean; channel:boolean;
+  speakerOff:boolean; connected:boolean; channel:boolean; admitted:boolean;
   endsAt:number; scheduled:Set<AudioBufferSourceNode>; frame:number;
   sink?:HTMLAudioElement; stats?:number
 }
@@ -44,7 +44,7 @@ function outputLevel(call:Call) {
     let sum=0
     for (const sample of samples)sum+=sample*sample
     const value=Math.sqrt(sum/samples.length)
-    const audible=call.connected&&!call.speakerOff&&!call.playback.quiet&&value>.003
+    const audible=mediaReady(call)&&!call.speakerOff&&!call.playback.quiet&&value>.003
     if(audible){
       if(!wasAudible)report(call,'output')
       window.receive({op:'level',value,output:true})
@@ -55,7 +55,7 @@ function outputLevel(call:Call) {
   poll()
 }
 function applyOutput(c:Call) {
-  c.output.gain.value=(c.speakerOff||c.playback.quiet||!c.connected)?0:1
+  c.output.gain.value=(c.speakerOff||c.playback.quiet||!mediaReady(c))?0:1
 }
 function ready(c:Call){
   if(c.connected||!c.active||!c.channel||c.pc?.connectionState!=='connected')return
@@ -80,7 +80,7 @@ async function open(id:number,silent:boolean){
   const ctx=new AudioContext({latencyHint:'interactive',sampleRate:48000})
   const c:Call={id,context:ctx,transmit:ctx.createMediaStreamDestination(),output:ctx.createGain(),
     analyser:ctx.createAnalyser(),active:true,muted:false,playback:new ResponseGate(),speakerOff:silent,connected:false,
-    channel:false,endsAt:0,frame:0,scheduled:new Set()}
+    channel:false,admitted:false,endsAt:0,frame:0,scheduled:new Set()}
   current=c
   c.output.gain.value=0
   c.analyser.fftSize=1024
@@ -111,7 +111,12 @@ async function open(id:number,silent:boolean){
       },
       onConnectionState:state=>{
         if(state==='connected')ready(c)
-        else if(state==='failed'||state==='closed')report(c,'disconnected')
+        else if(state==='failed'||state==='closed'){
+          c.connected=c.admitted=false
+          applyOutput(c)
+          clearFrames(c)
+          report(c,'disconnected')
+        }
       },
       onEventsChannelOpen:()=>{c.channel=true;ready(c)},
       onRealtimeEvent:event=>{
@@ -139,7 +144,7 @@ async function open(id:number,silent:boolean){
 // A 20-ms PCM frame stays in process. The WebView receives neither the CueMesh
 // credential nor permission to open devices or choose an execution target.
 function feed(c:Call,data:string){
-  if(!c.active||!c.connected||c.muted||data.length!==2560)return
+  if(!mediaReady(c)||c.muted||data.length!==2560)return
   const now=c.context.currentTime
   if(c.endsAt>now+.24){report(c,'backlog');return}
   const raw=atob(data)
@@ -165,6 +170,9 @@ export function handleVoicePeer(e:Command){
   const c=current
   if(!c||c.id!==e.id||!c.active)return
   switch(e.op){
+    case 'rtc_admit':
+      if(c.connected){c.admitted=true;applyOutput(c)}
+      break
     case 'rtc_answer':
       if(c.dial&&e.sdp)void c.dial.applyAnswer(e.sdp).catch(()=>report(c,'invalid_answer'))
       break

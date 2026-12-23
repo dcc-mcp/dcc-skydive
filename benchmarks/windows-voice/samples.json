@@ -348,6 +348,172 @@
       },
       "trace": "case-58.csv",
       "sha256": "35f8a4208f92d4e5aa5057230fbf7a4cc9145458ea44d097f8c5ca3188675155"
+    },
+    {
+      "id": "case-59",
+      "scenario": "single-field",
+      "build": "parallel-media",
+      "verdict": "verified",
+      "target_before": [
+        "蓝天",
+        true,
+        1,
+        1
+      ],
+      "target_after": [
+        "白云",
+        true,
+        2,
+        1
+      ],
+      "media": {
+        "sample": {
+          "file": "59-field.wav",
+          "sha256": "b5d62719cf6dfdb16db510be3c5d066a6e4dac7965cfe806445104e77903335c"
+        },
+        "buddy": {
+          "file": "59-media-buddy.mp4",
+          "sha256": "c3c309dc94b0d6b79bdb79485605fb41ede2236b0fc912e02c773d4fd2c607b2"
+        },
+        "target": {
+          "file": "59-media-target.mp4",
+          "sha256": "2c2b318374a13f96776946582ac13adc865afbac61e966eb63320ca7f0b286f2"
+        }
+      },
+      "trace": "case-59.csv",
+      "sha256": "7c4be96ed1d921ef6a5ab2513d5de5b4affa312809c85f4393cd81186fefb502"
+    },
+    {
+      "id": "case-60",
+      "scenario": "transfer-ten",
+      "build": "parallel-media",
+      "verdict": "partial",
+      "media": {
+        "sample": {
+          "file": "45-synthetic-request.wav",
+          "sha256": "387b2f34336a175baada9d5b25e2dadddf360cd330d19d047c9cffbdc311538f"
+        },
+        "buddy": {
+          "file": "60-transfer-buddy.mp4",
+          "sha256": "a8aa0d52ada71ce99ba6431eb0707f69c457a0424a28e12e02bd2866fa867d89"
+        },
+        "target": {
+          "file": "60-transfer-maya.mp4",
+          "sha256": "3caf24a7a521f8c03a094175960152b807738d260a29cdba53e525622cff6f31"
+        }
+      },
+      "trace": "case-60.csv",
+      "sha256": "08b3b02995f42e04095aecd4f5e243bbe844a119b94ef9dfa54d27bdc491cb0d"
+    },
+    {
+      "id": "case-63",
+      "scenario": "transfer-ten",
+      "build": "numeric-first",
+      "verdict": "partial",
+      "media": {
+        "sample": {
+          "file": "45-synthetic-request.wav",
+          "sha256": "387b2f34336a175baada9d5b25e2dadddf360cd330d19d047c9cffbdc311538f"
+        },
+        "buddy": {
+          "file": "63-transfer-buddy.mp4",
+          "sha256": "74c93ebb0e14fdddc6e64a29e8cf0d05610d5f9a1a1f93139ca5cc5409f39f3e"
+        },
+        "target": {
+          "file": "63-transfer-maya.mp4",
+          "sha256": "022aca11e39e29332895da22d78aa0b3aaf35073a9d21b44cbc4361bfcd9c473"
+        }
+      },
+      "trace": "case-63.csv",
+      "sha256": "25a6ab211e6546368d15124ace6c6c7803e5aca08f89bfa1756def1bb6865930"
+    },
+    {
+      "id": "case-64",
+      "scenario": "transfer-ten",
+      "build": "panel-clear",
+      "verdict": "partial",
+      "media": {
+        "sample": {
+          "file": "45-synthetic-request.wav",
+          "sha256": "387b2f34336a175baada9d5b25e2dadddf360cd330d19d047c9cffbdc311538f"
+        },
+        "buddy": {
+          "file": "64-transfer-buddy.mp4",
+          "sha256": "90fb845b4d9043ba9939402869e3734dfba8f172d6e2dc3ef13f07204e43c124"
+        },
+        "target": {
+          "file": "64-transfer-maya.mp4",
+          "sha256": "37ad94ebffb08e3b254b382b9ae52f0a1d118c467fff6886daea3e4880794576"
+        }
+      },
+      "trace": "case-64.csv",
+      "sha256": "b2dabcf2d699de0d578774d0c05aff414ec97f27e4aaef38469b329854d5a6b2"
+    },
+    {
+      "id": "case-65",
+      "scenario": "transfer-ten",
+      "build": "resume-grant",
+      "verdict": "partial",
+      "media": {
+        "sample": {
+          "file": "45-synthetic-request.wav",
+          "sha256": "387b2f34336a175baada9d5b25e2dadddf360cd330d19d047c9cffbdc311538f"
+        },
+        "buddy": {
+          "file": "65-transfer-buddy.mp4",
+          "sha256": "7b017a624e38fb92ee9d99b0846e45b582f627dfa95bc27ed543fe0535f7891d"
+        },
+        "target": {
+          "file": "65-transfer-maya.mp4",
+          "sha256": "ec19c270aa75b8b7681f2948342e9139291456c5f62112a05741d8cfc53a85f0"
+        }
+      },
+      "trace": "case-65.csv",
+      "sha256": "34c690e088cc850f6822d3193f04fe1c0594eda2395c1cf7f9c2844cffd49217"
+    },
+    {
+      "id": "case-66",
+      "scenario": "transfer-ten",
+      "build": "focus-review",
+      "verdict": "partial",
+      "media": {
+        "sample": {
+          "file": "45-synthetic-request.wav",
+          "sha256": "387b2f34336a175baada9d5b25e2dadddf360cd330d19d047c9cffbdc311538f"
+        },
+        "buddy": {
+          "file": "66-transfer-buddy.mp4",
+          "sha256": "b8da4269e4fc58dea6623ee778caf68cf561472b448470d3d47f798159abcf74"
+        },
+        "target": {
+          "file": "66-transfer-maya.mp4",
+          "sha256": "0f3dc8ab46e51112035a31105471ef338693b77a9d21f20c4eaca7d85a07ad3b"
+        }
+      },
+      "trace": "case-66.csv",
+      "sha256": "b4a8d94e80c8d85f25d6f3c6cfca8ef4a4628c18be73f79cad9cd63e05e9e1dd"
+    },
+    {
+      "id": "case-68",
+      "scenario": "transfer-ten",
+      "build": "prewarm-controls",
+      "verdict": "partial",
+      "media": {
+        "sample": {
+          "file": "45-synthetic-request.wav",
+          "sha256": "387b2f34336a175baada9d5b25e2dadddf360cd330d19d047c9cffbdc311538f"
+        },
+        "buddy": {
+          "file": "68-transfer-buddy.mp4",
+          "sha256": "842a64424203e272b5bdf01b19cd5999b7237bf3dd9a68733b0c58e17d691a1f"
+        },
+        "target": {
+          "file": "68-transfer-maya.mp4",
+          "sha256": "b17d2628684fabf208cc813b9af1c90626ee5f2cdc22b1bfce542aebc39afd28"
+        }
+      },
+      "trace": "case-68.csv",
+      "sha256": "aec90481cffe4305485e4a055df629573b2e596e2127e6d96003e40ac08390ba"
     }
   ]
 }
