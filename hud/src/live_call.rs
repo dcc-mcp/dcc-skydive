@@ -25,6 +25,7 @@ pub struct Conversation {
     // This only affects the dialled call. A cloned conversation retains the
     // account and session while delegating all physical input to one CUA loop.
     pub computer: bool,
+    contract: Arc<Mutex<Option<(String, crate::host::Choice)>>>,
     session: Arc<Mutex<Option<(String, String)>>>,
     fresh: bool,
 }
@@ -105,12 +106,14 @@ impl PlaybackGate {
 
 impl Conversation {
     pub fn new_chat(&mut self) {
+        self.contract = Arc::default();
         self.session = Arc::default();
         self.audio_session = Default::default();
         self.fresh = true;
     }
     pub fn choose(&mut self, choice: crate::host::Choice) {
         if self.choice != choice {
+            self.contract = Arc::default();
             self.audio_session = Default::default()
         }
         if self.choice.agent != choice.agent {
@@ -250,6 +253,37 @@ impl Conversation {
         }
     }
 
+    /// Prepare the existing agent conversation for this client's single
+    /// executor protocol. No sample, microphone, visual information or local
+    /// input is sent during this setup. The agent must acknowledge its role.
+    pub async fn attach_call(
+        &self,
+        pid: Option<u32>,
+        mode: &mut watch::Receiver<Mode>,
+        emit: &Emit,
+    ) -> Result<(Client, String, Option<Value>)> {
+        let (client, session, target) = self.attach(pid, emit).await?;
+        if self.computer {
+            ensure!(target.is_none(), "视觉通话仅允许一个执行入口");
+            let mut contract = self.contract.lock().await;
+            if !contract
+                .as_ref()
+                .is_some_and(|(id, choice)| id == &session && choice == &self.choice)
+            {
+                emit(json!({"op":"status","message":"正在连接当前会话的电脑操作助手…"}));
+                let answer =
+                    crate::decision::ask(self, crate::computer::CALL_SETUP, None, mode, emit)
+                        .await?;
+                ensure!(
+                    crate::computer::acknowledged(&answer),
+                    "智能体未确认只负责规划，未接入通话或执行"
+                );
+                *contract = Some((session.clone(), self.choice.clone()));
+                crate::timing::mark("voice_planner_ready");
+            }
+        }
+        Ok((client, session, target))
+    }
     pub fn offer(
         &self,
         session: &str,
@@ -261,6 +295,11 @@ impl Conversation {
         // The voice provider never inherits the execution model identifier.
         let mut body = json!({"sessionId":session,"agentId":self.choice.agent,"provider":"codex","sdp":sdp,
             "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-buddy"});
+        if self.computer {
+            body["context"] = json!(
+                "DCC Buddy Computer Use. The local client alone controls the authorized window. Acknowledge speech briefly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
+            );
+        }
         if let Some(tag) = target {
             body["dccTarget"] = tag.clone()
         }
@@ -302,7 +341,7 @@ impl Conversation {
         emit: &Emit,
         output_muted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        let (client, session, target) = self.attach(pid, emit).await?;
+        let (client, session, target) = self.attach_call(pid, &mut mode, emit).await?;
         let mut peer = Peer::new().await?;
         let result=async {
             let body=self.offer(&session,peer.offer().await?,&target,false);
@@ -560,6 +599,19 @@ pub(super) async fn follow(
                         if event["event"] == "live.transcript.done" {
                             crate::timing::mark("live_final_received");
                         }
+                        match event["event"].as_str() {
+                            Some("live.run.progress") => crate::timing::mark("live_run_progress"),
+                            Some("live.reply.done") if event["data"]["failed"] == true => {
+                                crate::timing::mark("live_run_failed")
+                            }
+                            Some("live.reply.done") if event["data"]["cancelled"] == true => {
+                                crate::timing::mark("live_run_cancelled")
+                            }
+                            Some("live.transcript.rejected") => {
+                                crate::timing::mark("live_transcript_rejected")
+                            }
+                            _ => (),
+                        }
                         if (computer || crate::helium::selected(&choice))
                             && event["event"] == "live.reply.done"
                             && event["data"]["failed"] != true
@@ -614,6 +666,19 @@ mod tests {
         assert!(!take_matching(&mut turn, &json!("old")));
         assert!(take_matching(&mut turn, &json!("new")));
         assert!(!take_matching(&mut turn, &json!("new")));
+    }
+    #[test]
+    fn planner_role_requires_a_real_acknowledgement() {
+        assert!(crate::computer::acknowledged(r#"{"ready":true}"#));
+        assert!(!crate::computer::acknowledged(
+            r#"{"ready":true,"execute":true}"#
+        ));
+        assert!(!crate::computer::acknowledged("Done"));
+        assert!(crate::computer::accepts_update(r#"{"goal":"用蓝色"}"#));
+        assert!(!crate::computer::accepts_update(
+            r#"{"goal":"用蓝色","launch":true}"#
+        ));
+        assert!(!crate::computer::accepts_update(r#"{"ask":"哪个文档？"}"#));
     }
     #[test]
     fn visual_calls_have_only_one_authorized_executor() {

@@ -149,8 +149,11 @@ impl Client {
         {
             builder = builder.no_proxy();
         }
+        // A total request timeout would tear down every live event stream
+        // even when audio is fine. Bound idle reads and connects separately.
         let http = builder
-            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(75))
             .redirect(redirect::Policy::none())
             .build()
             .map_err(|err| Error::Request {
@@ -455,7 +458,8 @@ impl Client {
             "DELETE" => self.http.delete(url),
             _ => unreachable!("unsupported method"),
         }
-        .header("Accept", "application/json");
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(10));
         if path.ends_with("/acp") || path.ends_with("/acp-options") {
             req = req.timeout(Duration::from_secs(72));
         }

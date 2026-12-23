@@ -166,6 +166,7 @@ struct App {
     armed_fixture: bool,
     run_direct: bool,
     computer_updates: Option<computer::Updates>,
+    visual_goal: Option<String>,
     live_goal: String,
     consent: consent::Gate,
     start_listening: bool,
@@ -246,7 +247,7 @@ impl App {
     }
     fn resume(&mut self, id: u64, computer_once: bool) -> Result<()> {
         ensure!(
-            !self.busy && !self.pending && !self.remote,
+            !self.busy && !self.pending && (!self.remote || (self.prefs.computer && computer_once)),
             "请等待当前任务结束"
         );
         let turn = self
@@ -259,11 +260,47 @@ impl App {
         self.plan_with_permission(decision::Goal::Text(text), routing, computer_once);
         Ok(())
     }
+    fn offer_replacement(&mut self, new_request: &str, file: bool) -> Result<()> {
+        let previous = self.visual_goal.take();
+        let words = match previous {
+            Some(old) => format!(
+                "已中断的任务（仅供理解指代，不要继续原步骤）：{old}\n新要求：改成{new_request}"
+            ),
+            None => new_request.to_owned(),
+        };
+        let bound = self.binding();
+        self.plan_epoch += 1;
+        let routing = decision::Routing {
+            only: bound,
+            known: bound,
+            replacement: true,
+            from_file: file,
+            ..Default::default()
+        };
+        let event = match self.consent.offer(
+            self.plan_epoch,
+            &words,
+            routing,
+            self.window_epoch,
+            &self.agent.choice,
+        ) {
+            consent::Prompt::Locked => json!({"op":"local_limit"}),
+            consent::Prompt::Ask => {
+                json!({"op":"request_consent","id":self.plan_epoch,"text":words,"agent":self.agent.choice.agent,"computer":self.prefs.direct&&(!file||bound.is_some()),"replacement":true,"live":self.remote})
+            }
+        };
+        self.show(event);
+        Ok(())
+    }
     fn reset(&mut self) {
         self.cut_early = false;
+        self.visual_goal = None;
         self.withdraw(false, false)
     }
     fn withdraw(&mut self, keep_input: bool, paused: bool) {
+        if !keep_input {
+            self.visual_goal = None;
+        }
         if self.computer_updates.is_some() {
             platform::yield_pointer(&self.panel, false);
         }
@@ -344,11 +381,23 @@ impl App {
             Source::Text(..) => "text",
         };
         self.voice_kind = kind;
+        let original_audio =
+            self.prefs.speech == preferences::Speech::Helium && !self.consent.locked();
+        if original_audio && matches!(kind, "mic" | "ptt" | "file") && !self.busy {
+            let agent = self.agent.clone();
+            tokio::spawn(async move {
+                // A failed preflight is surfaced by the ordinary foreground turn.
+                let _ = agent
+                    .audio_session
+                    .prepare(&agent.host, &agent.choice)
+                    .await;
+            });
+        }
         self.voice = Some(Voice::start(
             input,
             self.callback(Lane::Voice(self.voice_epoch)),
             self.output_muted.clone(),
-            self.prefs.speech == preferences::Speech::Helium && !self.consent.locked(),
+            original_audio,
         ));
         self.show(json!({"op":"starting","kind":kind}));
         Ok(())
@@ -405,15 +454,21 @@ impl App {
         }
     }
     fn submit(&mut self, text: &str, file: bool) -> Result<()> {
-        self.submit_input(text, file, None)
+        self.submit_input(text, file, None, false)
     }
-    fn submit_input(&mut self, text: &str, file: bool, audio: Option<String>) -> Result<()> {
+    fn submit_input(
+        &mut self,
+        text: &str,
+        file: bool,
+        audio: Option<String>,
+        voice_final: bool,
+    ) -> Result<()> {
         ensure!(
             !text.trim().is_empty() && text.len() <= 2048,
             "请简短描述要执行的操作"
         );
         use interruption::Request;
-        let cut = std::mem::take(&mut self.cut_early);
+        let cut = voice_final && std::mem::take(&mut self.cut_early);
         let mut replacement = false;
         let text = match interruption::parse(text) {
             Some(Request::Quiet) => {
@@ -434,8 +489,11 @@ impl App {
                 if !cut {
                     self.withdraw(true, false)
                 }
-                replacement = true;
                 timing::mark("replacement_received");
+                if self.prefs.computer || self.visual_goal.is_some() {
+                    return self.offer_replacement(next, file);
+                }
+                replacement = true;
                 next
             }
             None if cut => {
@@ -463,10 +521,17 @@ impl App {
         }
         if self.busy
             && let Some(extra) = &self.computer_updates
-            && !file
-            && audio.is_none()
         {
+            ensure!(
+                !file || (self.armed_fixture && self.only.is_some()),
+                "请先授权这条补充录音"
+            );
+            self.armed_fixture = false;
+            // During an edit, use the final local words as an amendment in
+            // the existing turn. Never submit a second audio task in parallel.
             extra.add(text)?;
+            self.show(json!({"op":"armed","value":false}));
+            timing::mark("visual_goal_updated");
             self.show(json!({"op":"user","text":text}));
             self.show(
                 json!({"op":"computer_status","message":"已保留补充要求，正在重新判断下一步"}),
@@ -534,10 +599,13 @@ impl App {
         computer_once: bool,
     ) {
         self.run_direct = self.prefs.direct
-            && !routing.replacement
-            && (!routing.from_file || (self.armed_fixture && self.only.is_some()));
+            && (!routing.replacement || computer_once)
+            && (!routing.from_file
+                || ((self.armed_fixture || (computer_once && routing.replacement))
+                    && self.only.is_some()));
         if routing.from_file && routing.allow_model || !matches!(goal, decision::Goal::Text(_)) {
             self.armed_fixture = false;
+            self.show(json!({"op":"armed","value":false}));
         }
         self.plan_epoch += 1;
         let epoch = self.plan_epoch;
@@ -549,6 +617,14 @@ impl App {
         let speak = self.callback(Lane::Plan(epoch));
         let agent = self.agent.clone();
         let visual = (self.prefs.computer || computer_once) && !self.consent.locked();
+        self.visual_goal = visual.then(|| match &goal {
+            decision::Goal::Text(words)
+            | decision::Goal::VisualCall { text: words, .. }
+            | decision::Goal::Audio {
+                transcript: words, ..
+            } => words.clone(),
+            decision::Goal::Live(_) => String::new(),
+        });
         let authorized = self.run_direct;
         self.computer_updates = visual.then(computer::Updates::default);
         let updates = self.computer_updates.clone();
@@ -564,6 +640,9 @@ impl App {
             let result = if let Some(updates) = updates {
                 if !authorized {
                     Err(anyhow::anyhow!("本轮未获键鼠操作许可，未发送画面或执行"))
+                } else if let Some((name, cmd, caption)) = computer::spoken_edit(&goal) {
+                    timing::mark("live_field_selected");
+                    decision::route(name, cmd, caption, routing, &rx).await
                 } else {
                     let mut rx = rx;
                     computer::run(goal, routing, &agent, updates, &mut rx, &speak)
@@ -582,6 +661,7 @@ impl App {
             return Ok(());
         }
         self.planning = None;
+        self.visual_goal = None;
         self.busy = false;
         if self.computer_updates.is_some() {
             platform::yield_pointer(&self.panel, false);
@@ -827,7 +907,7 @@ impl App {
                     self.only.is_some()
                         && !self.files.is_empty()
                         && self.prefs.direct
-                        && !self.busy
+                        && (!self.busy || self.computer_updates.is_some())
                         && !self.pending
                         && self.voice.is_none(),
                     "请先限定临时画布并停止回放"
@@ -1009,18 +1089,60 @@ impl App {
                 match value["event"].as_str() {
                     Some("live.transcript.done") => {
                         let text = value["data"]["text"].as_str().unwrap_or_default();
-                        if let Some(
-                            action @ (interruption::Request::Stop | interruption::Request::Pause),
-                        ) = interruption::parse(text)
-                        {
-                            self.withdraw(true, action == interruption::Request::Pause);
+                        use interruption::Request;
+                        match interruption::parse(text) {
+                            Some(action @ (Request::Stop | Request::Pause)) => {
+                                self.withdraw(true, action == Request::Pause);
+                                return Ok(());
+                            }
+                            Some(Request::Replace(next)) => {
+                                self.withdraw(true, false);
+                                timing::mark("replacement_received");
+                                return self.offer_replacement(next, !self.files.is_empty());
+                            }
+                            Some(Request::Quiet) => return self.command(Command::Interrupt),
+                            Some(Request::Hangup) => return self.command(Command::Hangup),
+                            None => (),
+                        }
+                        let id = value["data"]["utteranceId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .context("缺少语音编号")?;
+                        if self.live_utterance.as_deref() == Some(id) {
                             return Ok(());
                         }
-                        self.live_goal = text.to_owned();
-                        self.live_utterance =
-                            value["data"]["utteranceId"].as_str().map(str::to_owned);
+                        if self.prefs.computer && self.live_utterance.is_some() {
+                            ensure!(
+                                self.live_goal.len() + text.len() <= 4096,
+                                "指令过长，暂停本轮任务"
+                            );
+                            self.live_goal.push('\n');
+                            self.live_goal.push_str(text);
+                        } else {
+                            self.live_goal = text.to_owned();
+                        }
+                        self.live_utterance = Some(id.into());
+                        if let Some(extra) = &self.computer_updates {
+                            extra.hold();
+                        }
                     }
-                    Some("live.interrupted") => self.live_utterance = None,
+                    Some("live.approval.requested") if self.prefs.computer => {
+                        timing::mark("voice_approval_required");
+                        self.withdraw(true, true);
+                        self.warn("智能体请求额外权限，本地电脑操作已暂停。请在原会话核对。");
+                        return Ok(());
+                    }
+                    Some("live.interrupted" | "live.transcript.rejected") => {
+                        self.live_utterance = None;
+                        self.live_goal.clear();
+                        if self
+                            .computer_updates
+                            .as_ref()
+                            .is_some_and(computer::Updates::held)
+                        {
+                            self.withdraw(true, true);
+                        }
+                    }
                     Some("live.reply.delta") => return Ok(()),
                     Some("live.reply.done") if value["proposal"].is_string() => {
                         if !live_call::take_matching(&mut self.live_utterance, &value["utterance"])
@@ -1033,20 +1155,34 @@ impl App {
                         if let Some(extra) = &self.computer_updates
                             && self.files.is_empty()
                         {
-                            return extra.add(&self.live_goal);
+                            if !computer::accepts_update(
+                                value["proposal"].as_str().unwrap_or_default(),
+                            ) {
+                                self.withdraw(true, true);
+                                self.warn("补充指令需要澄清，已暂停后续操作。");
+                                return Ok(());
+                            }
+                            return extra.accept(&std::mem::take(&mut self.live_goal));
                         }
                         ensure!(!self.pending && !self.busy, "已有操作在执行，此轮未排队");
                         if !self.files.is_empty() && !(self.armed_fixture && self.only.is_some()) {
                             self.show(json!({"op":"status","message":"测试通话已收到智能体回复，未操作窗口"}));
                             return Ok(());
                         }
+                        let proposal = value["proposal"]
+                            .as_str()
+                            .context("实时任务没有决定")?
+                            .to_owned();
                         let input = if self.prefs.computer {
-                            std::mem::take(&mut self.live_goal)
+                            decision::Goal::VisualCall {
+                                text: std::mem::take(&mut self.live_goal),
+                                route: proposal,
+                            }
                         } else {
-                            value["proposal"].as_str().unwrap().to_owned()
+                            decision::Goal::Live(proposal)
                         };
                         self.plan(
-                            decision::Goal::Live(input),
+                            input,
                             decision::Routing {
                                 only: self.only,
                                 known: self.binding(),
@@ -1102,6 +1238,17 @@ impl App {
                 }
             }
             "ended" => {
+                if self.voice_kind == "rtc" {
+                    self.live_goal.clear();
+                    self.armed_fixture = false;
+                    if self
+                        .computer_updates
+                        .as_ref()
+                        .is_some_and(computer::Updates::held)
+                    {
+                        self.withdraw(true, true);
+                    }
+                }
                 self.desktop_events = None;
                 self.live_utterance = None;
                 self.cut_early = false;
@@ -1132,6 +1279,7 @@ impl App {
                     text,
                     value["file"] == true,
                     value["audio"].as_str().map(str::to_owned),
+                    true,
                 );
             }
             _ => (),
@@ -1348,6 +1496,7 @@ fn main() -> Result<()> {
         armed_fixture: false,
         run_direct: false,
         computer_updates: None,
+        visual_goal: None,
         live_goal: String::new(),
         start_listening,
         hidden_for_input: false,

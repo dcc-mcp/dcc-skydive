@@ -36,6 +36,7 @@ pub(super) enum Step {
     Type {
         text: String,
     },
+    SetField(super::field::Edit),
     Wait,
     Done {
         evidence: String,

@@ -166,6 +166,59 @@ async fn request(client: &Client, method: &str, params: Value) -> Result<Value> 
     Ok(r)
 }
 impl AudioSession {
+    async fn acquire(
+        client: &Client,
+        choice: &Choice,
+        previous: Option<(String, String, Choice)>,
+    ) -> Result<(String, String)> {
+        let account = client.handshake().await?;
+        let owner = format!(
+            "{}:{}:{}",
+            account.runtime.instance_id, account.account.account_id, account.account.subject_id
+        );
+        register(client).await?;
+        // Taking ownership for the duration prevents timed-out turns and late
+        // responses from being reused as the next user's answer.
+        let sid = if let Some((id, key, old)) = previous
+            && old == *choice
+        {
+            ensure!(key == owner, "CueMesh 身份已改变，未发送录音");
+            id
+        } else {
+            let opened = request(client, "session/new", json!({"mcpServers":[]})).await?;
+            let mut state = opened["result"].clone();
+            let id = checked_id(state["sessionId"].as_str().context("缺少音频会话")?)?.to_owned();
+            for (key, value) in options(choice) {
+                if current(&state, key, value)? != value {
+                    state = request(
+                        client,
+                        "session/set_config_option",
+                        json!({"sessionId":id,"configId":key,"value":value}),
+                    )
+                    .await?["result"]
+                        .clone();
+                }
+            }
+            verify_options(&state, choice)?;
+            id
+        };
+        Ok((sid, owner))
+    }
+    // The explicitly selected original-audio mode may prepare its local ACP
+    // process during speech. No prompt, recording or screen is sent here.
+    pub async fn prepare(&self, host: &crate::host::Host, choice: &Choice) -> Result<()> {
+        validate(choice)?;
+        let mut slot = self.0.lock().await;
+        if slot.is_some() {
+            return Ok(());
+        }
+        let client = host.connect().await?;
+        let (id, owner) = Self::acquire(&client, choice, None).await?;
+        *slot = Some((id, owner, choice.clone()));
+        crate::timing::mark("audio_runtime_prepared");
+        Ok(())
+    }
+
     pub async fn plan(&self, client: &Client, choice: &Choice, audio: String) -> Result<String> {
         validate(choice)?;
         ensure!(
@@ -197,37 +250,7 @@ impl AudioSession {
         }
         ensure!(content.len() > 1, "没有可分析的音频或画面");
         let mut slot = self.0.lock().await;
-        let account = client.handshake().await?;
-        let owner = format!(
-            "{}:{}:{}",
-            account.runtime.instance_id, account.account.account_id, account.account.subject_id
-        );
-        register(client).await?;
-        // Taking ownership for the duration prevents timed-out turns and late
-        // responses from being reused as the next user's answer.
-        let sid = if let Some((id, key, old)) = slot.take()
-            && old == *choice
-        {
-            ensure!(key == owner, "CueMesh 身份已改变，未发送录音");
-            id
-        } else {
-            let opened = request(client, "session/new", json!({"mcpServers":[]})).await?;
-            let mut state = opened["result"].clone();
-            let id = checked_id(state["sessionId"].as_str().context("缺少音频会话")?)?.to_owned();
-            for (key, value) in options(choice) {
-                if current(&state, key, value)? != value {
-                    state = request(
-                        client,
-                        "session/set_config_option",
-                        json!({"sessionId":id,"configId":key,"value":value}),
-                    )
-                    .await?["result"]
-                        .clone();
-                }
-            }
-            verify_options(&state, choice)?;
-            id
-        };
+        let (sid, owner) = Self::acquire(client, choice, slot.take()).await?;
         crate::timing::mark("audio_agent_ready");
         let reply = request(
             client,

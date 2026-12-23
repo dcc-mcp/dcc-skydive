@@ -34,6 +34,7 @@ pub enum Goal {
     Text(String),
     Audio { wave: String, transcript: String },
     Live(String),
+    VisualCall { text: String, route: String },
 }
 fn decode(raw: &str) -> Result<Proposal> {
     ensure!(raw.len() <= 16384, "计划超过限制");
@@ -279,13 +280,20 @@ pub(crate) fn choose<'a>(
             .find(current)
             .context("请说出要操作的应用名，例如“在记事本中输入你好”");
     }
-    let matches: Vec<_> = items
+    // A document title can include another application's name. Prefer an
+    // executable match before considering a foreground document reference.
+    let exact: Vec<_> = items
         .iter()
-        .filter(|w| {
-            process(&w.app_name) == name
-                || (name.chars().count() >= 3 && normalize(&w.title).contains(&name))
-        })
+        .filter(|w| process(&w.app_name) == name)
         .collect();
+    let matches = if exact.is_empty() && name.chars().count() >= 3 {
+        items
+            .iter()
+            .filter(|w| normalize(&w.title).contains(&name))
+            .collect()
+    } else {
+        exact
+    };
     if let [t] = matches.as_slice() {
         return Ok(t);
     }
@@ -473,15 +481,20 @@ pub(crate) async fn ask(
     crate::timing::mark("session_ready");
     let context = if let Some(jpeg) = image {
         ensure!(!mode.has_changed().unwrap_or(true), "已停止");
-        let id = client.attach_view(&session, jpeg).await?;
-        Some(json!({"kind":"desktop","app":"dcc-buddy","attrs":{"reference_image_id":id}}))
+        let id = client
+            .attach_view(&session, jpeg)
+            .await
+            .context("窗口画面未被当前会话接收，未执行操作")?;
+        crate::timing::mark("frame_attached");
+        Some(voice_context(&id))
     } else {
         None
     };
     ensure!(!mode.has_changed().unwrap_or(true), "已停止");
     let run = client
         .scoped_run(&session, prompt, context, agent.choice.run_options())
-        .await?;
+        .await
+        .context("运行器未接收此轮计划，未下发操作。请核对所选模型和 CueMesh 版本")?;
     let id = dcc_skydive::cuemesh::checked_id(run["id"].as_str().context("未收到计划任务回执")?)?;
     crate::timing::mark("run_accepted");
     ensure!(run["session_id"] == session, "会话不匹配");
@@ -513,6 +526,12 @@ pub(crate) async fn ask(
     }
 }
 
+fn voice_context(reference: &str) -> Value {
+    // CueMesh accepts the voice product as a source. A desktop program is
+    // not itself a registered DCC host or a separate context kind.
+    json!({"kind":"voice","app":"dcc-buddy","attrs":{"reference_image_id":reference}})
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Routing {
     pub known: Option<cua::Binding>,
@@ -530,7 +549,6 @@ pub async fn resolve(
     emit: &Emit,
 ) -> Result<Decision> {
     let Routing {
-        known,
         only,
         allow_model,
         from_file,
@@ -558,6 +576,7 @@ pub async fn resolve(
             ensure!(crate::helium::selected(&agent.choice), "实时计划路由不匹配");
             return resolve_proposal(decode(&raw)?, routing, &mode).await;
         }
+        Goal::VisualCall { .. } => bail!("电脑操作未开启"),
     };
     if let Some(name) = launch_name(&text) {
         if only.is_none()
@@ -584,7 +603,7 @@ pub async fn resolve(
             if !allow_model {
                 return Ok(Decision::NeedsModel(text, routing));
             }
-            if let Some(target) = only.or(known) {
+            if let Some(target) = only {
                 let _ = cua::matching_windows(Some(target)).await?;
             }
             ensure!(!mode.has_changed().unwrap_or(true), "已停止");
@@ -608,7 +627,7 @@ async fn resolve_proposal(
         }
     }
 }
-async fn route(
+pub(crate) async fn route(
     name: String,
     cmd: Intent,
     caption: String,
@@ -689,6 +708,13 @@ fn advice(text: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_window_reference_uses_a_supported_cuemesh_source() {
+        let context = voice_context("frame-1");
+        assert_eq!(context["kind"], "voice");
+        assert_eq!(context["attrs"]["reference_image_id"], "frame-1");
+        assert!(context["attrs"].get("gateway_session").is_none());
+    }
     #[test]
     fn a_model_reply_is_never_an_execution_receipt() {
         assert!(advice("已帮你把网格开启").is_err());
@@ -775,6 +801,15 @@ mod tests {
         assert!(choose(&items, "PPT", None).is_err());
         assert_eq!(choose(&items, "ppt", Some((2, 2))).unwrap().pid, 2);
         assert!(choose(&items, "blender", Some((2, 2))).is_err());
+        let mut unrelated = sample(3);
+        unrelated.app_name = "browser.exe".into();
+        unrelated.title = "PowerPoint instructions".into();
+        assert_eq!(
+            choose(&[sample(1), unrelated], "PowerPoint", Some((3, 3)))
+                .unwrap()
+                .pid,
+            1
+        );
     }
     #[test]
     fn a_launch_fast_path_never_swallows_the_rest_of_a_goal() {

@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15]
+        os: [windows-latest, ubuntu-latest, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -98,6 +98,10 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           npm run build --prefix hud/web
           if ($LASTEXITCODE) { exit 1 }
+          npm test --prefix hud/web
+          if ($LASTEXITCODE) { exit 1 }
+          node --check hud/assets/buddy.js
+          if ($LASTEXITCODE) { exit 1 }
           ./scripts/dependencies.ps1
           "SHERPA_ONNX_LIB_DIR=$env:SHERPA_ONNX_LIB_DIR" >> $env:GITHUB_ENV
           ./scripts/build-cuemesh.ps1
@@ -146,7 +150,7 @@ jobs:
 
   mac:
     name: Apple Silicon application preview
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

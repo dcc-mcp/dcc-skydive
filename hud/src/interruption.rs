@@ -74,8 +74,8 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
     for word in [
         "改成",
         "改为",
-        "换成",
         "换成了",
+        "换成",
         "现在改成",
         "还是",
         "请改为",
@@ -148,6 +148,7 @@ mod tests {
             Some(Request::Replace("把标题填成白云"))
         );
         assert_eq!(parse("不要了改成确认"), Some(Request::Stop));
+        assert_eq!(parse("不要了，换成了蓝天"), Some(Request::Replace("蓝天")));
         assert_eq!(parse("不要了"), Some(Request::Stop));
         assert_eq!(parse("先停一下"), Some(Request::Pause));
         assert_eq!(parse("停止播放"), Some(Request::Quiet));

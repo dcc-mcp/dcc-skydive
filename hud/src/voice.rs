@@ -286,13 +286,12 @@ async fn local(
                 match signal{
                     Mode::Stop|Mode::Hangup=>return Ok(()),
                     Mode::Release if hold=>{
-                        mic.frames.close();
-                        ensure!(!muted && !mic.failed.load(Ordering::Acquire),"录音中断，未执行");
-                        while let Ok(frame)=mic.frames.try_recv(){
+                        ensure!(!muted,"录音中断，未执行");
+                        let mut frames=mic.finish()?;
+                        while let Ok(frame)=frames.try_recv(){
                             if send_audio{clip.extend_from_slice(&frame)}
                             if let Some(t)=recognizer.push(RATE,&frame)? && t.complete {finals.push(t.text)}
                         }
-                        drop(mic);
                         if let Some(text)=recognizer.finish(RATE)? {finals.push(text)}
                         ensure!(finals.len()==1,"请按住说完一条指令再松开");
                         if !mode.has_changed().unwrap_or(true) {

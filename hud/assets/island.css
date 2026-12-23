@@ -80,7 +80,7 @@ header strong{padding-left:4px;font-size:15px}
 #question:focus-within{border-color:var(--dcc-focus)}
 #choices button{min-height:24px;font-size:12px;padding:2px 7px;color:var(--quiet)}
 #picker{justify-content:flex-start;background:transparent}
-#route{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:11px/16px Consolas,monospace;user-select:text}
+#route{display:block;flex:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:11px/16px Consolas,monospace;user-select:text}
 #settings,#modelsPanel,#keys{padding:4px;display:flex;flex-direction:column;gap:10px}
 #settings>*,#modelsPanel>*,#keys>*{flex:none}
 #keys input{width:166px;font:13px/20px Consolas,monospace}

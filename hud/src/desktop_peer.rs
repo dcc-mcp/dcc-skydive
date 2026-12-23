@@ -97,7 +97,7 @@ impl Dial {
         if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
             return Ok(());
         }
-        let (client, session, target) = self.agent.attach(self.pid, emit).await?;
+        let (client, session, target) = self.agent.attach_call(self.pid, mode, emit).await?;
         if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
             return Ok(());
         }
@@ -135,6 +135,8 @@ impl Dial {
             timing::mark("desktop_connected");
             self.stream(&client,call,&session,muted,mode,emit).await
         }.await;
+        // Teardown the local media sinks before waiting on a network receipt.
+        emit(json!({"op":"rtc_close","id":self.id}));
         let hung = live_call::finish(&client, call, emit, mode).await;
         emit(
             json!({"op":"backend","message":if hung.is_ok(){"通话已结束，会话保留"}else{"未收到挂断回执，请在原会话核对"}}),
@@ -160,7 +162,9 @@ impl Dial {
             );
             let mut frames = vec![0.; RATE as usize / 2];
             frames.extend_from_slice(wav.samples());
-            frames.resize(frames.len() + RATE as usize * 22, 0.);
+            // Keep the test peer alive for the agent's verified receipt, not
+            // for a short fixed tail. Never open a microphone for a fixture.
+            frames.resize(frames.len().div_ceil(FRAME) * FRAME, 0.);
             Some(frames)
         } else {
             None
@@ -171,6 +175,8 @@ impl Dial {
             None
         };
         let heard = Arc::new(AtomicBool::new(false));
+        let settled = Arc::new(AtomicBool::new(false));
+        let reply_seen = settled.clone();
         let seen = heard.clone();
         let notify = emit.clone();
         let events = live_call::follow(
@@ -182,6 +188,9 @@ impl Dial {
             Arc::new(move |event| {
                 if event["event"] == "live.transcript.done" {
                     seen.store(true, Ordering::Release);
+                }
+                if event["event"] == "live.reply.done" {
+                    reply_seen.store(true, Ordering::Release);
                 }
                 notify(event)
             }),
@@ -233,7 +242,17 @@ impl Dial {
                         Ok::<_,anyhow::Error>(Some(pcm))
                     }else{
                         clock.tick().await;
-                        Ok(sample.as_ref().and_then(|v|v.get(index..index+FRAME)).map(|s|s.to_vec()))
+                        let samples=sample.as_ref().context("测试音频不可用")?;
+                        if index == 0 {timing::mark("rtc_sample_begin")}
+                        if index == samples.len() {timing::mark("rtc_sample_end")}
+                        let tail=index.saturating_sub(samples.len());
+                        let complete=settled.load(Ordering::Acquire)&&output&&tail>=RATE as usize*3;
+                        if (complete && !self.agent.computer) || tail>=RATE as usize*100 {
+                            if !complete {timing::mark("rtc_fixture_timeout")}
+                            Ok(None)
+                        }else{
+                            Ok(Some(samples.get(index..index+FRAME).map_or_else(||vec![0.;FRAME], |s|s.to_vec())))
+                        }
                     }
                 }=>{
                     let Some(frame)=pcm? else{

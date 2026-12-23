@@ -201,7 +201,7 @@ fn nodes(tree: &Value) -> Result<&[Value]> {
         .as_array()
         .context("未找到控件列表")?)
 }
-fn pick<'a>(tree: &'a Value, name: &str) -> Result<&'a Value> {
+pub(crate) fn pick<'a>(tree: &'a Value, name: &str) -> Result<&'a Value> {
     let key = normalize(name);
     ensure!(
         !key.is_empty() && tree["root"]["truncated"] != true,
@@ -408,7 +408,15 @@ fn satisfied(action: &Action, tree: &Value) -> Result<bool> {
     })
 }
 
-fn verify(action: &Action, before: &Value, after: &Value) -> Result<(bool, String)> {
+pub(crate) fn field_parameters(action: &Action, tree: &Value) -> Result<Value> {
+    ensure!(matches!(action, Action::Fill(..)), "需要唯一的文字字段");
+    preview(action, tree, None)?;
+    let mut body = params(action, tree, None)?;
+    body["action"]["intent"] = json!("DCC Buddy · authorized single-window field edit");
+    Ok(body)
+}
+
+pub(crate) fn verify(action: &Action, before: &Value, after: &Value) -> Result<(bool, String)> {
     if let Action::Fill(name, _) | Action::Toggle(name) | Action::Check(name, _) = action {
         let a = pick(before, name)?;
         let b = pick(after, name)?;

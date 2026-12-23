@@ -1,4 +1,4 @@
-use crate::cua::Lease;
+use crate::cua::{Lease, Target};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{
@@ -9,16 +9,48 @@ use std::io::Cursor;
 
 pub(super) struct Frame {
     pub id: String,
+    pub title: String,
     pub size: [u32; 2],
     pub rect: [i32; 4],
     image: DynamicImage,
-    fingerprint: Vec<u8>,
 }
 
 impl Frame {
     pub async fn read(lease: &mut Lease) -> Result<Self> {
-        let mut state = lease.frame().await?;
-        ensure!(lease.target.matches(&state["target"]), "目标窗口已变化");
+        let state = lease.frame().await?;
+        Self::decode_state(&lease.target, state).await
+    }
+
+    /// A post-action image is evidence for the next planning step only. It
+    /// never substitutes for the fresh comparison immediately before input.
+    pub async fn after(lease: &mut Lease, mut receipt: Value, previous: &Self) -> Result<Self> {
+        let mut post = receipt["post_snapshot"].take();
+        if receipt["observation_required"] == true
+            || !post.is_object()
+            || !receipt["frame_png"].is_string()
+        {
+            return Self::read(lease).await;
+        }
+        ensure!(
+            lease.target.matches(&post["observation"])
+                && post["observation_id"].is_string()
+                && post["observation_id"] != previous.id
+                && post["observation_id"] == post["observation"]["observation_id"],
+            "动作后画面与窗口或观察编号不匹配，已暂停"
+        );
+        post["target"] = post["observation"].clone();
+        post["frame_png"] = receipt["frame_png"].take();
+        let image = Self::decode_state(&lease.target, post).await?;
+        crate::timing::mark("post_frame_received");
+        if !previous.changed(&image) {
+            // Some applications paint only after returning from the input.
+            // Re-observe once without ever replaying the command.
+            return Self::read(lease).await;
+        }
+        Ok(image)
+    }
+    async fn decode_state(target: &Target, mut state: Value) -> Result<Self> {
+        ensure!(target.matches(&state["target"]), "目标窗口已变化");
         ensure!(
             state["desktop_lease"]["fingerprint"]["foreground"] == true,
             "焦点已离开授权窗口，已暂停"
@@ -47,14 +79,16 @@ impl Frame {
             anyhow::bail!("未取得 DCC-CUA 窗口画面")
         };
         let size = [width as u32, height as u32];
-        let (image, fingerprint) =
-            tokio::task::spawn_blocking(move || decode(&encoded, size)).await??;
+        let image = tokio::task::spawn_blocking(move || decode(&encoded, size)).await??;
         Ok(Self {
             id,
+            title: state["target"]["window_title"]
+                .as_str()
+                .context("窗口标识不完整")?
+                .to_owned(),
             size,
             rect,
             image,
-            fingerprint,
         })
     }
     pub fn jpeg(&self) -> Result<String> {
@@ -75,32 +109,18 @@ impl Frame {
     }
     pub fn same_surface(&self, other: &Self) -> bool {
         self.size == other.size
+            && self.title == other.title
             && self.rect == other.rect
-            && same_pixels(&self.fingerprint, &other.fingerprint)
+            && !self.changed(other)
     }
     pub fn changed(&self, other: &Self) -> bool {
-        self.fingerprint
-            .iter()
-            .zip(&other.fingerprint)
-            .filter(|(a, b)| a.abs_diff(**b) > 12)
-            .take(4)
-            .count()
-            >= 4
+        self.size != other.size
+            || self.image.color() != other.image.color()
+            || self.image.as_bytes() != other.image.as_bytes()
     }
 }
 
-fn same_pixels(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() || a.is_empty() {
-        return false;
-    }
-    let changed = a
-        .iter()
-        .zip(b)
-        .filter(|(x, y)| x.abs_diff(**y) > 22)
-        .count();
-    changed * 100 < a.len() * 2
-}
-fn decode(raw: &str, size: [u32; 2]) -> Result<(DynamicImage, Vec<u8>)> {
+fn decode(raw: &str, size: [u32; 2]) -> Result<DynamicImage> {
     let png = STANDARD.decode(raw)?;
     ensure!(
         png.len() >= 24 && png.len() <= 32 * 1024 * 1024,
@@ -129,7 +149,7 @@ fn decode(raw: &str, size: [u32; 2]) -> Result<(DynamicImage, Vec<u8>)> {
         details * 250 > fingerprint.len(),
         "窗口仍为空白或未就绪，未发送画面或操作"
     );
-    Ok((image, fingerprint))
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -144,7 +164,22 @@ mod tests {
         let encoded = STANDARD.encode(bytes.get_ref());
         assert!(decode(&encoded, [500, 300]).is_err());
         assert!(decode(&encoded, [300, 500]).is_err());
-        assert!(same_pixels(&[1; 600], &[2; 600]));
-        assert!(!same_pixels(&[1; 600], &[250; 600]));
+    }
+
+    #[test]
+    fn even_a_single_pixel_change_invalidates_a_planned_input() {
+        let make = || Frame {
+            id: "new".into(),
+            title: "test".into(),
+            size: [640, 360],
+            rect: [0, 0, 640, 360],
+            image: DynamicImage::new_rgb8(640, 360),
+        };
+        let first = make();
+        let mut second = make();
+        assert!(first.same_surface(&second));
+        second.image.as_mut_rgb8().unwrap().get_pixel_mut(531, 273)[1] = 255;
+        assert!(first.changed(&second));
+        assert!(!first.same_surface(&second));
     }
 }

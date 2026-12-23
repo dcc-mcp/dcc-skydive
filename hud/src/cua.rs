@@ -76,6 +76,7 @@ impl Target {
 pub enum Scope {
     Guide,
     Controls,
+    Field,
     Pointer,
     Computer,
     Document,
@@ -85,6 +86,7 @@ impl Scope {
         let (names, kind, tier): (&[&str], _, _) = match self {
             Self::Guide | Self::Document => return json!([]),
             Self::Controls => (&["click", "toggle", "set_text"], "semantic", "task_grant"),
+            Self::Field => (&["set_text"], "semantic", "task_grant"),
             Self::Pointer | Self::Computer if cfg!(target_os = "macos") => (
                 &["move", "click", "drag", "key_sequence"],
                 "raw_input",
@@ -479,6 +481,26 @@ impl Lease {
     pub async fn frame(&mut self) -> Result<Value> {
         self.scoped("snapshot", json!({}), true).await
     }
+    pub async fn start_feed(&mut self) -> Result<()> {
+        self.call(
+            "live_observation_start",
+            json!({"request":{"fps":30,"max_dimension":4096}}),
+        )
+        .await?;
+        crate::timing::mark("window_stream_ready");
+        Ok(())
+    }
+    pub async fn input_with_frame(&mut self, observation: &str, action: &Value) -> Result<Value> {
+        self.scoped(
+            "execute_action",
+            json!({
+                "observation_id":observation,"action":action,"capture_after":true,
+                "post_snapshot_mode":"full","post_snapshot_delay_ms":0
+            }),
+            true,
+        )
+        .await
+    }
     async fn scoped(&mut self, method: &str, params: Value, pixels: bool) -> Result<Value> {
         let mut args = json!({"task_id":self.id,"method":method,"params":params});
         if !pixels && matches!(method, "snapshot" | "execute_action") {
@@ -518,6 +540,9 @@ impl Lease {
         unwrap_result(&serde_json::from_slice(&line)?, self.serial)
     }
     pub async fn stop(&mut self) -> Result<()> {
+        if self.id.is_empty() {
+            return Ok(());
+        }
         let v = self
             .request("stop_task", json!({"task_id":self.id}))
             .await?;
@@ -529,6 +554,7 @@ impl Lease {
                 && v["cleanup"]["cleanup_pending"] == false,
             "未确认窗口授权已释放"
         );
+        self.id.clear();
         Ok(())
     }
 }

@@ -176,6 +176,8 @@ impl Hotkeys {
                         if native.register(key).is_ok() {
                             active.insert(id, (action, key));
                         } else {
+                            #[cfg(target_os = "macos")]
+                            let _ = native.unregister(key);
                             warning.push_str(&format!("{} 已被占用或不可用。", desired[&action]))
                         }
                     }
@@ -210,6 +212,8 @@ impl Hotkeys {
         for (id, (action, key)) in &proposed {
             if !self.active.contains_key(id) {
                 if native.register(*key).is_err() {
+                    #[cfg(target_os = "macos")]
+                    let _ = native.unregister(*key);
                     for k in acquired {
                         let _ = native.unregister(k);
                     }

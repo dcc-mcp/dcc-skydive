@@ -29,6 +29,15 @@ pub fn rms(pcm: &[f32]) -> f32 {
         .clamp(0., 1.)
 }
 impl Capture {
+    pub fn finish(self) -> Result<mpsc::Receiver<Frame>> {
+        // Stop the device callback first. Closing its channel while it was
+        // producing the final block used to look like an overflow on release.
+        drop(self._device);
+        if self.failed.load(Ordering::Acquire) {
+            bail!("录音中断，未执行")
+        }
+        Ok(self.frames)
+    }
     pub fn open(name: &str) -> Result<Self> {
         let host = cpal::default_host();
         let dev = if name.is_empty() {
@@ -85,9 +94,13 @@ where
                     if chunk.len() == FRAME {
                         let block = std::mem::replace(&mut chunk, Vec::with_capacity(FRAME));
                         // A gap might change the meaning of a command. Discard the whole turn.
-                        if tx.try_send(block).is_err() {
-                            overflow.store(true, Ordering::Release);
-                            return;
+                        match tx.try_send(block) {
+                            Ok(()) => (),
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                overflow.store(true, Ordering::Release);
+                                return;
+                            }
                         }
                     }
                 }
