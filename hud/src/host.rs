@@ -327,22 +327,22 @@ pub async fn wait_for_agent(c: &Client, id: &str, emit: &crate::Emit) -> Result<
     .context("运行器仍在启动，未创建会话。请稍后再试")?
 }
 
+pub fn verify_bundle() -> Result<PathBuf> {
+    let name = if cfg!(windows) {
+        "cuemesh.exe"
+    } else {
+        "cuemesh"
+    };
+    let hash = option_env!("DCC_BUDDY_CUEMESH_SHA256")
+        .context("当前构建未固定 CueMesh 版本，请使用完整发行包")?;
+    crate::cua::verified_exe(name, hash)
+}
+
 async fn owned() -> Result<Client> {
-    #[cfg(windows)]
-    let exe = crate::cua::verified_exe(
-        "cuemesh.exe",
-        option_env!("DCC_BUDDY_CUEMESH_SHA256")
-            .unwrap_or("6d0b401a6b41d682026ef3d4b596f450055615cffe0ec788d28563cfa9c437ee"),
-    )?;
+    let exe = verify_bundle()?;
     #[cfg(windows)]
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本机应用目录")?)
         .join("DccBuddy/Voice/CueMesh");
-    #[cfg(target_os = "macos")]
-    let exe = crate::cua::verified_exe(
-        "cuemesh",
-        option_env!("DCC_BUDDY_CUEMESH_SHA256")
-            .unwrap_or("d5d08e60e80af3310185f7f550b42d0f8807ce2afb924bd9f38cdfc84bcd8a78"),
-    )?;
     #[cfg(target_os = "macos")]
     let home = PathBuf::from(std::env::var_os("HOME").context("找不到用户目录")?)
         .join("Library/Application Support/DccBuddy/Voice/CueMesh");

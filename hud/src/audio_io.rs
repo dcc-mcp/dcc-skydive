@@ -17,7 +17,18 @@ pub struct Capture {
     pub frames: mpsc::Receiver<Frame>,
     pub failed: Arc<AtomicBool>,
 }
+pub fn disabled() -> bool {
+    std::env::var("DCC_BUDDY_DISABLE_MICROPHONE").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 pub fn inputs() -> Vec<String> {
+    if disabled() {
+        return vec![];
+    }
     cpal::default_host()
         .input_devices()
         .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
@@ -39,6 +50,9 @@ impl Capture {
         Ok(self.frames)
     }
     pub fn open(name: &str) -> Result<Self> {
+        if disabled() {
+            bail!("本次启动已禁用麦克风，请使用文字输入")
+        }
         let host = cpal::default_host();
         let dev = if name.is_empty() {
             host.default_input_device()

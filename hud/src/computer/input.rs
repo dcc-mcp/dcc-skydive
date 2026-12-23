@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 #[derive(Deserialize, Debug)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Step {
+    Move {
+        point: [u16; 2],
+    },
+    MiddleClick {
+        point: [u16; 2],
+    },
     Click {
         point: [u16; 2],
         #[serde(default)]
@@ -125,10 +131,42 @@ impl Next {
     }
 }
 impl Step {
+    /// A negative constraint can only reduce the planner's authority.
+    /// It never supplies a target or selects an action.
+    pub fn respects_user_limit(&self, goal: &str) -> bool {
+        let words = crate::intent::normalize(goal);
+        let hover_only = [
+            "不要点击",
+            "不要单击",
+            "不要按下",
+            "只悬停",
+            "别点击",
+            "只移动鼠标",
+            "withoutclicking",
+            "donotclick",
+            "don'tclick",
+            "hoveronly",
+        ]
+        .iter()
+        .any(|phrase| words.contains(phrase));
+        !hover_only || matches!(self, Self::Move { .. })
+    }
     pub fn input(&self, [w, h]: [u32; 2], goal: &str) -> Result<Value> {
         let pt =
             |p: &[u16; 2]| -> Result<Value> { Ok(json!({"x":pixel(p[0],w)?,"y":pixel(p[1],h)?})) };
         let mut a = match self {
+            Self::Move { point } => {
+                let mut body = pt(point)?;
+                body["action"] = json!("move");
+                body
+            }
+            Self::MiddleClick { point } => {
+                ensure!(cfg!(windows), "当前平台无法核实中键点击");
+                let mut body = pt(point)?;
+                body["action"] = json!("click");
+                body["button"] = json!("middle");
+                body
+            }
             Self::Click { point, modifiers } => {
                 let mut body = pt(point)?;
                 body["action"] = json!("click");
@@ -225,6 +263,38 @@ impl Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_hover_never_includes_a_button_or_modifier() {
+        let input = Step::Move { point: [220, 310] }
+            .input([1000, 1000], "")
+            .unwrap();
+        assert_eq!(input["action"], "move");
+        assert!(input.get("button").is_none() && input.get("modifiers").is_none());
+        for goal in [
+            "请悬停在此处，不要点击",
+            "Hover only",
+            "Move without clicking",
+        ] {
+            assert!(Step::Move { point: [1, 2] }.respects_user_limit(goal));
+            assert!(
+                !Step::Click {
+                    point: [1, 2],
+                    modifiers: vec![]
+                }
+                .respects_user_limit(goal)
+            );
+            assert!(
+                !Step::Press {
+                    keys: "Enter".into()
+                }
+                .respects_user_limit(goal)
+            );
+        }
+        assert!(
+            serde_json::from_str::<Step>(r#"{"action":"move","point":[2,3],"button":"left"}"#)
+                .is_err()
+        );
+    }
     #[test]
     fn coordinate_mapping_is_relative_to_captured_window() {
         let a = Step::Click {

@@ -12,6 +12,8 @@ The Rust client runs independently or accepts a private Desktop handoff. 小模,
 
 ## Target and action ownership
 
+When Computer Use is enabled and a single target has already been authorized, voice startup can warm its DCC-CUA capture session locally. The capture task never activates the target or performs input during this phase. It waits at most one minute for a matching request. The local client obtains its first model image only once the goal is admitted. A semantic-only request releases the pixel task before claiming the narrower control task. An unbound voice session does no speculative desktop capture.
+
 In [Computer Use mode](computer-use.md), a visual turn owns one window. DCC-CUA reads the actual pixels. The agent proposes a bounded input and checks the next frame. A named edit may use a separate, more restricted DCC-CUA task on that same window to verify the field identity, prior value and resulting value. The agent never supplies native control tokens. The older local command and document routes remain available when this mode is off.
 
 DCC-CUA discovers candidate windows from a named application, foreground metadata and registered GUI instances. Ambiguity requires clarification. A launch with `--target PID WINDOW_ID` passes both constraints to discovery and verifies the pair again at binding. Other windows cannot receive the request. Opening or switching apps is disabled while restricted. A user can also pin the current target in settings.

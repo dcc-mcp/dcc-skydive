@@ -1,0 +1,37 @@
+name: Attach verified native Mac preview
+on:
+  workflow_call:
+    inputs:
+      arch:
+        type: string
+        required: true
+permissions:
+  contents: write
+jobs:
+  upload:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DCC-Buddy-macOS-${{ inputs.arch }}
+          path: dist
+      - name: Check the native files before attaching them to the same prerelease
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ inputs.arch }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$ARCH" == x64 || "$ARCH" == arm64 ]]
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
+          version="${BASH_REMATCH[1]}"
+          name="dcc-buddy-voice-$version-macos-$ARCH.zip"
+          sums="SHA256SUMS-mac-$ARCH"
+          test -s "$name"
+          test "$(sha256sum "$name")" = "$(cat "$sums")"
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$name" "$sums"

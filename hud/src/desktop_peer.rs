@@ -97,14 +97,14 @@ impl Dial {
         if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
             return Ok(());
         }
-        let (client, session, target) = self.agent.attach_call(self.pid, mode, emit).await?;
+        let (client, session, target) = self.agent.attach(self.pid, emit).await?;
         if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
             return Ok(());
         }
         let body = self
             .agent
             .offer(&session, sdp, &target, self.sample.is_some());
-        let answer = client.negotiate(body).await?;
+        let answer = self.agent.negotiate(&client, body, mode, emit).await?;
         let call = checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
         let media=async{
             let sdp=self.agent.verify_answer(&answer,&session,&target,call)?;
@@ -174,6 +174,16 @@ impl Dial {
         } else {
             None
         };
+        let last_voiced = sample
+            .as_ref()
+            .and_then(|frames| {
+                frames
+                    .as_chunks::<FRAME>()
+                    .0
+                    .iter()
+                    .rposition(|frame| rms(frame) >= 0.005)
+            })
+            .map(|i| i * FRAME);
         let heard = Arc::new(AtomicBool::new(false));
         let settled = Arc::new(AtomicBool::new(false));
         let reply_seen = settled.clone();
@@ -244,6 +254,7 @@ impl Dial {
                         clock.tick().await;
                         let samples=sample.as_ref().context("测试音频不可用")?;
                         if index == 0 {timing::mark("rtc_sample_begin")}
+                        if Some(index)==last_voiced {timing::mark("rtc_last_voiced_frame")}
                         if index == samples.len() {timing::mark("rtc_sample_end")}
                         let tail=index.saturating_sub(samples.len());
                         let complete=settled.load(Ordering::Acquire)&&output&&tail>=RATE as usize*3;

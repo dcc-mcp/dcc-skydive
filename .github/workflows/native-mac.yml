@@ -1,0 +1,49 @@
+name: Native macOS build
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CARGO_INCREMENTAL: '0'
+  DCC_CUA_NO_UPDATE_CHECK: '1'
+jobs:
+  native:
+    name: Native application and core tests
+    runs-on: ${{ inputs.arch == 'arm64' && 'macos-26' || 'macos-26-intel' }}
+    env:
+      EXPECTED_ARCH: ${{ inputs.arch }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dcc-mcp/cuemesh
+          ref: fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+          path: .work/cuemesh-source
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: voice-mac-${{ inputs.arch }}
+          workspaces: hud -> target
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable test --locked
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: bash scripts/macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DCC-Buddy-macOS-${{ inputs.arch }}
+          path: |
+            dist/*-macos-${{ inputs.arch }}.zip
+            dist/SHA256SUMS-mac-${{ inputs.arch }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

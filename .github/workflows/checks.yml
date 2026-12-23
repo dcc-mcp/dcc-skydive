@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-26]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -33,7 +33,7 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
 
   cua:
-    name: Build DCC-CUA with Windows modifier fix
+    name: Build DCC-CUA with guarded Windows input
     runs-on: windows-latest
     timeout-minutes: 65
     env:
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dcc-mcp/dcc-cua
-          ref: 2c28a4c247883462aa3e710c8868be813890f901
+          ref: 1d9f62ef28b1bf816a012dc03b0a1c068a89cc3b
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -52,6 +52,7 @@ jobs:
       - run: cargo build --release --locked --bin dcc-cua
       - run: cargo test --release --locked -p dcc-cua-platform-windows --lib windows_modifier_uses_the_extended
       - run: cargo test --release --locked -p dcc-cua-platform-windows --lib every_windows_keyboard_chord -- --nocapture
+      - run: cargo test --release --locked -p dcc-cua-platform-windows --lib hover_only
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verified-cua
@@ -148,38 +149,23 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-  mac:
-    name: Apple Silicon application preview
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: dcc-mcp/cuemesh
-          ref: fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
-          path: .work/cuemesh-source
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: voice-arm64
-          workspaces: hud -> target
-      - run: bash scripts/macos.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: DCC-Buddy-macOS-arm64
-          path: |
-            dist/*-macos-arm64.zip
-            dist/SHA256SUMS-mac
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 14
+  apple:
+    name: Apple Silicon
+    uses: ./.github/workflows/native-mac.yml
+    with:
+      arch: arm64
 
-  publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [core, windows, mac]
+  intel:
+    name: Intel Mac
+    uses: ./.github/workflows/native-mac.yml
+    with:
+      arch: x64
+
+  # Release candidates are independently installable per platform. A platform
+  # is attached only after both its tests and exact-package checks pass.
+  preview:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')
+    needs: [core, windows]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -189,23 +175,62 @@ jobs:
         with:
           name: DCC-Buddy-Windows-x64
           path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: DCC-Buddy-macOS-arm64
-          path: dist
-      - name: Verify release files and publish
+      - name: Publish verified Windows preview
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([a-z0-9.]+))?$ ]]
-          version="${BASH_REMATCH[1]}"
-          test -f "dcc-buddy-voice-$version-windows-x64.msi"
-          test -f "dcc-buddy-voice-$version-macos-arm64.zip"
-          cat SHA256SUMS-mac >> SHA256SUMS
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
+          base="dcc-buddy-voice-${BASH_REMATCH[1]}-windows-x64"
+          test -s "$base.zip" && test -s "$base.msi"
           sha256sum -c SHA256SUMS
-          flags=()
-          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" --title "DCC Buddy Voice $TAG" --notes "Preview for Windows x64 and Apple Silicon. Includes opt-in single-window Computer Use, Desktop WebRTC via CueMesh, separate voice and decision models, and button sounds. Local recognition is the default. Test in disposable windows. Visual actions are experimental and can be slow. Windows builds are unsigned. The Mac app is ad hoc signed and has not been notarized or interactively validated. See README for limits." ./*.msi ./*.zip SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "DCC Buddy Voice $TAG" --notes "Windows x64 preview. Start with the MSI or unpack the entire ZIP. Local speech is the default. Enable Computer Use to share the target window with the selected model. Use disposable documents. Visual steps can be slow and may need review. Windows packages are unsigned. Each Mac preview and its separate checksum are attached only after its native checks pass. Mac builds are ad hoc signed and have not been notarized or interactively verified." "$base.msi" "$base.zip" SHA256SUMS
+
+  preview-apple:
+    needs: [preview, apple]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/append-mac-preview.yml
+    with:
+      arch: arm64
+
+  preview-intel:
+    needs: [preview, intel]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/append-mac-preview.yml
+    with:
+      arch: x64
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [core, windows, apple, intel]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: DCC-Buddy-*
+          merge-multiple: true
+          path: dist
+      - name: Verify all native packages and publish a stable version
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+          version="${BASH_REMATCH[1]}"
+          base="dcc-buddy-voice-$version"
+          test -s "$base-windows-x64.msi" && test -s "$base-windows-x64.zip"
+          test -s "$base-macos-arm64.zip" && test -s "$base-macos-x64.zip"
+          cat SHA256SUMS-mac-arm64 SHA256SUMS-mac-x64 >> SHA256SUMS
+          sha256sum -c SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DCC Buddy Voice $TAG" --notes "Windows x64, Apple Silicon and Intel Mac. See README for setup, sharing permissions and validation limits." "$base-windows-x64.msi" "$base-windows-x64.zip" "$base-macos-arm64.zip" "$base-macos-x64.zip" SHA256SUMS

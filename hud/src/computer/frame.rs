@@ -118,6 +118,38 @@ impl Frame {
             || self.image.color() != other.image.color()
             || self.image.as_bytes() != other.image.as_bytes()
     }
+    /// A blinking insertion caret often changes between two observations.
+    /// Recheck locally first, still requiring an exact match for admission.
+    pub async fn refresh(&self, lease: &mut Lease) -> Result<Self> {
+        let mut next = Self::read(lease).await?;
+        for _ in 0..2 {
+            if self.same_surface(&next)
+                || self.size != next.size
+                || self.rect != next.rect
+                || self.title != next.title
+            {
+                break;
+            }
+            // A large change calls for a new plan immediately. A small
+            // difference only grants another read, never an action.
+            if self
+                .image
+                .as_bytes()
+                .iter()
+                .zip(next.image.as_bytes())
+                .filter(|(a, b)| a != b)
+                .take(2049)
+                .count()
+                > 2048
+            {
+                break;
+            }
+            crate::timing::mark("rechecking_minor_change");
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            next = Self::read(lease).await?;
+        }
+        Ok(next)
+    }
 }
 
 fn decode(raw: &str, size: [u32; 2]) -> Result<DynamicImage> {

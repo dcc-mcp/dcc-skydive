@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
-# Apple Silicon test bundle. The OS still requires native permissions for capture and input.
+# Native macOS test bundle. The OS still requires native permissions for capture and input.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-test "$(uname -m)" = arm64
+native=$(uname -m)
+case "$native" in
+  arm64)
+    arch=arm64
+    rust_arch=aarch64
+    speech_sha=9a4eed2cc5315d1de1edd5bba8c826605f1c2e319410c50c900f1b5df172751c
+    cua_sha=80179c3a07a82b5a0d156eb48bf1f4807ee219f6f11f68bd07550f0089960777
+    ;;
+  x86_64)
+    arch=x64
+    rust_arch=x86_64
+    speech_sha=eeec93f462987619adfa83799fecf81c7a919566909948f2bbfc241fba706397
+    cua_sha=a635f1782f7c1ea0f676ec9edbb08bbfcca6523a912c75c9269509016b9e1d64
+    ;;
+  *) echo 'Unsupported Mac architecture' >&2; exit 1 ;;
+esac
+test "${EXPECTED_ARCH:-$arch}" = "$arch"
+speech="sherpa-onnx-v2.0.4-osx-$arch-shared-lib"
+cua="dcc-cua-1.35.0-$rust_arch-apple-darwin.tar.gz"
 version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' hud/Cargo.toml)
 test -n "$version"
 if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
@@ -18,10 +36,10 @@ fetch() {
   echo "$2  $file" | shasum -a 256 -c -
 }
 github=https://github.com
-fetch "$github/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared-lib.tar.bz2" 9a4eed2cc5315d1de1edd5bba8c826605f1c2e319410c50c900f1b5df172751c
+fetch "$github/k2-fsa/sherpa-onnx/releases/download/v2.0.4/$speech.tar.bz2" "$speech_sha"
 model=sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05
 fetch "$github/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" 14919f03b74d9001fc8f2689c2ab1ea42c436db269e8c809144492f41612bfff
-fetch "$github/dcc-mcp/dcc-cua/releases/download/v1.35.0/dcc-cua-1.35.0-aarch64-apple-darwin.tar.gz" 80179c3a07a82b5a0d156eb48bf1f4807ee219f6f11f68bd07550f0089960777
+fetch "$github/dcc-mcp/dcc-cua/releases/download/v1.35.0/$cua" "$cua_sha"
 fetch "$github/dcc-mcp/dcc-mcp-cli/releases/download/v0.23.4/dccmcp-0.23.4-macos-universal2.zip" c1f65c10732577b36855e4dcc205583e7f623c73a5d4b4b123ff713ea2396ab1
 mesh_rev=fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
 if [[ ! -e .work/cuemesh-source ]]; then
@@ -40,14 +58,13 @@ npm ci --prefix hud/web --no-audit --no-fund
 npm run build --prefix hud/web
 npm test --prefix hud/web
 node --check hud/assets/buddy.js
-# The upstream CLI is universal. Only the ARM slice is needed by this bundle.
+# Extract only the slice native to this runner.
 unzip -qo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-0.23.4-macos-universal2.zip" dccmcp -d "$SHERPA_ONNX_ARCHIVE_DIR"
-lipo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp" -thin arm64 -output "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64"
-codesign --force -s - "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64"
-DCC_BUDDY_MCP_SHA256=$(shasum -a 256 "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64" | cut -d' ' -f1)
+lipo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp" -thin "$native" -output "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch"
+codesign --force -s - "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch"
+DCC_BUDDY_MCP_SHA256=$(shasum -a 256 "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch" | cut -d' ' -f1)
 export DCC_BUDDY_MCP_SHA256
 # Use the verified libraries even if a restored cache has an empty native directory.
-speech=sherpa-onnx-v2.0.4-osx-arm64-shared-lib
 tar -xjf "$SHERPA_ONNX_ARCHIVE_DIR/$speech.tar.bz2" -C "$SHERPA_ONNX_ARCHIVE_DIR"
 export SHERPA_ONNX_LIB_DIR="$SHERPA_ONNX_ARCHIVE_DIR/$speech/lib"
 test -s "$SHERPA_ONNX_LIB_DIR/libsherpa-onnx-c-api.dylib"
@@ -64,9 +81,9 @@ cp target/release/dcc-buddy-voice "$bin/"
 cp -L "$SHERPA_ONNX_LIB_DIR/"*.dylib "$bin/"
 cp notices/*.txt hud/assets/selector.js.LEGAL.txt "$resources/notices/"
 cp README.md LICENSE "$resources/"
-tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/dcc-cua-1.35.0-aarch64-apple-darwin.tar.gz" -C "$helpers" dcc-cua libdcc_cua_sdk.dylib
+tar -xzf "$SHERPA_ONNX_ARCHIVE_DIR/$cua" -C "$helpers" dcc-cua libdcc_cua_sdk.dylib
 cp "$mesh" "$bin/cuemesh"
-cp "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-arm64" "$bin/dccmcp"
+cp "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch" "$bin/dccmcp"
 tar -xjf "$SHERPA_ONNX_ARCHIVE_DIR/$model.tar.bz2" -C "$SHERPA_ONNX_ARCHIVE_DIR"
 cp "$SHERPA_ONNX_ARCHIVE_DIR/$model/"{tokens.txt,encoder.int8.onnx,decoder.onnx,joiner.int8.onnx} "$resources/model/"
 chmod +x "$helpers/dcc-cua" "$bin/cuemesh" "$bin/dccmcp"
@@ -84,6 +101,6 @@ otool -l "$bin/dcc-buddy-voice" | grep 'path @executable_path (offset'
 "$bin/cuemesh" --version
 "$bin/dccmcp" --version
 env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$bin/dcc-buddy-voice" --check-bundle
-archive="dcc-buddy-voice-$version-macos-arm64.zip"
+archive="dcc-buddy-voice-$version-macos-$arch.zip"
 ditto -c -k --keepParent "$app" "dist/$archive"
-(cd dist && shasum -a 256 "$archive" > SHA256SUMS-mac)
+(cd dist && shasum -a 256 "$archive" > "SHA256SUMS-mac-$arch")

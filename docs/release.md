@@ -15,7 +15,7 @@ git clone --no-checkout https://github.com/dcc-mcp/cuemesh.git .work/cuemesh-sou
 git -C .work/cuemesh-source checkout --detach fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
 ./scripts/build-cuemesh.ps1
 git clone --no-checkout https://github.com/dcc-mcp/dcc-cua.git .work/cua-source
-git -C .work/cua-source checkout --detach 2c28a4c247883462aa3e710c8868be813890f901
+git -C .work/cua-source checkout --detach 1d9f62ef28b1bf816a012dc03b0a1c068a89cc3b
 vx cargo build --manifest-path .work/cua-source/Cargo.toml --release --locked --bin dcc-cua
 $cua = (Resolve-Path target/release/dcc-cua.exe).Path
 $env:DCC_BUDDY_CUA_SHA256 = (Get-FileHash $cua).Hash.ToLowerInvariant()
@@ -35,11 +35,11 @@ $env:BUDDY_TEST_VOICE = (Resolve-Path .work/voice).Path
 
 Run the extracted client. The build tree alone lacks the packaged model and helper files. Each self-test accepts one PCM WAV and an expected command. It runs the production decoder without sending input and exits nonzero on mismatch. For interactive acceptance use `--target PID HWND --voice-files` with disposable windows and synthetic WAV paths. The file mode disables microphone access. To authorize the next direct edit use **授权下一条**. An audio file cannot approve itself. Test calls and ordinary file playback have separate controls. Only distribute the reviewed exact-window recordings and anonymous timestamps.
 
-CI builds the DCC-CUA CLI from [2c28a4c2](https://github.com/dcc-mcp/dcc-cua/commit/2c28a4c247883462aa3e710c8868be813890f901) and uses the published 1.35.0 UIA worker and SDK. The smoke test compares the keyboard catalog to the native executable. Pull requests produce downloadable artifacts. Version tags trigger release after validation. A prerelease suffix marks a GitHub prerelease.
+CI builds the DCC-CUA CLI from [1d9f62ef](https://github.com/dcc-mcp/dcc-cua/commit/1d9f62ef28b1bf816a012dc03b0a1c068a89cc3b) and uses the published 1.35.0 UIA worker and SDK. The smoke test compares the keyboard catalog to the native executable. Pull requests produce downloadable artifacts. A release candidate tag publishes the Windows artifacts only after the core, Windows and package tests pass. Each native Mac job appends its own matching ZIP and checksum after verification. A stable version requires all three platforms before publication.
 
 For real-time paced tests, set `DCC_BUDDY_TIMING_PATH` to a new CSV path before launching with `--voice-files`. Only stage names and monotonic millisecond timestamps are recorded. The last voiced frame uses an RMS threshold of 0.005 on 20 ms blocks. Frame notifications use two WebView render callbacks. Dispatch time is the client request boundary. Record human review time separately from execution. For a meter check, provide one 48 kHz mono WAV and press **试听本地样本**. The input pass reads the waveform locally. The playback pass uses the device output callback. Neither creates a command or captures the microphone.
 
-The Apple Silicon preview uses `bash scripts/macos.sh` on an arm64 Mac. It builds an ad hoc signed application with the pinned native runtime. Microphone, Accessibility and Screen Recording permissions are independent. CI verifies compilation, two local media peers, the bundled recognizer and binary checksums. Interactive macOS verification remains separate.
+Run `bash scripts/macos.sh` on the intended native Mac. It accepts Apple Silicon and x86_64 and checks out the pinned CueMesh source if it is absent. It builds an ad hoc signed application with the pinned native runtime. Microphone, Accessibility and Screen Recording permissions are independent. CI verifies compilation, two local media peers, the bundled recognizer and binary checksums. Interactive macOS verification remains separate.
 
 ## Evidence boundaries
 

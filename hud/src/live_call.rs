@@ -256,19 +256,17 @@ impl Conversation {
     /// Prepare the existing agent conversation for this client's single
     /// executor protocol. No sample, microphone, visual information or local
     /// input is sent during this setup. The agent must acknowledge its role.
-    pub async fn attach_call(
+    async fn prepare_role(
         &self,
-        pid: Option<u32>,
+        session: &str,
         mode: &mut watch::Receiver<Mode>,
         emit: &Emit,
-    ) -> Result<(Client, String, Option<Value>)> {
-        let (client, session, target) = self.attach(pid, emit).await?;
+    ) -> Result<()> {
         if self.computer {
-            ensure!(target.is_none(), "视觉通话仅允许一个执行入口");
             let mut contract = self.contract.lock().await;
             if !contract
                 .as_ref()
-                .is_some_and(|(id, choice)| id == &session && choice == &self.choice)
+                .is_some_and(|(id, choice)| id == session && choice == &self.choice)
             {
                 emit(json!({"op":"status","message":"正在连接当前会话的电脑操作助手…"}));
                 let answer =
@@ -278,11 +276,51 @@ impl Conversation {
                     crate::computer::acknowledged(&answer),
                     "智能体未确认只负责规划，未接入通话或执行"
                 );
-                *contract = Some((session.clone(), self.choice.clone()));
+                *contract = Some((session.to_owned(), self.choice.clone()));
                 crate::timing::mark("voice_planner_ready");
+            } else {
+                crate::timing::mark("voice_planner_reused");
             }
         }
-        Ok((client, session, target))
+        Ok(())
+    }
+
+    /// Negotiate transport while the existing agent acknowledges the protocol.
+    /// No SDP is applied and no local audio is captured until both gates pass.
+    pub async fn negotiate(
+        &self,
+        client: &Client,
+        body: Value,
+        mode: &mut watch::Receiver<Mode>,
+        emit: &Emit,
+    ) -> Result<Value> {
+        ensure!(
+            !self.computer || body.get("dccTarget").is_none(),
+            "视觉通话仅允许一个执行入口"
+        );
+        let session = body["sessionId"]
+            .as_str()
+            .context("缺少通话会话")?
+            .to_owned();
+        let (ready, answer) = tokio::join!(self.prepare_role(&session, mode, emit), async {
+            let answer = client.negotiate(body).await?;
+            crate::timing::mark("voice_service_answer");
+            Ok::<_, anyhow::Error>(answer)
+        });
+        let answer = answer?;
+        if let Err(e) = ready {
+            if answer["sessionId"] == session
+                && answer["agentId"] == self.choice.agent
+                && let Some(id) = answer["callId"]
+                    .as_str()
+                    .filter(|id| checked_id(id).is_ok())
+                && client.end_call(id, false).await.is_err()
+            {
+                emit(json!({"op":"backend","message":"未能确认取消拨号，请核对原会话"}));
+            }
+            return Err(e);
+        }
+        Ok(answer)
     }
     pub fn offer(
         &self,
@@ -341,12 +379,12 @@ impl Conversation {
         emit: &Emit,
         output_muted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        let (client, session, target) = self.attach_call(pid, &mut mode, emit).await?;
+        let (client, session, target) = self.attach(pid, emit).await?;
         let mut peer = Peer::new().await?;
         let result=async {
             let body=self.offer(&session,peer.offer().await?,&target,false);
             if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
-            let answer=client.negotiate(body).await?;
+            let answer=self.negotiate(&client,body,&mut mode,emit).await?;
             let call=checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
             let media=async{
                 let sdp=self.verify_answer(&answer,&session,&target,call)?;

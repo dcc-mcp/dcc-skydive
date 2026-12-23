@@ -28,7 +28,7 @@ const BINARIES: [(&str, &str); 3] = [
         "26e2aba04256445a8ca1acb06912b890c7e61d881576a5f6e7aeb443b7722fb0",
     ),
 ];
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const BINARIES: [(&str, &str); 2] = [
     (
         "dcc-cua",
@@ -37,6 +37,18 @@ const BINARIES: [(&str, &str); 2] = [
     (
         "libdcc_cua_sdk.dylib",
         "94eb12feadd2ee3e8b10f842ec288dc4d22a0f7ee69c4805a523098f9264d41e",
+    ),
+];
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const BINARIES: [(&str, &str); 2] = [
+    (
+        "dcc-cua",
+        "a4c8e5f321be62ee4fc27ce8e8a6175e2b8d13df2ae071bec046f7e53c947b64",
+    ),
+    (
+        "libdcc_cua_sdk.dylib",
+        "c110f7dd0a296175511e7d00dc99e92abb916eb83ae39d423a284851d30d6bd8",
     ),
 ];
 
@@ -94,6 +106,7 @@ impl Scope {
             ),
             Self::Pointer | Self::Computer => (
                 &[
+                    "move",
                     "click",
                     "right_click",
                     "double_click",

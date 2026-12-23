@@ -2,7 +2,7 @@
 
 Speak a complete goal or type it in DCC Buddy. The client resolves the app, checks its window and asks when the target is ambiguous. Say **停止** or **stop** to stop further actions. The optional [Computer Use mode](docs/computer-use.md) uses the active window image, keyboard and mouse. It requires no application plugin.
 
-**Windows x64 · Apple Silicon preview** · [Releases](https://github.com/dcc-mcp/dcc-skydive/releases) · [Build and verification](docs/release.md) · [Reference research](docs/skydive-research.md)
+**Windows x64 · Apple Silicon and Intel Mac previews** · [Releases](https://github.com/dcc-mcp/dcc-skydive/releases) · [Build and verification](docs/release.md) · [Reference research](docs/skydive-research.md) · [Skydive 架构和实测时延](docs/skydive-latency.zh-CN.md)
 
 ## Setup
 
@@ -12,6 +12,8 @@ Speak a complete goal or type it in DCC Buddy. The client resolves the app, chec
 4. To use Computer Use, open **语音与执行** from the chat, select the voice source and decision model, enable **电脑操作** and save. This grants the selected runtime access to your request and images of the target window. The agent can make ordinary changes directly. Use disposable documents and keep the target visible. The first unhandled local request also offers a one-time grant when direct execution is enabled.
 5. **Ctrl+Alt+Esc** stops further steps and **Ctrl+Alt+Space** opens the chat when those shortcuts are available. Settings supports per-action shortcuts, including push-to-talk and a hardware preset using F13–F24. A stop preserves the conversation. Check any in-flight edit before retrying.
 
+Set `DCC_BUDDY_DISABLE_MICROPHONE=1` for a process that should never access audio input. The Desktop handoff opens text input in this mode. Explicit test files can still be played.
+
 With Computer Use off, the client supports the following shortcuts and adapters. Direct execution defaults to on for supported field edits, explicit checkbox states and validated document operations. Other mutations show a review first. Switch to **逐条确认** to review every change.
 
 | Say or type | Behavior |
@@ -20,6 +22,7 @@ With Computer Use off, the client supports the following shortcuts and adapters.
 | 显示控件 · Find Title | Read accessible controls or highlight a unique name |
 | 填写 Title 为蓝天 · Toggle Grid · Click Apply | Preview an ordinary control action, then use a fresh element reference and read back |
 | 显示网格 · 点击四十五 · 拖动一到九 | Show a 9 × 9 grid and address it by number |
+| 悬停在四十一 · Hover 41 · 中键点击四十一 | Point without pressing a button or use the middle button on Windows |
 | 向下滚动 · 输入你好 · 按下 Ctrl 加 Shift 加 S | Send scoped mouse or keyboard input to the verified foreground window |
 | 按住 Shift 点击五 · 依次按 Ctrl+A 然后 Ctrl+C | Modified clicks and guarded key sequences |
 | 按住 Shift 中键拖动一到九 · 按住 Ctrl 向上滚动 | Modified pointer gestures on Windows |
@@ -46,7 +49,7 @@ Desktop integration uses the MSI path and a native pipe. A compatible Desktop vo
 
 ## Keyboard capability API
 
-Run `dcc-buddy-cli keyboard` for the pinned Windows catalog or `dcc-buddy-cli keyboard --chord "Ctrl+Alt+Shift+Win+F24"` for a single parse. Neither command sends input or requires CueMesh credentials. DCC-CUA publishes the same vocabulary as `runtime.keyboard` in `dcc-cua manifest`. See [the native input contract](https://github.com/dcc-mcp/dcc-cua/blob/2c28a4c247883462aa3e710c8868be813890f901/docs/windows-keyboard.md).
+Run `dcc-buddy-cli keyboard` for the pinned Windows catalog or `dcc-buddy-cli keyboard --chord "Ctrl+Alt+Shift+Win+F24"` for a single parse. Neither command sends input or requires CueMesh credentials. DCC-CUA publishes the same vocabulary as `runtime.keyboard` in `dcc-cua manifest`. See [the native input contract](https://github.com/dcc-mcp/dcc-cua/blob/1d9f62ef28b1bf816a012dc03b0a1c068a89cc3b/docs/windows-keyboard.md).
 
 The Windows matrix tests 134 base keys across 192 modifier selections. OS-reserved chords, volume and media keys can be recognized without being authorized for exact-window execution. Firmware-only Fn combinations depend on the device. Held keypresses support movement keys with optional Shift. Use text input for layout-independent characters.
 
@@ -56,7 +59,7 @@ The preview has a bounded action set. Passwords, privileged surfaces, system-wid
 
 To limit observation and operations to an existing instance, launch with `--target PID WINDOW_ID` or choose **只操作当前目标** in settings after locating a document. A host-bound instance cannot switch to another app through a voice request.
 
-The Apple Silicon preview uses bundle IDs to open installed applications. Try “Spotlight Calculator” to request the app directly. Command chords are sent as guarded key sequences. The Mac build uses ad hoc signing. Interactive validation and notarization are pending. PowerPoint document editing, Windows modifier gestures and the Desktop launch button are Windows-specific.
+The native Mac previews use bundle IDs to open installed applications. Try “Spotlight Calculator” to request the app directly. Command chords are sent as guarded key sequences. The Mac build uses ad hoc signing. Interactive validation and notarization are pending. PowerPoint document editing, Windows modifier gestures and the Desktop launch button are Windows-specific.
 
 For networks requiring a configured relay, the RTC peer reads `DCC_BUDDY_TURN_URL`, `DCC_BUDDY_TURN_USER` and `DCC_BUDDY_TURN_CREDENTIAL` at connection time. A service answer alone does not prove an audio path. Use local speech recognition and CueMesh text planning when realtime connectivity is unavailable.
 

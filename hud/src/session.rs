@@ -382,11 +382,15 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
                 let p = coord(*n)?;
                 a["x"] = p["x"].clone();
                 a["y"] = p["y"].clone();
-                a["button"] = json!(if *kind == "right_click" {
-                    "right"
-                } else {
-                    "left"
-                });
+                match *kind {
+                    "move" => (),
+                    "right_click" => a["button"] = json!("right"),
+                    "middle_click" => {
+                        ensure!(cfg!(windows), "当前平台无法核实中键点击");
+                        a["button"] = json!("middle");
+                    }
+                    _ => a["button"] = json!("left"),
+                }
             }
             Action::Drag(f, t, button) => {
                 a["path"] = json!([coord(*f)?, coord(*t)?]);

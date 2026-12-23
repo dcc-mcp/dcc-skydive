@@ -37,7 +37,7 @@ function computerChoice(enabled){
  computer=enabled
  $('computer').setAttribute('aria-pressed',String(computer))
  $('computer').textContent=computer?'电脑操作 · 开':'电脑操作'
- $('computerHint').textContent=computer?'保存后，指令和目标窗口画面会发给所选模型，普通键鼠操作直接执行。':'允许将指令和目标窗口画面发给所选模型，自动操作键鼠。'
+ $('computerHint').textContent=computer?'语音开启时本机预读已限定窗口。收到指令后按需发送画面，自动操作键鼠。':'允许将指令和目标窗口画面发给所选模型，自动操作键鼠。'
  $('shareRow').hidden=route!=='local'||computer
  describeRoute()
 }
@@ -193,7 +193,8 @@ function consent(e){
  draft=e?.id??null
  $('consent').hidden=!draft
  $('goal').textContent=e?.text||''
- $('consentHint').textContent=e?'本机未执行。'+e.agent+(e.computer?' 可查看目标窗口并操作键鼠，也可以只接收文字。':' 可接收这条文字。')+'不发送录音。':''
+ $('goal').scrollTop=0
+ $('consentHint').textContent=!e?'':e.replacement?'旧操作已停。确认后，小模只按新要求继续。':'本机未执行。'+e.agent+(e.computer?' 可查看目标窗口并操作键鼠，也可以只接收文字。':' 可接收这条文字。')+'不发送录音。'
  $('allowComputer').hidden=!e?.computer
  $('allowComputer').textContent=e?.replacement?'仅本次共享窗口并按新要求操作':'仅本次共享目标窗口并操作'
  $('continue').hidden=!!e?.live
@@ -407,8 +408,9 @@ window.receive=e=>{
  if(e.op.startsWith('rtc_')){window.buddyPeer(e);return}
  const msg=e.message||''
  if(e.op==='level'){audioLevel(e);return}
- if(['starting','partial','user','result'].includes(e.op)){
-   const stage=e.pending?'approval':e.verified?'verified':e.op
+ const heardLive=e.op==='live'&&e.event==='live.transcript.done'
+ if(heardLive||['starting','partial','user','result'].includes(e.op)){
+   const stage=heardLive?'live_final':e.pending?'approval':e.verified?'verified':e.visual?'visual_result':e.op
    requestAnimationFrame(()=>requestAnimationFrame(()=>dispatch('painted',{stage})))
  }
  switch(e.op){
@@ -463,6 +465,9 @@ window.receive=e=>{
      busy=true;target=e.name+' · '+e.pid
      $('route').textContent=e.binding;$('route').title=e.binding
      log('仅操作 '+target,'note',false)
+     break
+   case 'preview_binding':
+     $('route').textContent=e.binding;$('route').title=e.binding
      break
    case 'computer_status':
      if(page==='chat')log(msg,'note',false)

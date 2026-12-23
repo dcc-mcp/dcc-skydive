@@ -46,6 +46,7 @@ impl Action {
             Self::Keys(keys) if keys.len() > 1 => "keyboard_shortcut",
             Self::Keys(_) => "keypress",
             Self::Scroll(_) | Self::Horizontal(_) => "scroll",
+            Self::Point("middle_click", _) => "click",
             Self::Point(action, _) => action,
             Self::Drag(..) => "drag",
         }
@@ -258,6 +259,7 @@ fn single(raw: &str) -> Option<Intent> {
         let lower = s.to_ascii_lowercase();
         let mouse = [
             "点击",
+            "中键点击",
             "双击",
             "右击",
             "右键点击",
@@ -269,6 +271,7 @@ fn single(raw: &str) -> Option<Intent> {
             "向左滚动",
             "向右滚动",
             "click ",
+            "middle click ",
             "double click ",
             "right click ",
             "drag ",
@@ -350,6 +353,13 @@ fn single(raw: &str) -> Option<Intent> {
         }
     }
     for (prefix, kind) in [
+        ("鼠标移动到", "move"),
+        ("悬停在", "move"),
+        ("悬停", "move"),
+        ("move to ", "move"),
+        ("hover ", "move"),
+        ("中键点击", "middle_click"),
+        ("middle click ", "middle_click"),
         ("双击", "double_click"),
         ("右键点击", "right_click"),
         ("右击", "right_click"),
@@ -376,6 +386,15 @@ mod tests {
     use super::*;
     #[test]
     fn bilingual() {
+        assert_eq!(
+            parse("鼠标移动到四十一"),
+            Some(Intent::Act(Action::Point("move", 41)))
+        );
+        assert_eq!(parse("hover 41"), parse("悬停在四十一"));
+        assert_eq!(
+            parse("中键点击四十一"),
+            Some(Intent::Act(Action::Point("middle_click", 41)))
+        );
         assert_eq!(
             parse("按住 Shift 中键拖动一到九"),
             parse("hold shift middle drag 1 to 9")

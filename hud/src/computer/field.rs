@@ -76,7 +76,7 @@ impl Edit {
         }
         let action = self.action(&turn.goal)?;
         running(turn.mode)?;
-        let current = Frame::read(visual).await?;
+        let current = frame.refresh(visual).await?;
         running(turn.mode)?;
         if turn.updates.merge(&mut turn.goal) || !frame.same_surface(&current) {
             return Ok(ResultState::ChangedGoal);

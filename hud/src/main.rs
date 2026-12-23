@@ -166,6 +166,7 @@ struct App {
     armed_fixture: bool,
     run_direct: bool,
     computer_updates: Option<computer::Updates>,
+    preview: Option<computer::Preview>,
     visual_goal: Option<String>,
     live_goal: String,
     consent: consent::Gate,
@@ -198,6 +199,17 @@ struct App {
 }
 
 impl App {
+    fn reveal_panel(&self) {
+        if self.panel.is_minimized() {
+            self.panel.set_minimized(false);
+        }
+        if !self.panel.is_visible() {
+            self.panel.set_visible(true);
+        }
+        if !self.panel.is_focused() {
+            self.panel.set_focus();
+        }
+    }
     fn callback(&self, lane: Lane) -> Emit {
         let proxy = self.proxy.clone();
         Arc::new(move |value| {
@@ -223,6 +235,7 @@ impl App {
         platform::overlay(&self.guide, None);
     }
     fn stop_voice(&mut self, mode: Mode) {
+        self.preview = None;
         if self.desktop_events.take().is_some() {
             self.show(json!({"op":"rtc_close","id":self.voice_epoch}))
         }
@@ -264,7 +277,7 @@ impl App {
         let previous = self.visual_goal.take();
         let words = match previous {
             Some(old) => format!(
-                "已中断的任务（仅供理解指代，不要继续原步骤）：{old}\n新要求：改成{new_request}"
+                "新要求：改成{new_request}\n已中断的上文（仅供理解指代，不要继续原步骤）：{old}"
             ),
             None => new_request.to_owned(),
         };
@@ -298,6 +311,7 @@ impl App {
         self.withdraw(false, false)
     }
     fn withdraw(&mut self, keep_input: bool, paused: bool) {
+        self.preview = None;
         if !keep_input {
             self.visual_goal = None;
         }
@@ -348,6 +362,14 @@ impl App {
     fn start(&mut self, input: Source) -> Result<()> {
         ensure!(self.voice.is_none(), "请先结束当前语音或任务");
         ensure!(
+            !audio_io::disabled()
+                || (!matches!(
+                    &input,
+                    Source::Local(_) | Source::Push(_) | Source::Live(..)
+                ) && !matches!(&input,Source::Desktop(d) if d.sample.is_none())),
+            "本次启动已禁用麦克风，请使用文字输入"
+        );
+        ensure!(
             self.files.is_empty()
                 || !matches!(
                     &input,
@@ -381,6 +403,20 @@ impl App {
             Source::Text(..) => "text",
         };
         self.voice_kind = kind;
+        if let Some(binding) = self.only
+            && self.prefs.computer
+            && !self.consent.locked()
+            && !self.busy
+            && self.session.is_none()
+            && !self.pending
+            && matches!(kind, "mic" | "ptt" | "file" | "rtc")
+            && (self.files.is_empty() || self.armed_fixture)
+        {
+            self.preview = Some(computer::Preview::begin(
+                binding,
+                self.callback(Lane::Voice(self.voice_epoch)),
+            ));
+        }
         let original_audio =
             self.prefs.speech == preferences::Speech::Helium && !self.consent.locked();
         if original_audio && matches!(kind, "mic" | "ptt" | "file") && !self.busy {
@@ -628,6 +664,7 @@ impl App {
         let authorized = self.run_direct;
         self.computer_updates = visual.then(computer::Updates::default);
         let updates = self.computer_updates.clone();
+        let preview = self.preview.take();
         if visual {
             self.window_epoch += 1;
             self.session = None;
@@ -642,10 +679,17 @@ impl App {
                     Err(anyhow::anyhow!("本轮未获键鼠操作许可，未发送画面或执行"))
                 } else if let Some((name, cmd, caption)) = computer::spoken_edit(&goal) {
                     timing::mark("live_field_selected");
-                    decision::route(name, cmd, caption, routing, &rx).await
+                    async {
+                        if let Some(p) = preview {
+                            p.release().await?;
+                        }
+                        ensure!(updates.seal_if_idle(), "目标有新补充，本次字段修改已暂停");
+                        decision::route(name, cmd, caption, routing, &rx).await
+                    }
+                    .await
                 } else {
                     let mut rx = rx;
-                    computer::run(goal, routing, &agent, updates, &mut rx, &speak)
+                    computer::run(goal, routing, &agent, updates, &mut rx, &speak, preview)
                         .await
                         .map(decision::Decision::Computer)
                 }
@@ -810,9 +854,7 @@ impl App {
             Approve | Cancel => (),
             _ => {
                 if matches!(action, Chat | NewChat | Messages | Settings) {
-                    self.panel.set_minimized(false);
-                    self.panel.set_visible(true);
-                    self.panel.set_focus();
+                    self.reveal_panel();
                 }
                 self.show(json!({"op":"shortcut","action":action}));
             }
@@ -853,6 +895,8 @@ impl App {
                 "starting" => timing::mark("start_rendered"),
                 "partial" => timing::mark("partial_rendered"),
                 "user" => timing::mark("transcript_rendered"),
+                "live_final" => timing::mark("live_transcript_rendered"),
+                "visual_result" => timing::mark("visual_result_rendered"),
                 "approval" => timing::mark("approval_rendered"),
                 "verified" => timing::mark("verified_rendered"),
                 _ => (),
@@ -876,8 +920,13 @@ impl App {
                     "choice":self.agent.choice,"prefs":self.prefs,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only,
                     "heliumInstalled":helium::installed(),"canArm":!self.files.is_empty()&&self.only.is_some()}),
                 );
-                if std::mem::take(&mut self.start_listening) && !inputs.is_empty() {
-                    self.listen(String::new())?;
+                if std::mem::take(&mut self.start_listening) {
+                    if inputs.is_empty() {
+                        self.show(json!({"op":"shortcut","action":"chat"}));
+                        self.warn("麦克风不可用，已打开文字输入");
+                    } else {
+                        self.listen(String::new())?;
+                    }
                 }
             }
             Command::Catalog { agent } => {
@@ -1013,6 +1062,9 @@ impl App {
                 }
             }
             Command::Mute { muted } => {
+                if muted {
+                    self.preview = None;
+                }
                 if matches!(self.voice_kind, "mic" | "rtc" | "ptt")
                     && let Some(v) = &self.voice
                 {
@@ -1238,6 +1290,7 @@ impl App {
                 }
             }
             "ended" => {
+                self.preview = None;
                 if self.voice_kind == "rtc" {
                     self.live_goal.clear();
                     self.armed_fixture = false;
@@ -1308,6 +1361,7 @@ fn place_on_screen(panel: &Window, initial: bool) {
 
 fn smoke(args: &[String]) -> Result<()> {
     let _ = cua::verify_bundle()?;
+    host::verify_bundle()?;
     let mut rec = recognizer::Recognizer::load(&recognizer::model_dir())?;
     ensure!(args.len() == 3, "--self-test WAV EXPECTED");
     let heard = rec.transcribe(std::path::Path::new(&args[1]))?;
@@ -1342,6 +1396,7 @@ fn main() -> Result<()> {
     );
     if args.as_slice() == ["--check-bundle"] {
         cua::verify_bundle()?;
+        host::verify_bundle()?;
         recognizer::Recognizer::load(&recognizer::model_dir())?;
         return Ok(());
     }
@@ -1496,6 +1551,7 @@ fn main() -> Result<()> {
         armed_fixture: false,
         run_direct: false,
         computer_updates: None,
+        preview: None,
         visual_goal: None,
         live_goal: String::new(),
         start_listening,
@@ -1533,9 +1589,7 @@ fn main() -> Result<()> {
             Event::UserEvent(EventMsg::Decision(id, d)) => app.dispatch(id, d),
             Event::UserEvent(EventMsg::Reopen(context)) if app.closing.is_none() => {
                 app.clear_draft();
-                app.panel.set_minimized(false);
-                app.panel.set_visible(true);
-                app.panel.set_focus();
+                app.reveal_panel();
                 let changed = app
                     .agent
                     .host
@@ -1572,7 +1626,11 @@ fn main() -> Result<()> {
                     }
                     app.agent.host.desktop = Some(context.clone());
                     app.show(json!({"op":"configured","choice":context.choice,"prefs":app.prefs}));
-                    if context.listen {
+                    if context.listen && audio_io::disabled() {
+                        app.show(json!({"op":"shortcut","action":"chat"}));
+                        app.warn("本次启动已禁用麦克风，已打开文字输入");
+                        Ok(())
+                    } else if context.listen {
                         app.listen(String::new())
                     } else {
                         Ok(())
