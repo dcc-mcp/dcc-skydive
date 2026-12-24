@@ -118,8 +118,13 @@ pub fn controls(raw: &str) -> Option<(String, Intent, String)> {
     {
         return None;
     }
-    let (app, body) =
-        split_app(raw).or_else(|| raw.starts_with(['把', '将']).then_some(("", raw)))?;
+    let polite = strip(raw, &["请帮我", "请你", "麻烦帮我", "麻烦你", "帮我", "请"]).unwrap_or(raw);
+    let (app, body) = split_app(raw).or_else(|| {
+        (polite.starts_with(['把', '将'])
+            || polite.starts_with("勾选")
+            || polite.starts_with("取消勾选"))
+        .then_some(("", polite))
+    })?;
     if ["powerpoint", "ppt", "幻灯片", "blender", "演示文稿"].contains(&normalize(app).as_str())
     {
         return None;
@@ -127,8 +132,14 @@ pub fn controls(raw: &str) -> Option<(String, Intent, String)> {
     let mut labels = HashSet::new();
     let mut actions = Vec::new();
     let mut captions = Vec::new();
+    let mut single_explicit_checkbox = false;
     for part in body.split("然后") {
-        let action = edit(part.trim().trim_end_matches(['，', ',']))?;
+        let clause = part.trim().trim_end_matches(['，', ',']);
+        let action = edit(clause)?;
+        if actions.is_empty() && (clause.starts_with("勾选") || clause.starts_with("取消勾选"))
+        {
+            single_explicit_checkbox = true;
+        }
         if !labels.insert(normalize(action.label()?)) {
             return None;
         }
@@ -141,7 +152,11 @@ pub fn controls(raw: &str) -> Option<(String, Intent, String)> {
         actions.push(action)
     }
     let action = match actions.len() {
-        1 if matches!(actions[0], Action::Fill(..)) => actions.remove(0),
+        1 if matches!(actions[0], Action::Fill(..))
+            || (single_explicit_checkbox && matches!(actions[0], Action::Check(..))) =>
+        {
+            actions.remove(0)
+        }
         2..=8 => Action::Batch(actions),
         _ => return None,
     };
@@ -170,6 +185,30 @@ mod tests {
                 Action::Fill("名称".into(), "Blue Sky".into()),
                 Action::Check("可见".into(), false)
             ]))
+        );
+        // Polite-prefixed implicit-window form edits and explicit checkbox controls hit local fast path.
+        assert_eq!(
+            controls("帮我把标题填成蓝天").unwrap(),
+            (
+                String::new(),
+                Intent::Act(Action::Fill("标题".into(), "蓝天".into())),
+                "填写「标题」为「蓝天」".into()
+            )
+        );
+        assert_eq!(
+            controls("请把名称改为花园，然后关闭阴影。").unwrap().1,
+            Intent::Act(Action::Batch(vec![
+                Action::Fill("名称".into(), "花园".into()),
+                Action::Check("阴影".into(), false)
+            ]))
+        );
+        assert_eq!(
+            controls("在设置里取消勾选自动更新").unwrap(),
+            (
+                "设置".into(),
+                Intent::Act(Action::Check("自动更新".into(), false)),
+                "取消勾选「自动更新」".into()
+            )
         );
     }
     #[test]

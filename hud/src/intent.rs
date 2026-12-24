@@ -176,6 +176,9 @@ pub fn parse(raw: &str) -> Option<Intent> {
     {
         let parts = raw
             .replace("，然后", "然后")
+            .replace(",然后", "然后")
+            .replace(", THEN ", "然后")
+            .replace(", then ", "然后")
             .replace(" THEN ", "然后")
             .replace(" then ", "然后");
         if parts.contains("然后")
@@ -186,7 +189,7 @@ pub fn parse(raw: &str) -> Option<Intent> {
             return batch(
                 &parts
                     .split("然后")
-                    .map(|s| s.trim().into())
+                    .map(|s| s.trim().trim_end_matches(['，', ',']).trim().into())
                     .collect::<Vec<_>>(),
             )
             .map(Intent::Act);
@@ -194,6 +197,44 @@ pub fn parse(raw: &str) -> Option<Intent> {
     }
     single(raw)
 }
+
+fn strip_polite_prefix(raw: &str) -> &str {
+    for prefix in [
+        "请帮我",
+        "请你",
+        "麻烦帮我",
+        "麻烦你",
+        "帮我",
+        "请",
+        "please ",
+        "Please ",
+        "PLEASE ",
+    ] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            let trimmed = rest.trim_start_matches([' ', '，', ',']);
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    raw
+}
+
+fn scroll_lines(raw: &str) -> Option<i32> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches("lines")
+        .trim_end_matches("line")
+        .trim_end_matches('行')
+        .trim_end_matches('格')
+        .trim();
+    if cleaned.is_empty() {
+        return Some(3);
+    }
+    let n = cell(cleaned)?;
+    (1..=12).contains(&n).then_some(i32::from(n))
+}
+
 fn single(raw: &str) -> Option<Intent> {
     use Intent::*;
     let raw = raw.trim();
@@ -203,6 +244,7 @@ fn single(raw: &str) -> Option<Intent> {
     let cmd = raw
         .trim_end_matches(['。', '！', '!', '.', '？', '?'])
         .trim();
+    // Control confirmations and cancellations never accept polite wrappers.
     match normalize(cmd).as_str() {
         "stop" | "停止" | "停下" | "立即停止" | "停止操作" | "停" | "停止执行" | "现在停止执行"
         | "马上停止" | "停一下" | "不要执行" | "先停一下" => {
@@ -215,15 +257,6 @@ fn single(raw: &str) -> Option<Intent> {
         "清除" | "隐藏网格" | "clear" | "hidegrid" => return Some(Clear),
         "显示控件" | "列出控件" | "listcontrols" | "help" | "帮助" => return Some(List),
         "显示网格" | "网格" | "showgrid" | "grid" => return Some(Grid),
-        "向上滚动" | "上滚" | "scrollup" => return Some(Act(Action::Scroll(-3))),
-        "向下滚动" | "下滚" | "scrolldown" => return Some(Act(Action::Scroll(3))),
-        "向左滚动" | "左滚" | "scrollleft" => return Some(Act(Action::Horizontal(-3))),
-        "向右滚动" | "右滚" | "scrollright" => return Some(Act(Action::Horizontal(3))),
-        "撤销" | "undo" => return Some(Act(Action::Keys(keys("ctrl z")?))),
-        "重做" | "redo" => return Some(Act(Action::Keys(keys("ctrl y")?))),
-        "全选" | "selectall" => return Some(Act(Action::Keys(keys("ctrl a")?))),
-        "复制" | "copy" => return Some(Act(Action::Keys(keys("ctrl c")?))),
-        "保存" | "save" => return Some(Act(Action::Keys(keys("ctrl s")?))),
         _ => (),
     }
     let tail = |s: &str, prefixes: &[&str]| -> Option<String> {
@@ -240,7 +273,103 @@ fn single(raw: &str) -> Option<Intent> {
     if let Some(s) = tail(raw, &["输入", "键入", "type "]) {
         return Some(Act(Action::Type(s)));
     }
-    if let Some(s) = tail(raw, &["填写", "设置", "set ", "fill "]) {
+    if raw.ends_with(['?', '？']) || cmd.ends_with(['吗', '么']) {
+        return None;
+    }
+    let cmd = strip_polite_prefix(cmd);
+    let raw_cmd = strip_polite_prefix(raw);
+    match normalize(cmd).as_str() {
+        "向上滚动" | "向上滚" | "上滚" | "往上滚动" | "往上滚" | "scrollup" => {
+            return Some(Act(Action::Scroll(-3)));
+        }
+        "向下滚动" | "向下滚" | "下滚" | "往下滚动" | "往下滚" | "scrolldown" => {
+            return Some(Act(Action::Scroll(3)));
+        }
+        "向左滚动" | "向左滚" | "左滚" | "往左滚动" | "往左滚" | "scrollleft" => {
+            return Some(Act(Action::Horizontal(-3)));
+        }
+        "向右滚动" | "向右滚" | "右滚" | "往右滚动" | "往右滚" | "scrollright" => {
+            return Some(Act(Action::Horizontal(3)));
+        }
+        "向上翻页" | "上一页" | "pageup" => return Some(Act(Action::Keys(keys("pageup")?))),
+        "向下翻页" | "下一页" | "pagedown" => {
+            return Some(Act(Action::Keys(keys("pagedown")?)));
+        }
+        "回车" | "换行" | "enter" => return Some(Act(Action::Keys(keys("enter")?))),
+        "退格" | "backspace" => return Some(Act(Action::Keys(keys("backspace")?))),
+        "下一项" | "下一个输入框" | "tab" => return Some(Act(Action::Keys(keys("tab")?))),
+        "上一项" | "上一个输入框" | "shifttab" => {
+            return Some(Act(Action::Keys(keys("shift tab")?)));
+        }
+        "撤销" | "undo" => return Some(Act(Action::Keys(keys("ctrl z")?))),
+        "重做" | "redo" => return Some(Act(Action::Keys(keys("ctrl y")?))),
+        "全选" | "selectall" => return Some(Act(Action::Keys(keys("ctrl a")?))),
+        "复制" | "copy" => return Some(Act(Action::Keys(keys("ctrl c")?))),
+        "保存" | "save" => return Some(Act(Action::Keys(keys("ctrl s")?))),
+        _ => (),
+    }
+    for (prefixes, sign, horizontal) in [
+        (
+            &[
+                "向上滚动",
+                "向上滚",
+                "上滚",
+                "往上滚动",
+                "往上滚",
+                "scroll up ",
+            ][..],
+            -1,
+            false,
+        ),
+        (
+            &[
+                "向下滚动",
+                "向下滚",
+                "下滚",
+                "往下滚动",
+                "往下滚",
+                "scroll down ",
+            ][..],
+            1,
+            false,
+        ),
+        (
+            &[
+                "向左滚动",
+                "向左滚",
+                "左滚",
+                "往左滚动",
+                "往左滚",
+                "scroll left ",
+            ][..],
+            -1,
+            true,
+        ),
+        (
+            &[
+                "向右滚动",
+                "向右滚",
+                "右滚",
+                "往右滚动",
+                "往右滚",
+                "scroll right ",
+            ][..],
+            1,
+            true,
+        ),
+    ] {
+        if let Some(rest) = tail(cmd, prefixes)
+            && let Some(lines) = scroll_lines(&rest)
+        {
+            return Some(Act(if horizontal {
+                Action::Horizontal(sign * lines)
+            } else {
+                Action::Scroll(sign * lines)
+            }));
+        }
+    }
+    if let Some(s) = tail(raw_cmd, &["填写", "设置", "set ", "fill "]) {
+        let s = s.trim_end_matches(['。', '！', '!']);
         let (name, value) = s
             .split_once(" 为 ")
             .or_else(|| s.split_once('为'))
@@ -365,6 +494,7 @@ fn single(raw: &str) -> Option<Intent> {
         ("右击", "right_click"),
         ("点击", "click"),
         ("单击", "click"),
+        ("点一下", "click"),
         ("double click ", "double_click"),
         ("right click ", "right_click"),
         ("click ", "click"),
@@ -426,6 +556,40 @@ mod tests {
             Some(Intent::Act(Action::Type("停止。".into())))
         );
         assert_eq!(parse("确认执行"), Some(Intent::Confirm));
+        // Zero-visual-token polite prefixes, scroll counts, page keys, and comma-then batches.
+        assert_eq!(
+            parse("帮我点击保存"),
+            Some(Intent::Act(Action::Click("保存".into())))
+        );
+        assert_eq!(
+            parse("点一下确定"),
+            Some(Intent::Act(Action::Click("确定".into())))
+        );
+        assert_eq!(
+            parse("请勾选网格"),
+            Some(Intent::Act(Action::Check("网格".into(), true)))
+        );
+        assert_eq!(
+            parse("please scroll down 5 lines"),
+            Some(Intent::Act(Action::Scroll(5)))
+        );
+        assert_eq!(
+            parse("麻烦帮我往上滚六行"),
+            Some(Intent::Act(Action::Scroll(-6)))
+        );
+        assert_eq!(parse("下一页"), parse("page down"));
+        assert_eq!(parse("请撤销"), parse("undo"));
+        assert_eq!(
+            parse("set Title to Sky, then check Grid"),
+            Some(Intent::Act(Action::Batch(vec![
+                Action::Fill("Title".into(), "Sky".into()),
+                Action::Check("Grid".into(), true),
+            ])))
+        );
+        // Polite wrappers must never turn into execution confirmations or bypass question guards.
+        assert_eq!(parse("请确认"), None);
+        assert_eq!(parse("帮我点击保存吗"), None);
+        assert_eq!(parse("scroll down 50"), None);
     }
     #[test]
     fn refuse_invalid_and_mixed_actions() {
