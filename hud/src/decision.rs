@@ -472,9 +472,9 @@ async fn model(
     let output = ask(agent, &prompt, None, mode, emit).await?;
     decode(&output)
 }
-const MAX_TRANSIENT_POLL_RETRIES: u32 = 3;
+pub(crate) const MAX_TRANSIENT_POLL_RETRIES: u32 = 3;
 
-fn poll_delay(elapsed: Duration, consecutive_errors: u32) -> Duration {
+pub(crate) fn poll_delay(elapsed: Duration, consecutive_errors: u32) -> Duration {
     if consecutive_errors > 0 {
         let shift = (consecutive_errors - 1).min(2);
         return Duration::from_millis(500 << shift);
@@ -488,7 +488,7 @@ fn poll_delay(elapsed: Duration, consecutive_errors: u32) -> Duration {
     }
 }
 
-fn is_transient_poll_error(err: &dcc_skydive::cuemesh::Error) -> bool {
+pub(crate) fn is_transient_poll_error(err: &dcc_skydive::cuemesh::Error) -> bool {
     matches!(err, dcc_skydive::cuemesh::Error::Request { .. })
 }
 

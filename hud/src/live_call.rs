@@ -259,7 +259,9 @@ impl Conversation {
         ensure!(run["session_id"] == session, "新任务的会话不匹配");
         emit(json!({"op":"status","message":format!("CueMesh · {id}")}));
         let began = Instant::now();
+        let mut consecutive_errors = 0u32;
         loop {
+            let wait = crate::decision::poll_delay(began.elapsed(), consecutive_errors);
             tokio::select! {
                 biased;
                 _=mode.changed()=>{
@@ -268,10 +270,25 @@ impl Conversation {
                     return Ok(())
                 }
                 outcome=async {
-                    sleep(Duration::from_millis(550)).await;
+                    sleep(wait).await;
                     client.get::<Value>(&format!("/api/v1/runs/{id}")).await
                 }=>{
-                    let state=outcome?;
+                    let state = match outcome {
+                        Ok(value) => {
+                            consecutive_errors = 0;
+                            value
+                        }
+                        Err(err)
+                            if crate::decision::is_transient_poll_error(&err)
+                                && consecutive_errors < crate::decision::MAX_TRANSIENT_POLL_RETRIES
+                                && began.elapsed() < Duration::from_secs(900) =>
+                        {
+                            consecutive_errors += 1;
+                            crate::timing::mark("text_poll_transient_retry");
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
                     ensure!(state["id"]==id && state["session_id"]==session,"任务身份不一致，已停止接收");
                     match state["status"].as_str(){
                         Some("completed")=>{
@@ -696,6 +713,43 @@ fn check_live_options(run: &Value, choice: &crate::host::Choice) -> Result<()> {
     }
     Ok(())
 }
+fn sse_reconnect_delay(failures: u32) -> Option<Duration> {
+    match failures {
+        1 => Some(Duration::from_millis(250)),
+        2 => Some(Duration::from_millis(500)),
+        3 => Some(Duration::from_millis(1000)),
+        4 => Some(Duration::from_millis(1500)),
+        5 => Some(Duration::from_millis(2000)),
+        6 => Some(Duration::from_millis(2500)),
+        _ => None,
+    }
+}
+
+fn is_permanent_sse_status(detail: &str) -> bool {
+    ["401", "403", "404", "410"]
+        .iter()
+        .any(|s| detail.contains(&format!("status {s}")))
+}
+
+async fn get_run_with_retry(client: &Client, run_id: &str) -> Result<Value> {
+    let path = format!("/api/v1/runs/{run_id}");
+    let mut attempt = 0u32;
+    loop {
+        match client.get::<Value>(&path).await {
+            Ok(value) => return Ok(value),
+            Err(err)
+                if crate::decision::is_transient_poll_error(&err)
+                    && attempt < crate::decision::MAX_TRANSIENT_POLL_RETRIES =>
+            {
+                attempt += 1;
+                crate::timing::mark("live_run_fetch_retry");
+                sleep(Duration::from_millis(250 << (attempt - 1))).await;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 pub(super) async fn follow(
     client: Client,
     id: String,
@@ -707,21 +761,20 @@ pub(super) async fn follow(
     let mut seen = std::collections::HashSet::new();
     let mut stop_id = None;
     let mut cursor = 0;
-    let mut failures = 0;
+    let mut failures = 0u32;
     loop {
         let mut response = match client.live_events(&id, cursor).await {
             Ok(value) => value,
-            Err(e) if failures >= 3 => return Err(e.into()),
             Err(e) => {
-                let text = e.to_string();
-                if ["401", "403", "404", "410"]
-                    .iter()
-                    .any(|s| text.contains(&format!("status {s}")))
-                {
+                if is_permanent_sse_status(&e.to_string()) {
                     return Err(e.into());
                 }
                 failures += 1;
-                sleep(Duration::from_millis(200 * failures)).await;
+                let Some(delay) = sse_reconnect_delay(failures) else {
+                    return Err(e.into());
+                };
+                crate::timing::mark("live_sse_reconnect");
+                sleep(delay).await;
                 continue;
             }
         };
@@ -798,7 +851,7 @@ pub(super) async fn follow(
                                 bytes.clear();
                                 continue;
                             }
-                            let run: Value = client.get(&format!("/api/v1/runs/{run_id}")).await?;
+                            let run: Value = get_run_with_retry(&client, &run_id).await?;
                             ensure!(
                                 valid_live_run(&run, &session, &id, &run_id, &choice.agent),
                                 "实时任务归属异常，未执行"
@@ -824,8 +877,11 @@ pub(super) async fn follow(
             }
         }
         failures += 1;
-        ensure!(failures < 4, "通话事件已断开");
-        sleep(Duration::from_millis(200)).await;
+        let Some(delay) = sse_reconnect_delay(failures) else {
+            bail!("通话事件已断开");
+        };
+        crate::timing::mark("live_sse_reconnect");
+        sleep(delay).await;
     }
 }
 
@@ -1061,5 +1117,19 @@ mod tests {
         assert!(parse_frame(frame, &mut n).unwrap().is_some());
         assert!(parse_frame(frame, &mut n).unwrap().is_none());
         assert!(parse_frame("id: 3\nevent: live.reply.done\ndata: {}", &mut n).is_err());
+    }
+    #[test]
+    fn weak_network_sse_backoff_covers_transient_blips_and_rejects_terminal_statuses() {
+        let delays: Vec<u128> = (1..=6)
+            .map(|n| sse_reconnect_delay(n).unwrap().as_millis())
+            .collect();
+        assert_eq!(delays, vec![250, 500, 1000, 1500, 2000, 2500]);
+        assert!(sse_reconnect_delay(0).is_none());
+        assert!(sse_reconnect_delay(7).is_none());
+        assert!(is_permanent_sse_status("HTTP status 401 Unauthorized"));
+        assert!(is_permanent_sse_status("HTTP status 404 Not Found"));
+        assert!(is_permanent_sse_status("HTTP status 410 Gone"));
+        assert!(!is_permanent_sse_status("HTTP status 502 Bad Gateway"));
+        assert!(!is_permanent_sse_status("connection reset by peer"));
     }
 }
