@@ -55,7 +55,7 @@ use tao::{
     platform::windows::{IconExtWindows, WindowBuilderExtWindows},
     window::Icon,
 };
-use wry::{WebView, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
 #[cfg(target_os = "linux")]
 use {tao::platform::unix::WindowExtUnix, wry::WebViewBuilderExtUnix};
 
@@ -145,6 +145,9 @@ enum Command {
     Output {
         muted: bool,
     },
+    TtsState {
+        speaking: bool,
+    },
 }
 #[derive(Copy, Clone)]
 enum Lane {
@@ -166,6 +169,7 @@ struct App {
     proxy: EventLoopProxy<EventMsg>,
     hud: WebView,
     overlay: WebView,
+    _web_context: WebContext,
     panel: Window,
     guide: Window,
     prior: Option<(u32, u64)>,
@@ -180,6 +184,9 @@ struct App {
     computer_updates: Option<computer::Updates>,
     work_area: Option<panel_position::Rect>,
     yielded: bool,
+    hud_rect: Option<[i32; 4]>,
+    hud_active: bool,
+    guide_yielded: bool,
     preview: Option<computer::Preview>,
     visual_goal: Option<String>,
     live_goal: String,
@@ -187,6 +194,7 @@ struct App {
     start_listening: bool,
     hidden_for_input: bool,
     output_muted: Arc<std::sync::atomic::AtomicBool>,
+    tts_speaking: Arc<std::sync::atomic::AtomicBool>,
     target: Option<Target>,
     session: Option<session::Session>,
     voice: Option<Voice>,
@@ -230,6 +238,9 @@ impl App {
         if !self.panel.is_visible() {
             self.panel.set_visible(true);
         }
+        if !self.yielded {
+            platform::ensure_topmost(&self.panel);
+        }
         if !self.panel.is_focused() {
             self.panel.set_focus();
         }
@@ -259,6 +270,10 @@ impl App {
     }
     fn clear(&mut self) {
         self.hide = None;
+        self.hud_active = false;
+        self.hud_rect = None;
+        self.guide_yielded = false;
+        let _ = self.overlay.evaluate_script("jarvis({clear:true})");
         platform::overlay(&self.guide, None);
     }
     fn stop_voice(&mut self, mode: Mode) {
@@ -379,9 +394,11 @@ impl App {
         if !keep_input {
             self.visual_goal = None;
         }
-        if self.computer_updates.is_some() {
+        if self.computer_updates.is_some() || self.yielded {
             platform::yield_pointer(&self.panel, false);
+            self.yielded = false;
         }
+        self.guide_yielded = false;
         self.computer_updates = None;
         self.live_goal.clear();
         self.live_utterance = None;
@@ -497,6 +514,7 @@ impl App {
             input,
             self.callback(Lane::Voice(self.voice_epoch)),
             self.output_muted.clone(),
+            self.tts_speaking.clone(),
             original_audio,
         ));
         self.show(json!({"op":"starting","kind":kind}));
@@ -796,9 +814,11 @@ impl App {
         self.planning = None;
         self.visual_goal = None;
         self.busy = false;
-        if self.computer_updates.is_some() {
+        if self.computer_updates.is_some() || self.yielded {
             platform::yield_pointer(&self.panel, false);
+            self.yielded = false;
         }
+        self.guide_yielded = false;
         self.computer_updates = None;
         self.executing = false;
         match result {
@@ -820,6 +840,26 @@ impl App {
                 } else {
                     "screen_needs_review"
                 });
+                if self.hud_active {
+                    let done_payload = json!({
+                        "phase": if outcome.observed { "done" } else { "error" },
+                        "note": outcome.message,
+                        "stepStatus": if outcome.observed { "done" } else { "error" },
+                    });
+                    let _ = self
+                        .overlay
+                        .evaluate_script(&format!("jarvis({done_payload})"));
+                    if let Some(rect) = self.hud_rect {
+                        platform::overlay(&self.guide, Some(rect));
+                    }
+                    self.hud_active = false;
+                    self.hide = Some(
+                        Instant::now() + Duration::from_secs(if outcome.observed { 4 } else { 5 }),
+                    );
+                }
+                if !self.hidden_for_input {
+                    platform::ensure_topmost(&self.panel);
+                }
                 self.show(json!({"op":"result","message":outcome.message,"visual":true,"actions":outcome.actions,"warning":!outcome.observed}));
                 if let Some(binding) = self.only
                     && self.voice_kind == "rtc"
@@ -892,18 +932,38 @@ impl App {
                 self.scope = None;
                 self.bound = false;
                 self.target = None;
-                self.clear();
                 match other {
                     Ok(decision::Decision::Reply(message)) => {
+                        self.clear();
+                        if !self.hidden_for_input {
+                            platform::ensure_topmost(&self.panel);
+                        }
                         self.show(json!({"op":"result","message":message,"unbound":true}))
                     }
                     Err(e) => {
                         timing::mark("plan_failed");
+                        let err_text = e.to_string();
                         diag::record(
                             "plan.failed",
-                            json!({"error": diag::preview(&e.to_string(), 160)}),
+                            json!({"error": diag::preview(&err_text, 160)}),
                         );
-                        self.show(json!({"op":"plan_failed","message":e.to_string()}))
+                        if self.hud_active
+                            && let Some(rect) = self.hud_rect
+                        {
+                            let err_payload = json!({"phase":"error","error":err_text});
+                            let _ = self
+                                .overlay
+                                .evaluate_script(&format!("jarvis({err_payload})"));
+                            platform::overlay(&self.guide, Some(rect));
+                            self.hud_active = false;
+                            self.hide = Some(Instant::now() + Duration::from_secs(5));
+                        } else {
+                            self.clear();
+                        }
+                        if !self.hidden_for_input {
+                            platform::ensure_topmost(&self.panel);
+                        }
+                        self.show(json!({"op":"plan_failed","message":err_text}))
                     }
                     _ => unreachable!(),
                 }
@@ -1031,6 +1091,7 @@ impl App {
             },
             Command::Ready => {
                 timing::mark("ready");
+                platform::ensure_topmost(&self.panel);
                 let input_info = if self.files.is_empty() {
                     audio_io::input_details()
                 } else {
@@ -1242,11 +1303,18 @@ impl App {
                     self.show(json!({"op":"rtc_output","id":self.voice_epoch,"silent":muted}));
                 }
             }
+            Command::TtsState { speaking } => {
+                self.tts_speaking
+                    .store(speaking, std::sync::atomic::Ordering::Release);
+            }
             Command::Interrupt => {
                 if self.voice_kind == "rtc"
                     && let Some(v) = &self.voice
                 {
                     v.signal(Mode::Quiet)
+                }
+                if matches!(self.voice_kind, "mic" | "ptt") {
+                    self.show(json!({"op":"tts_barge_in"}));
                 }
                 if self.voice_kind == "sample" {
                     self.stop_voice(Mode::Hangup)
@@ -1282,21 +1350,71 @@ impl App {
             _ => (),
         }
         match op {
+            "computer_hud" => {
+                if let Ok(rect) = serde_json::from_value::<[i32; 4]>(value["rect"].clone()) {
+                    self.hud_rect = Some(rect);
+                }
+                self.hud_active = true;
+                self.hide = None;
+                let _ = self.overlay.evaluate_script(&format!("jarvis({value})"));
+                if !self.guide_yielded
+                    && let Some(rect) = self.hud_rect
+                {
+                    platform::overlay(&self.guide, Some(rect));
+                    if !self.yielded && !self.hidden_for_input {
+                        platform::ensure_topmost(&self.panel);
+                    }
+                }
+                return Ok(());
+            }
             "computer_yield" => {
+                let active = value["active"] == true;
                 if let Some(updates) = &self.computer_updates {
                     if let Ok(rect) = serde_json::from_value::<[i32; 4]>(value["rect"].clone())
                         && let Some(live_area) = panel_position::Rect::from_rect(rect)
                     {
                         self.work_area = Some(live_area);
                     }
-                    let yield_now = value["active"] == true
-                        && panel_position::needs_yield(&self.panel, self.work_area);
+                    if active {
+                        if self.hud_active && !self.guide_yielded {
+                            platform::overlay(&self.guide, None);
+                            self.guide_yielded = true;
+                        }
+                    } else if self.guide_yielded {
+                        self.guide_yielded = false;
+                        if self.hud_active
+                            && let Some(rect) = self.hud_rect
+                        {
+                            platform::overlay(&self.guide, Some(rect));
+                        }
+                    }
+                    let yield_now =
+                        active && panel_position::needs_yield(&self.panel, self.work_area);
                     if yield_now || yield_now != self.yielded {
                         platform::yield_pointer(&self.panel, yield_now);
                         self.yielded = yield_now;
                     }
+                    if !active && !self.yielded && !self.hidden_for_input {
+                        platform::ensure_topmost(&self.panel);
+                    }
                     if let Some(seq) = value["seq"].as_u64() {
                         updates.acknowledge_yield(seq);
+                    }
+                } else if !active {
+                    if self.yielded {
+                        platform::yield_pointer(&self.panel, false);
+                        self.yielded = false;
+                    }
+                    if self.guide_yielded {
+                        self.guide_yielded = false;
+                        if self.hud_active
+                            && let Some(rect) = self.hud_rect
+                        {
+                            platform::overlay(&self.guide, Some(rect));
+                            if !self.hidden_for_input {
+                                platform::ensure_topmost(&self.panel);
+                            }
+                        }
                     }
                 }
                 return Ok(());
@@ -1310,9 +1428,17 @@ impl App {
                     serde_json::from_value::<cua::WindowBounds>(value["bounds"].clone())
                         .ok()
                         .and_then(|bounds| panel_position::avoid(&self.panel, &bounds));
+                if !self.yielded && !self.hidden_for_input {
+                    platform::ensure_topmost(&self.panel);
+                }
                 if let (Some(pid), Some(window)) = (value["pid"].as_u64(), value["window"].as_u64())
                 {
                     self.prior = Some((pid as u32, window))
+                }
+            }
+            "computer_status" | "listening" => {
+                if !self.yielded && !self.hidden_for_input {
+                    platform::ensure_topmost(&self.panel);
                 }
             }
             "live"
@@ -1571,6 +1697,20 @@ impl App {
     }
 }
 
+fn webview_data_dir() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("DCC_BUDDY_WEBVIEW_DIR") {
+        let dir = PathBuf::from(custom);
+        if !dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&dir);
+            return Some(dir);
+        }
+    }
+    let settings = hotkeys::settings_dir().ok()?;
+    let dir = settings.parent()?.join("WebView2");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
 fn place_on_screen(panel: &Window, initial: bool) {
     if let Some(m) = panel.current_monitor().or_else(|| panel.primary_monitor()) {
         let pos = m.position();
@@ -1763,7 +1903,8 @@ fn main() -> Result<()> {
             "__ICON__",
             &STANDARD.encode(include_bytes!("../assets/app-64.png")),
         );
-    let hud = WebViewBuilder::new()
+    let mut web_context = WebContext::new(webview_data_dir());
+    let hud = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_html(html)
         .with_transparent(true)
         .with_devtools(false)
@@ -1780,7 +1921,7 @@ fn main() -> Result<()> {
     let hud = hud.build(&panel)?;
     #[cfg(target_os = "linux")]
     let hud = hud.build_gtk(panel.default_vbox().context("缺少 GTK 窗口容器")?)?;
-    let overlay = WebViewBuilder::new()
+    let overlay = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_html(include_str!("../assets/overlay.html").replace("__TOKENS__", TOKENS))
         .with_transparent(true)
         .with_devtools(false);
@@ -1798,6 +1939,7 @@ fn main() -> Result<()> {
         proxy,
         hud,
         overlay,
+        _web_context: web_context,
         panel,
         guide,
         queued: None,
@@ -1812,12 +1954,16 @@ fn main() -> Result<()> {
         computer_updates: None,
         work_area: None,
         yielded: false,
+        hud_rect: None,
+        hud_active: false,
+        guide_yielded: false,
         preview: None,
         visual_goal: None,
         live_goal: String::new(),
         start_listening,
         hidden_for_input: false,
         output_muted: Default::default(),
+        tts_speaking: Default::default(),
         consent: consent::Gate::new(host::local_only()),
         target: None,
         session: None,

@@ -2,19 +2,212 @@
 <html data-dcc-theme="dark"><meta charset="utf-8"><style>
 __TOKENS__
 *{box-sizing:border-box;pointer-events:none}
-body{margin:0;height:100vh;display:grid;grid-template:repeat(9,1fr)/repeat(9,1fr);border:3px solid var(--dcc-action);border-radius:8px;background:rgba(22,185,230,.07);overflow:hidden}
-body.grid{border:none;border-radius:0}
-div{border:1px solid #57d4f38a;display:grid;place-items:center}
-b{font:600 13px "Segoe UI";background:var(--dcc-canvas);color:var(--dcc-text);border-radius:4px;padding:1px 6px}
+body{margin:0;height:100vh;width:100vw;position:relative;overflow:hidden;font:12px/1.45 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;color:#eef6ff;background:transparent}
+body.box{border:3px solid var(--dcc-action);border-radius:8px;background:rgba(22,185,230,.07)}
+body.grid{display:grid;grid-template:repeat(9,1fr)/repeat(9,1fr);border:none;border-radius:0;background:rgba(22,185,230,.05)}
+body.grid .cell{border:1px solid #57d4f38a;display:grid;place-items:center}
+body.grid .cell b{font:600 13px "Segoe UI";background:var(--dcc-canvas);color:var(--dcc-text);border-radius:4px;padding:1px 6px}
+
+#hudFrame{position:fixed;inset:0;border-radius:10px;border:2px solid rgba(56,214,255,.72);box-shadow:inset 0 0 22px rgba(34,197,255,.16);transition:border-color .22s ease,box-shadow .22s ease}
+body[data-phase=thinking] #hudFrame{border-color:rgba(99,152,255,.62);box-shadow:inset 0 0 18px rgba(99,152,255,.14);animation:framePulse 2.2s ease-in-out infinite}
+body[data-phase=done] #hudFrame{border-color:rgba(52,211,153,.88);box-shadow:inset 0 0 24px rgba(52,211,153,.22)}
+body[data-phase=error] #hudFrame{border-color:rgba(248,113,113,.9);box-shadow:inset 0 0 24px rgba(248,113,113,.2)}
+
+#canvas{position:fixed;inset:0;width:100%;height:100%;overflow:visible}
+.trail-glow{fill:none;stroke:rgba(56,214,255,.28);stroke-width:6;stroke-linecap:round}
+.trail-line{fill:none;stroke:#38d6ff;stroke-width:2.2;stroke-linecap:round;stroke-dasharray:7 5;animation:dashFlow .9s linear infinite}
+.trail-faded{fill:none;stroke:rgba(56,214,255,.32);stroke-width:1.6;stroke-linecap:round;stroke-dasharray:4 4}
+.reticle-outer{fill:rgba(56,214,255,.14);stroke:#38d6ff;stroke-width:2;transform-box:fill-box;transform-origin:center;animation:ringPulse 1.1s ease-out infinite}
+.reticle-core{fill:#7be8ff;stroke:#07131d;stroke-width:1.5}
+.point-tag{position:fixed;transform:translate(-50%,-135%);padding:3px 9px;border-radius:999px;background:rgba(9,16,26,.88);border:1px solid rgba(56,214,255,.58);color:#d7f6ff;font-size:11px;font-weight:600;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 4px 14px rgba(0,0,0,.38)}
+
+#keyBadge{position:fixed;top:16px;left:50%;transform:translateX(-50%);padding:6px 14px;border-radius:999px;background:rgba(10,16,26,.88);border:1px solid rgba(94,218,255,.6);color:#e6f8ff;font-size:12px;font-weight:600;letter-spacing:.2px;box-shadow:0 6px 20px rgba(0,0,0,.4);display:flex;align-items:center;gap:8px;white-space:nowrap}
+#keyBadge kbd{padding:1px 7px;border-radius:6px;background:rgba(56,214,255,.2);border:1px solid rgba(56,214,255,.55);font:600 12px Consolas,monospace;color:#9ef0ff}
+
+#notes{position:fixed;top:14px;right:14px;width:276px;max-width:calc(100vw - 28px);padding:10px 12px;border-radius:14px;background:rgba(11,15,24,.84);border:1px solid rgba(99,190,255,.32);box-shadow:0 10px 28px rgba(0,0,0,.44);backdrop-filter:blur(10px);display:flex;flex-direction:column;gap:6px}
+#notesHead{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600}
+#statusDot{width:8px;height:8px;border-radius:50%;background:#38d6ff;box-shadow:0 0 10px #38d6ff;flex:none;animation:dotPulse 1.4s ease-in-out infinite}
+body[data-phase=thinking] #statusDot{background:#7ea6ff;box-shadow:0 0 10px #7ea6ff}
+body[data-phase=done] #statusDot{background:#34d399;box-shadow:0 0 10px #34d399;animation:none}
+body[data-phase=error] #statusDot{background:#f87171;box-shadow:0 0 10px #f87171;animation:none}
+#notesTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#eaf6ff}
+#notesGoal{font-size:11px;color:#9cb8d4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;padding-bottom:4px;border-bottom:1px solid rgba(255,255,255,.09)}
+#notesList{display:flex;flex-direction:column;gap:4px;max-height:164px;overflow:hidden}
+.step-row{display:flex;align-items:flex-start;gap:6px;font-size:11px;line-height:1.38;color:#c9d8e8}
+.step-row.done{color:#86e5bd}
+.step-row.active{color:#eef9ff;font-weight:600}
+.step-row.error{color:#fca5a5;font-weight:600}
+.step-mark{width:13px;flex:none;text-align:center}
+.step-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.step-pill{flex:none;font:10px/1.3 Consolas,monospace;padding:1px 5px;border-radius:4px;background:rgba(56,214,255,.16);color:#9beeff}
+
+@keyframes dashFlow{to{stroke-dashoffset:-24}}
+@keyframes ringPulse{0%{transform:scale(.85);opacity:.95}70%{transform:scale(1.45);opacity:.15}100%{transform:scale(1.45);opacity:0}}
+@keyframes framePulse{0%,100%{opacity:.65}50%{opacity:1}}
+@keyframes dotPulse{0%,100%{opacity:.55;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
 </style><body><script>
+let state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null}
+
 function hint(grid){
+  document.body.dataset.phase=''
+  document.body.className=grid?'grid':'box'
   document.body.replaceChildren()
-  document.body.classList.toggle("grid",grid)
   if(grid)for(let i=1;i<=81;i++){
-    const cell=document.createElement("div"),number=document.createElement("b")
-    number.textContent=i
-    cell.append(number)
-    document.body.append(cell)
+    const cell=document.createElement('div'),number=document.createElement('b')
+    cell.className='cell';number.textContent=i;cell.append(number);document.body.append(cell)
   }
+}
+
+function esc(s){return String(s??'')}
+
+function jarvis(e){
+  if(!e||e.clear){
+    state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null}
+    document.body.className=''
+    document.body.dataset.phase=''
+    document.body.replaceChildren()
+    return
+  }
+  if(e.reset){state={goal:e.goal||'',app:e.app||'',phase:e.phase||'thinking',steps:[],prevPt:null,lastTrail:null}}
+  if(e.goal)state.goal=e.goal
+  if(e.app)state.app=e.app
+  if(e.phase)state.phase=e.phase
+
+  if(e.note){
+    const existing=state.steps.find(s=>s.id===e.step&&e.step>0)
+    if(existing){
+      existing.text=e.note;existing.status=e.stepStatus||existing.status;if(e.badge)existing.badge=e.badge
+    }else{
+      for(const s of state.steps)if(s.status==='active')s.status='done'
+      state.steps.push({id:e.step||0,text:e.note,status:e.stepStatus||'active',badge:e.badge||''})
+      if(state.steps.length>7)state.steps=state.steps.slice(-7)
+    }
+  }else if(e.phase==='step_done'||e.phase==='done'){
+    for(const s of state.steps)if(s.status==='active')s.status='done'
+  }else if(e.phase==='error'){
+    for(const s of state.steps)if(s.status==='active')s.status='error'
+    if(e.error){
+      state.steps.push({id:0,text:e.error,status:'error',badge:'暂停'})
+      if(state.steps.length>7)state.steps=state.steps.slice(-7)
+    }
+  }
+
+  document.body.className=''
+  document.body.dataset.phase=state.phase
+  document.body.replaceChildren()
+
+  const frame=document.createElement('div')
+  frame.id='hudFrame'
+  document.body.append(frame)
+
+  // Draw mouse trajectory / target click reticle / drag vector in normalized 0..1000 space
+  const pt=Array.isArray(e.point)&&e.point.length===2?e.point:null
+  const from=Array.isArray(e.from)&&e.from.length===2?e.from:null
+  const to=Array.isArray(e.to)&&e.to.length===2?e.to:null
+  let target=to||pt
+  let origin=from||state.prevPt
+  let trailBadge=e.badge||''
+  let trailNote=e.note||''
+  if(target){
+    state.lastTrail={origin,target,badge:trailBadge,note:trailNote}
+    state.prevPt=target
+  }else if(state.phase==='step_done'&&state.lastTrail){
+    origin=state.lastTrail.origin
+    target=state.lastTrail.target
+    trailBadge=state.lastTrail.badge
+    trailNote=state.lastTrail.note
+  }else if(state.phase==='thinking'||state.phase==='done'||state.phase==='error'){
+    state.lastTrail=null
+  }
+  if(target){
+    const svgNS='http://www.w3.org/2000/svg'
+    const svg=document.createElementNS(svgNS,'svg')
+    svg.id='canvas'
+    svg.setAttribute('viewBox','0 0 1000 1000')
+    svg.setAttribute('preserveAspectRatio','none')
+    if(origin&&(Math.hypot(target[0]-origin[0],target[1]-origin[1])>8)){
+      const mx=(origin[0]+target[0])/2
+      const my=(origin[1]+target[1])/2-Math.min(90,Math.hypot(target[0]-origin[0],target[1]-origin[1])*0.22)
+      const d=`M ${origin[0]} ${origin[1]} Q ${mx.toFixed(1)} ${Math.max(10,my).toFixed(1)} ${target[0]} ${target[1]}`
+      const glow=document.createElementNS(svgNS,'path')
+      glow.setAttribute('d',d);glow.setAttribute('class','trail-glow')
+      const line=document.createElementNS(svgNS,'path')
+      line.setAttribute('d',d);line.setAttribute('class',state.phase==='step_done'?'trail-faded':'trail-line')
+      svg.append(glow,line)
+    }
+    const ring=document.createElementNS(svgNS,'circle')
+    ring.setAttribute('cx',String(target[0]));ring.setAttribute('cy',String(target[1]));ring.setAttribute('r','18')
+    ring.setAttribute('class','reticle-outer')
+    const core=document.createElementNS(svgNS,'circle')
+    core.setAttribute('cx',String(target[0]));core.setAttribute('cy',String(target[1]));core.setAttribute('r','5')
+    core.setAttribute('class','reticle-core')
+    svg.append(ring,core)
+    document.body.append(svg)
+
+    if(trailBadge||trailNote){
+      const tag=document.createElement('div')
+      tag.className='point-tag'
+      tag.style.left=Math.max(8,Math.min(92,target[0]/10))+'%'
+      tag.style.top=Math.max(10,Math.min(94,target[1]/10))+'%'
+      tag.textContent=(state.phase==='step_done'?'✓ ':'')+(trailBadge?trailBadge+' · ':'')+trailNote
+      document.body.append(tag)
+    }
+  }
+
+  if(e.key){
+    const kb=document.createElement('div')
+    kb.id='keyBadge'
+    const k=document.createElement('kbd')
+    k.textContent=esc(e.key)
+    const span=document.createElement('span')
+    span.textContent=esc(e.note||'执行按键')
+    kb.append(k,span)
+    document.body.append(kb)
+  }
+
+  // Skydive-style live task notes card
+  const notes=document.createElement('aside')
+  notes.id='notes'
+  const head=document.createElement('div')
+  head.id='notesHead'
+  const dot=document.createElement('i')
+  dot.id='statusDot'
+  const title=document.createElement('span')
+  title.id='notesTitle'
+  const phaseLabel={thinking:'分析中',preview:'准备操控',acting:'正在操控',step_done:'已执行一步',done:'已完成',error:'已暂停'}[state.phase]||'运行中'
+  title.textContent=phaseLabel+(state.app?' · '+state.app:'')
+  head.append(dot,title)
+  notes.append(head)
+
+  if(state.goal){
+    const goalEl=document.createElement('div')
+    goalEl.id='notesGoal'
+    goalEl.textContent='笔记 · '+esc(state.goal)
+    notes.append(goalEl)
+  }
+
+  const list=document.createElement('div')
+  list.id='notesList'
+  const rows=state.steps.length?state.steps.slice(-6):[{text:'正在分析当前窗口画面…',status:'active',badge:''}]
+  for(const row of rows){
+    const item=document.createElement('div')
+    item.className='step-row '+row.status
+    const mark=document.createElement('span')
+    mark.className='step-mark'
+    mark.textContent=row.status==='done'?'✓':row.status==='error'?'✕':'▸'
+    const txt=document.createElement('span')
+    txt.className='step-text'
+    txt.textContent=esc(row.text)
+    item.append(mark,txt)
+    if(row.badge){
+      const pill=document.createElement('span')
+      pill.className='step-pill'
+      pill.textContent=esc(row.badge)
+      item.append(pill)
+    }
+    list.append(item)
+  }
+  notes.append(list)
+  document.body.append(notes)
 }
 </script></body></html>

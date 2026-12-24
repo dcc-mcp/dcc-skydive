@@ -233,16 +233,19 @@ impl Capture {
         } else {
             DownmixMode::StereoAverage.as_u8()
         }));
-        let mut stream_config = conf.config();
         #[cfg(windows)]
-        {
+        let stream_config = {
+            let mut cfg = conf.config();
             // WASAPI shared-mode default buffer_duration=0 allocates a minimal
             // 10-20 ms ring buffer, which overflows under bursty RDP "Remote Audio"
             // redirection. Request a 100 ms capture ring buffer (small bursts,
             // zero RDP overflow) and fall back to Default if the driver rejects Fixed.
-            stream_config.buffer_size =
-                cpal::BufferSize::Fixed((stream_config.sample_rate.0 / 10).max(FRAME as u32 * 4));
-        }
+            cfg.buffer_size =
+                cpal::BufferSize::Fixed((cfg.sample_rate.0 / 10).max(FRAME as u32 * 4));
+            cfg
+        };
+        #[cfg(not(windows))]
+        let stream_config = conf.config();
         let build = |cfg: StreamConfig| match conf.sample_format() {
             SampleFormat::F32 => {
                 record::<f32>(&dev, cfg, tx.clone(), failed.clone(), downmix.clone())

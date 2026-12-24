@@ -68,6 +68,7 @@ impl Voice {
         source: Source,
         emit: Emit,
         output: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tts_speaking: std::sync::Arc<std::sync::atomic::AtomicBool>,
         send_audio: bool,
     ) -> Self {
         let (tx, rx) = watch::channel(Mode::Listen);
@@ -76,8 +77,12 @@ impl Voice {
         tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
                 let res = match source {
-                    Source::Local(device) => local(device, false, send_audio, rx, &emit).await,
-                    Source::Push(device) => local(device, true, send_audio, rx, &emit).await,
+                    Source::Local(device) => {
+                        local(device, false, send_audio, tts_speaking, rx, &emit).await
+                    }
+                    Source::Push(device) => {
+                        local(device, true, send_audio, tts_speaking, rx, &emit).await
+                    }
                     Source::File(path) => file(path, send_audio, rx, &emit).await,
                     Source::Playback(path) => sample(path, rx, &emit, output).await,
                     Source::Live(c, pid, device) => c.live(pid, device, rx, &emit, output).await,
@@ -263,6 +268,7 @@ async fn local(
     device: String,
     hold: bool,
     send_audio: bool,
+    tts_speaking: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut mode: watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<()> {
@@ -280,6 +286,10 @@ async fn local(
     let mut clip = Vec::new();
     let began = Instant::now();
     let mut level_at = Instant::now();
+    let mut was_tts = false;
+    let mut tts_tail_until: Option<Instant> = None;
+    let mut barge_frames: u8 = 0;
+    const TTS_BARGE_IN_RMS: f32 = 0.075;
     loop {
         tokio::select! {
             biased;
@@ -323,8 +333,40 @@ async fn local(
                     emit(json!({"op":"listening","rtc":false}));
                     first=false;
                 }
+                let frame_rms = rms(&pcm);
+                let speaking_now = tts_speaking.load(Ordering::Acquire);
+                if speaking_now {
+                    was_tts = true;
+                    tts_tail_until = None;
+                } else if was_tts {
+                    was_tts = false;
+                    tts_tail_until = Some(Instant::now() + Duration::from_millis(350));
+                }
+                let echo_guarded = speaking_now
+                    || tts_tail_until.is_some_and(|until| Instant::now() < until);
+                if echo_guarded && !hold {
+                    if frame_rms >= TTS_BARGE_IN_RMS {
+                        barge_frames = barge_frames.saturating_add(1);
+                    } else {
+                        barge_frames = 0;
+                    }
+                    if barge_frames >= 2 {
+                        // Sustained close-talk voice breaks through local TTS immediately.
+                        tts_speaking.store(false, Ordering::Release);
+                        was_tts = false;
+                        tts_tail_until = None;
+                        barge_frames = 0;
+                        emit(json!({"op":"tts_barge_in"}));
+                    } else {
+                        recognizer.reset();
+                        clip.clear();
+                        continue;
+                    }
+                } else {
+                    barge_frames = 0;
+                }
                 if level_at.elapsed()>=Duration::from_millis(30){
-                    emit(json!({"op":"level","value":rms(&pcm)}));level_at=Instant::now();
+                    emit(json!({"op":"level","value":frame_rms}));level_at=Instant::now();
                 }
                 if send_audio{
                     ensure!(clip.len()<RATE as usize*30,"原声指令太长，未发送");

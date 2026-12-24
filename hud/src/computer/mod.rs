@@ -321,6 +321,56 @@ fn status(emit: &Emit, text: &str) {
     emit(json!({"op":"computer_status","message":text}));
 }
 
+type HudStepMeta = (
+    &'static str,
+    Option<[u16; 2]>,
+    Option<[u16; 2]>,
+    Option<[u16; 2]>,
+    Option<String>,
+);
+
+fn hud_step_meta(step: &Step) -> HudStepMeta {
+    match step {
+        Step::Click { point, modifiers } => (
+            if modifiers.is_empty() {
+                "点击"
+            } else {
+                "组合点击"
+            },
+            Some(*point),
+            None,
+            None,
+            (!modifiers.is_empty()).then(|| modifiers.join("+")),
+        ),
+        Step::DoubleClick { point } => ("双击", Some(*point), None, None, None),
+        Step::RightClick { point } => ("右键", Some(*point), None, None, None),
+        Step::MiddleClick { point } => ("中键", Some(*point), None, None, None),
+        Step::Move { point } => ("移动", Some(*point), None, None, None),
+        Step::Scroll { point, lines, .. } => (
+            if *lines >= 0 { "上滚" } else { "下滚" },
+            Some(*point),
+            None,
+            None,
+            None,
+        ),
+        Step::Drag { from, to, .. } => ("拖动", None, Some(*from), Some(*to), None),
+        Step::Press { keys } => ("按键", None, None, None, Some(keys.clone())),
+        Step::Type { text } => {
+            let short: String = text.chars().take(24).collect();
+            let preview = if text.chars().count() > 24 {
+                format!("{short}…")
+            } else {
+                short
+            };
+            ("输入", None, None, None, Some(preview))
+        }
+        Step::SetField(_) => ("填写字段", None, None, None, None),
+        Step::NumericFields(_) => ("数值参数", None, None, None, None),
+        Step::ExchangePath { .. } => ("路径", None, None, None, None),
+        _ => ("步骤", None, None, None, None),
+    }
+}
+
 struct InputWindow<'a>(&'a Emit);
 impl<'a> InputWindow<'a> {
     /// Demote DCC Buddy's own floating window synchronously before reading a
@@ -557,6 +607,7 @@ impl Turn<'_> {
         let mut consecutive_replies = 0u8;
         let mut prev_was_reply = false;
         let mut last_action: Option<serde_json::Value> = None;
+        let mut hud_started = false;
         let started = Instant::now();
         let limit = if self.exchange.is_some() { 80 } else { 30 };
         for i in 1..=limit {
@@ -590,7 +641,7 @@ impl Turn<'_> {
                 history.push("Switched to the exact, authorized application window or its file dialog. Reinspect.".to_owned());
             }
             let frame = {
-                let _clear = if self.exchange.is_some() {
+                let _clear = if self.exchange.is_some() || (after_input.is_none() && hud_started) {
                     Some(InputWindow::acquire(self.emit, &self.updates, None).await)
                 } else {
                     None
@@ -606,6 +657,24 @@ impl Turn<'_> {
                     None => Frame::read(lease).await?,
                 }
             };
+            if !hud_started {
+                hud_started = true;
+                (self.emit)(json!({
+                    "op": "computer_hud",
+                    "reset": true,
+                    "phase": "thinking",
+                    "app": lease.target.app_name,
+                    "goal": self.goal,
+                    "rect": frame.rect,
+                }));
+            } else {
+                (self.emit)(json!({
+                    "op": "computer_hud",
+                    "phase": "thinking",
+                    "goal": self.goal,
+                    "rect": frame.rect,
+                }));
+            }
             let mut reuse_cached_jpeg = false;
             let was_reply = std::mem::take(&mut prev_was_reply);
             if let Some(old) = previous.take() {
@@ -781,7 +850,21 @@ impl Turn<'_> {
             );
             if let Step::NumericFields(fields) = &next.step {
                 status(self.emit, &next.purpose);
+                (self.emit)(json!({
+                    "op": "computer_hud",
+                    "phase": "acting",
+                    "step": i,
+                    "note": next.purpose,
+                    "badge": "数值参数",
+                    "rect": frame.rect,
+                }));
                 fields.apply(self, lease, &frame, actions, probe).await?;
+                (self.emit)(json!({
+                    "op": "computer_hud",
+                    "phase": "step_done",
+                    "step": i,
+                    "rect": frame.rect,
+                }));
                 history.push(format!(
                     "Step {i}: {}. Verified the complete numeric group: {}.",
                     next.purpose,
@@ -798,10 +881,24 @@ impl Turn<'_> {
                 let mut target = lease.target.clone();
                 target.title = frame.title.clone();
                 status(self.emit, &next.purpose);
+                (self.emit)(json!({
+                    "op": "computer_hud",
+                    "phase": "acting",
+                    "step": i,
+                    "note": next.purpose,
+                    "badge": "填写字段",
+                    "rect": frame.rect,
+                }));
                 match edit.apply(self, target, lease, &frame).await? {
                     field::ResultState::Changed => {
                         *actions += 1;
                         changed = true;
+                        (self.emit)(json!({
+                            "op": "computer_hud",
+                            "phase": "step_done",
+                            "step": i,
+                            "rect": frame.rect,
+                        }));
                         history.push(format!("Step {i}: {}. The field was read back with the requested value. Verify on screen.",next.purpose));
                         previous = Some(frame);
                         last_action = None;
@@ -826,6 +923,24 @@ impl Turn<'_> {
             };
             if unchanged > 0 && last_action.as_ref() == Some(&action) {
                 bail!("界面未变化，已阻止重复输入")
+            }
+            // Show trajectory / reticle / keycap / checklist note briefly on the
+            // click-through overlay BEFORE yielding for dcc-cua physical dispatch.
+            let (badge, point, from, to, key) = hud_step_meta(&next.step);
+            (self.emit)(json!({
+                "op": "computer_hud",
+                "phase": "preview",
+                "step": i,
+                "note": next.purpose,
+                "badge": badge,
+                "point": point,
+                "from": from,
+                "to": to,
+                "key": key,
+                "rect": frame.rect,
+            }));
+            if !timing::enabled() {
+                sleep(Duration::from_millis(220)).await;
             }
             // Reasoning does not grant input. Synchronously demote our own
             // floating HUD before replacing the observation and dispatching so
@@ -907,6 +1022,12 @@ impl Turn<'_> {
                 after_input = Some(Frame::after(lease, receipt, &fresh).await?);
             }
             drop(clear);
+            (self.emit)(json!({
+                "op": "computer_hud",
+                "phase": "step_done",
+                "step": i,
+                "rect": after_input.as_ref().map(|f| f.rect).unwrap_or(fresh.rect),
+            }));
             let recorded = if matches!(next.step, Step::ExchangePath { .. }) {
                 "authorized file location".into()
             } else {

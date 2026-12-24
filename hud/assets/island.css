@@ -34,9 +34,30 @@ small{color:var(--quiet);display:block;font-size:var(--dcc-type-12);line-height:
 .plate,.message,#island{background:color-mix(in srgb,var(--glass) 88%,transparent);border:0;box-shadow:0 2px 7px #00000016}
 #sheet{background:color-mix(in srgb,var(--glass) 95%,transparent)}
 .plate,#messages{width:368px;border-radius:22px;padding:var(--dcc-space-12);animation:reveal var(--dcc-enter) var(--dcc-ease)}
-#pet{height:82px;width:90px;cursor:grab;position:relative;margin:0}
+#pet{height:82px;width:90px;cursor:grab;position:relative;margin:0;transition:transform .25s ease}
 #pet:active{cursor:grabbing}
-#cat{width:100%;height:100%;object-fit:contain;pointer-events:none;filter:drop-shadow(0 1px 1.5px #0002)}
+#cat{width:100%;height:100%;object-fit:contain;pointer-events:none;filter:drop-shadow(0 1px 1.5px #0002);transition:filter .25s ease,transform .25s ease}
+#pet[data-mood=listen] #cat{animation:petListen 2.8s ease-in-out infinite}
+#pet[data-mood=think] #cat{animation:petThink 1.8s ease-in-out infinite}
+#pet[data-mood=act] #cat{animation:petAct 1.3s ease-in-out infinite}
+#pet[data-mood=speak] #cat{animation:petSpeak 1.1s ease-in-out infinite}
+#pet[data-mood=done] #cat{filter:drop-shadow(0 0 8px rgba(52,211,153,.78)) drop-shadow(0 2px 4px #0004)}
+#pet[data-mood=error] #cat{filter:drop-shadow(0 0 8px rgba(248,113,113,.82)) drop-shadow(0 2px 4px #0004)}
+#buddyStatus{display:inline-flex;align-items:center;gap:7px;max-width:296px;padding:4px 12px;border-radius:999px;background:rgba(14,19,29,.88);border:1px solid rgba(112,188,255,.32);box-shadow:0 6px 18px rgba(0,0,0,.35);font-size:12px;line-height:1.35;color:#eaf6ff;animation:reveal var(--dcc-enter) var(--dcc-ease)}
+#buddyStatus .pulse{width:8px;height:8px;border-radius:50%;flex:none;background:#4aa8ff;box-shadow:0 0 10px #4aa8ff;animation:dotBreath 1.5s ease-in-out infinite}
+#buddyText{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#buddyStatus .caret{width:2px;height:12px;border-radius:1px;flex:none;background:#6ee7ff;animation:caretBlink .9s steps(1,end) infinite}
+#buddyStatus[data-mood=think]{border-color:rgba(126,166,255,.46)}
+#buddyStatus[data-mood=think] .pulse{background:#7ea6ff;box-shadow:0 0 10px #7ea6ff}
+#buddyStatus[data-mood=act]{border-color:rgba(56,214,255,.6)}
+#buddyStatus[data-mood=act] .pulse{background:#38d6ff;box-shadow:0 0 12px #38d6ff;animation-duration:1s}
+#buddyStatus[data-mood=speak]{border-color:rgba(69,187,238,.62)}
+#buddyStatus[data-mood=speak] .pulse{background:#45bbee;box-shadow:0 0 12px #45bbee;animation-duration:.85s}
+#buddyStatus[data-mood=done]{border-color:rgba(52,211,153,.55)}
+#buddyStatus[data-mood=done] .pulse{background:#34d399;box-shadow:0 0 10px #34d399;animation:none}
+#buddyStatus[data-mood=done] .caret,#buddyStatus[data-mood=error] .caret{display:none}
+#buddyStatus[data-mood=error]{border-color:rgba(248,113,113,.62);color:#fee2e2}
+#buddyStatus[data-mood=error] .pulse{background:#f87171;box-shadow:0 0 10px #f87171;animation:none}
 #tools{display:flex;align-items:center;gap:2px;justify-content:center;margin-top:-4px}
 #tools button{width:38px;height:38px;color:#f8fafc;position:relative}
 #tools button:hover:enabled,#tools [aria-expanded=true]{background:#76829226}
@@ -59,6 +80,7 @@ small{color:var(--quiet);display:block;font-size:var(--dcc-type-12);line-height:
 #orb i{inset:-20%;background:conic-gradient(from var(--angle),transparent,#e4faff87 14%,transparent 45%,#386ce45e 68%,transparent);filter:blur(2px);mix-blend-mode:screen;opacity:calc(.12 + .75 * var(--energy))}
 #orb:after{box-shadow:inset 0 -1px 1px #ffffff55,inset 1px 1px 2px #244fa130}
 #island[data-state=speak] #orb{--orb-top:#1a56ce;--orb-mid:#45bbee}
+#island[data-state=act] #orb{--orb-top:#0ea5e9;--orb-mid:#38f2ff;animation:think 1.5s ease-in-out infinite}
 #island[data-state=process] #orb{animation:think 2.7s ease-in-out infinite}
 #island[data-state=mute] #orb{filter:grayscale(1);opacity:.55}
 #sheet{display:flex;flex-direction:column;gap:8px;flex:0 1 372px;min-height:150px;position:relative}
@@ -122,6 +144,12 @@ header strong{padding-left:4px;font-size:15px}
 @keyframes reveal{from{opacity:0;transform:translateY(5px)}}
 @keyframes stack{from{opacity:0;transform:translateY(9px) scale(.94)}}
 @keyframes think{0%,100%{transform:scale(.83);opacity:.77}50%{transform:scale(.94);opacity:1}}
+@keyframes dotBreath{0%,100%{opacity:.52;transform:scale(.82)}50%{opacity:1;transform:scale(1.18)}}
+@keyframes caretBlink{0%,49%{opacity:1}50%,100%{opacity:.12}}
+@keyframes petListen{0%,100%{filter:drop-shadow(0 0 4px rgba(74,168,255,.35)) drop-shadow(0 1px 2px #0003)}50%{filter:drop-shadow(0 0 9px rgba(74,168,255,.72)) drop-shadow(0 1px 2px #0003)}}
+@keyframes petThink{0%,100%{filter:drop-shadow(0 0 5px rgba(126,166,255,.4)) drop-shadow(0 1px 2px #0003);transform:translateY(0)}50%{filter:drop-shadow(0 0 11px rgba(126,166,255,.85)) drop-shadow(0 2px 4px #0004);transform:translateY(-2px)}}
+@keyframes petAct{0%,100%{filter:drop-shadow(0 0 6px rgba(56,214,255,.5)) drop-shadow(0 1px 2px #0003);transform:translateY(0) scale(1)}50%{filter:drop-shadow(0 0 13px rgba(56,214,255,.95)) drop-shadow(0 2px 5px #0004);transform:translateY(-3px) scale(1.03)}}
+@keyframes petSpeak{0%,100%{filter:drop-shadow(0 0 6px rgba(69,187,238,.52)) drop-shadow(0 1px 2px #0003);transform:scale(1)}50%{filter:drop-shadow(0 0 13px rgba(96,232,255,.95)) drop-shadow(0 2px 4px #0004);transform:scale(1.04)}}
 @media (pointer:coarse){button.icon,#tools button{width:var(--dcc-target);height:var(--dcc-target)}#island{width:322px}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;transform:none!important}}
 #models{margin-bottom:8px}

@@ -27,7 +27,8 @@ document.querySelectorAll('[data-icon]').forEach(b=>{if(!b.textContent.trim())b.
 const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fields}))
 
 let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=false, exchange=''
-let busy=false, pending=false, online=false, localOnly=false, speaking=false
+let busy=false, pending=false, online=false, localOnly=false, speaking=false, localSpeaking=false
+let activeMood='', activeStep='', moodTimer=null
 let draft=null, localHint=false, reviewId=0
 const heliumAgent='dcc-buddy-helium'
 const speechName={local:'本机',codex:'Codex',helium:'原声'}
@@ -44,6 +45,28 @@ function computerChoice(enabled){
 const sound=name=>{if(prefs.sounds)window.playBuddySound(name)}
 const startRing=()=>{if(prefs.sounds&&!silent&&window.startBuddyRing)window.startBuddyRing()}
 const stopRing=()=>{if(window.stopBuddyRing)window.stopBuddyRing()}
+const stopLocalSpeech=()=>{if(window.stopBuddySpeech)window.stopBuddySpeech()}
+function say(text,opts={}){
+ if(!text||silent||!prefs.sounds||kind==='rtc'||kind==='file'||kind==='sample')return
+ if(window.speakBuddy)window.speakBuddy(text,opts)
+}
+function setMood(mood,text='',clearAfterMs=0){
+ clearTimeout(moodTimer)
+ activeMood=mood
+ activeStep=text
+ if(clearAfterMs>0){
+   moodTimer=setTimeout(()=>{activeMood='';activeStep='';refresh()},clearAfterMs)
+ }
+}
+window.onBuddySpeechState=s=>{
+ localSpeaking=!!s
+ dispatch('tts_state',{speaking:localSpeaking})
+ if(!localSpeaking&&kind!=='rtc')resetOrb()
+ refresh()
+}
+window.onBuddySpeechLevel=v=>{
+ if(kind!=='rtc')audioLevel({value:v,output:true})
+}
 function chooseRoute(next,selected=false){
  const previous=route
  route=next
@@ -212,16 +235,41 @@ function consent(e){
  shape()
 }
 let sampleOutput=false
+function shortStep(text,max=24){
+ const clean=String(text||'').replace(/\s+/g,' ').trim()
+ return clean.length>max?clean.slice(0,max)+'…':clean
+}
+function updateBuddyVisual(){
+ const effectiveMood=(localSpeaking||(speaking&&!silent))?'speak':
+   (activeMood==='error'||activeMood==='done')?activeMood:
+   (busy&&target)?'act':
+   (busy||responsePending||pending||draft)?'think':
+   (listening&&!muted)?'listen':''
+ $('pet').dataset.mood=effectiveMood
+ let pillText=activeStep
+ if(!pillText){
+   if(effectiveMood==='act')pillText='正在操控 '+target.split(' · ')[0]
+   else if(effectiveMood==='think')pillText=pending||draft?'等待你确认操作':'我收到了，正在分析中'
+   else if(effectiveMood==='speak')pillText='小模正在回复'
+ }
+ const showPill=!!pillText
+ $('buddyStatus').hidden=!showPill
+ if(showPill){
+   $('buddyStatus').dataset.mood=effectiveMood||'listen'
+   $('buddyText').textContent=shortStep(pillText,28)
+ }
+}
 function updatePhase(){
  const enabled=['mic','rtc','ptt','sample'].includes(kind)
  $('island').hidden=!enabled
  if(!enabled)return
  let state='listen',text=kind==='ptt'?'按住说话':kind==='rtc'?'Codex 通话':localOnly?'仅本机 · 在听':prefs.speech==='helium'?'Helium 原声':'本机在听'
  if(!listening){state='process';text=kind==='rtc'?'正在连接':'准备语音'}
- else if(speaking&&!silent){state='speak';text=kind==='sample'?'样本播放':'正在说话'}
+ else if((speaking||localSpeaking)&&!silent){state='speak';text=kind==='sample'?'样本播放':(localSpeaking&&activeStep?shortStep(activeStep,14):'正在说话')}
  else if(kind==='sample'){text=sampleOutput?(silent?'样本已静音':'样本停顿'):'样本输入'}
  else if(pending&&typeof reviewId==='string'){state='mute';text='等待核对'}
- else if(busy||responsePending){state='process';text='正在处理'}
+ else if(busy&&target){state='act';text=activeStep?shortStep(activeStep,14):'正在操控'}
+ else if(busy||responsePending){state='process';text=activeStep?shortStep(activeStep,14):'正在分析'}
  else if(muted){state='mute';text='麦克风已静音'}
  else if(pending||draft)text='等待确认'
  else if(localOnly&&localHint)text='仅支持本机指令'
@@ -230,6 +278,7 @@ function updatePhase(){
 }
 function refresh(){
  updatePhase()
+ updateBuddyVisual()
  const voiceOn=!$('island').hidden
  const remote=kind==='rtc'||kind==='text'
  const blocked=busy||pending||remote
@@ -257,7 +306,7 @@ function refresh(){
  $('device').disabled=!!kind
  $('call').disabled=blocked||!!kind||!online||!ready||(choice.agent!=='codex'&&prefs.speech!=='codex')
  $('call').title=choice.agent!=='codex'&&prefs.speech!=='codex'?'当前运行器使用本机离线语音（完全不走 Codex）；如需 Codex 实时通话请在设置中切换':'拨打 Codex 实时通话'
- $('interrupt').disabled=kind!=='rtc'||!listening
+ $('interrupt').disabled=!localSpeaking&&(kind!=='rtc'||!listening)
  $('limit').disabled=blocked||!target||!!limit
  $('scope').textContent=limit?'仅此窗口 · PID '+limit[0]+' / HWND '+limit[1]:target||'自动定位应用，修改前会核对目标。'
  $('route').hidden=!$('route').textContent||!['chat','settings'].includes(page)
@@ -308,13 +357,13 @@ function resetOrb(){
  drawOrb(performance.now())
 }
 function audioLevel(e){
- if(!listening||$('island').hidden||!Number.isFinite(e.value))return
+ if((!listening&&!localSpeaking)||$('island').hidden||!Number.isFinite(e.value))return
  if(e.output){
    if(silent||e.value<=.003)return
    if(!speaking){resetOrb();speaking=true;updatePhase()}
    clearTimeout(outputTimer)
    outputTimer=setTimeout(()=>{speaking=false;updatePhase()},148)
- }else if(muted||speaking||busy||responsePending||pending||draft||sampleOutput)return
+ }else if(muted||speaking||localSpeaking||busy||responsePending||pending||draft||sampleOutput)return
  meter.at=performance.now()
  meter.target=Math.min(1,Math.log1p(Math.max(0,e.value-.003)*50)/2.5)
  if(!meter.frame){meter.previous=meter.at-16;meter.frame=requestAnimationFrame(drawOrb)}
@@ -448,6 +497,7 @@ function key(action){
 }
 window.receive=e=>{
  if(e.op==='rtc_caption'){showLiveCaption(e.text);return}
+ if(e.op==='tts_barge_in'){stopLocalSpeech();return}
  if(e.op.startsWith('rtc_')){window.buddyPeer(e);return}
  const msg=e.message||''
  if(e.op==='level'){audioLevel(e);return}
@@ -497,18 +547,24 @@ window.receive=e=>{
    case 'configured':{
      const changed=e.prefs.sounds!==prefs.sounds
      choice=e.choice;prefs=e.prefs;armed=false
-     if(!prefs.sounds)stopRing()
+     if(!prefs.sounds){stopRing();stopLocalSpeech()}
      if(changed&&prefs.sounds)sound('mic-on')
      if(page==='modelsPanel'){panel('chat');notice('语音与执行设置已更新')}
      break
    }
    case 'armed':armed=e.value;break
-   case 'direct':armed=false;busy=true;log('正在执行 · '+(msg.split(' · 请在')[0]||''),'note',false);break
+   case 'direct':
+     armed=false;busy=true
+     setMood('act','正在执行 · '+(msg.split(' · 请在')[0]||''))
+     say('正在执行中。',{priority:'low',minGapMs:3000})
+     log('正在执行 · '+(msg.split(' · 请在')[0]||''),'note',false);break
    case 'live_plan':responsePending=false;messagePart=null;break
-   case 'binding':busy=true;target=e.name+' · '+e.pid;break
+   case 'binding':busy=true;target=e.name+' · '+e.pid;setMood('act','正在连接 '+e.name);break
    case 'computer_bound':
      busy=true;target=e.name+' · '+e.pid
      $('route').textContent=e.binding;$('route').title=e.binding
+     setMood('act','已锁定 '+e.name+'，操控中')
+     say('已锁定'+e.name+'，正在执行中。',{priority:'normal',minGapMs:2500})
      log('仅操作 '+target,'note',false)
      break
    case 'preview_binding':
@@ -516,19 +572,23 @@ window.receive=e=>{
      break
    case 'focus_review':
      approval(msg,e.id)
+     setMood('error','等待焦点核对')
+     say('目标窗口焦点发生变化，请核对后继续。',{priority:'high'})
      log(msg,'warn')
      break
    case 'focus_review_ended':
-     if(reviewId===e.id)approval()
+     if(reviewId===e.id){approval();setMood('act','继续执行中')}
      break
    case 'computer_status':
+     setMood('act',msg)
+     if(msg&&!msg.startsWith('正在查看窗口'))say(msg,{priority:'low',minGapMs:4200})
      if(page==='chat')log(msg,'note',false)
      else notice(msg,'',3600)
      break
    case 'bound':$('route').textContent=e.binding;$('route').title=e.binding;break
    case 'starting':
-     kind=e.kind;listening=muted=speaking=sampleOutput=false;resetOrb()
-     if(kind==='rtc'){startRing();notice('正在拨号连接…','',0)}
+     kind=e.kind;listening=muted=speaking=sampleOutput=false;stopLocalSpeech();resetOrb()
+     if(kind==='rtc'){startRing();setMood('think','正在拨号连接…');notice('正在拨号连接…','',0)}
      if(kind==='file')notice('正在回放测试录音…','',0)
      if(kind==='rtc'&&page==='settings')panel()
      break
@@ -541,14 +601,22 @@ window.receive=e=>{
      }
      if(!e.sample&&!e.fixture){
        const greeting=e.rtc?'已接通，你好！请直接说出你想做的事。':'语音已开启，我在听，请直接说。'
+       setMood('listen',e.rtc?'已接通，请直接说':'我在听，请直接说',3200)
+       if(!e.rtc)say('我在听，请直接说。',{priority:'normal'})
        notice(greeting,'good',4200)
        log(greeting,'note',false)
      }
      break
    case 'sample_output':sampleOutput=true;resetOrb();break
    case 'mute':if(muted!==e.muted)sound(e.muted?'mic-off':'mic-on');muted=e.muted;if(!speaking)resetOrb();break
-   case 'output':if(silent!==e.muted)sound(e.muted?'speaker-off':'speaker-on');silent=e.muted;if(silent){stopRing();if(speaking)resetOrb()};break
+   case 'output':
+     if(silent!==e.muted)sound(e.muted?'speaker-off':'speaker-on')
+     silent=e.muted
+     window.setBuddySpeechMuted?.(silent)
+     if(silent){stopRing();stopLocalSpeech();if(speaking)resetOrb()}
+     break
    case 'partial':
+     if(localSpeaking&&e.text&&e.text.trim().length>=2)stopLocalSpeech()
      if(draft||localOnly&&localHint&&page!=='chat')break
      if(page==='chat'){
         if(!transcript)transcript=log(' ','note',false)
@@ -556,11 +624,12 @@ window.receive=e=>{
      }else if(!pending&&!busy)notice(e.text,'',2400)
      break
    case 'user':
+     stopLocalSpeech()
      transcript?.remove();transcript=null
      following=true;log(e.text,'mine',false);notice()
      break
-   case 'request_consent':busy=false;consent(e);break
-   case 'draft_cleared':consent();break
+   case 'request_consent':busy=false;setMood('think','等待你授权操作');say('收到指令，请确认是否继续。',{priority:'normal',minGapMs:2500});consent(e);break
+   case 'draft_cleared':setMood('','');consent();break
    case 'local_limit':
      armed=false
      busy=false
@@ -570,44 +639,63 @@ window.receive=e=>{
      }
      localHint=true
      break
-   case 'assistant':log('模型回复 · '+msg);break
-   case 'working':busy=true;approval();$('clear').hidden=true;notice();break
+   case 'assistant':
+     setMood('done',shortStep(msg,26),4000)
+     say(msg,{priority:'high'})
+     log('模型回复 · '+msg);break
+   case 'working':
+     busy=true;approval();$('clear').hidden=true;notice()
+     setMood('think','我收到了，正在分析中')
+     say('我收到了，正在分析中，请稍等。',{priority:'normal',minGapMs:2500})
+     break
    case 'status':if(page!=='chat'||!busy)notice(msg);else log(msg,'note',false);break
-   case 'quiet':responsePending=false;resetOrb();notice(msg);break
+   case 'quiet':responsePending=false;stopLocalSpeech();resetOrb();notice(msg);break
    case 'result':
      armed=false;localHint=false
      if(e.unbound){target='';$('route').textContent=''}
      busy=false;approval(e.pending?msg:'',e.review_id)
      $('clear').hidden=!e.overlay
-     if(!e.pending){
+     if(e.pending){
+       setMood('think','等待你确认操作')
+       say('已准备好操作计划，请确认后继续。',{priority:'high'})
+     }else{
+        setMood(e.warning?'error':'done',(e.warning?'需核对 · ':'已完成 · ')+shortStep(msg,22),4600)
+        say(msg,{priority:'high'})
         log(e.visual?msg+' · '+e.actions+' 次操作':msg,e.warning?'warn':e.verified?'good':'')
         if(page!=='chat'||e.overlay)notice(msg,e.warning?'warn':e.verified?'good':'',e.overlay?0:4800)
         else notice()
      }
      break
    case 'lost':case 'warning':
+     setMood('error',shortStep(msg,26),4600)
+     say(msg,{priority:'high',minGapMs:3000})
      notice(msg,'warn',6400);log(msg,'warn')
      if(page==='modelsPanel')$('catalogStatus').textContent=msg
      break
    case 'plan_failed':
      armed=false
      target='';$('route').textContent=''
-     busy=false;approval();notice(msg,'warn',6200);log(msg,'warn');break
+     busy=false;approval()
+     setMood('error','已暂停 · '+shortStep(msg,22),5200)
+     say(msg,{priority:'high'})
+     notice(msg,'warn',6200);log(msg,'warn');break
    case 'ended':
-     stopRing()
+     stopRing();stopLocalSpeech();setMood('','')
      if(['mic','rtc','ptt'].includes(kind)&&listening)sound(kind==='rtc'?'call-end':'mic-off')
      if(kind==='file'&&!busy&&!localHint)notice()
-     kind='';listening=muted=speaking=responsePending=sampleOutput=false;resetOrb()
+     kind='';listening=muted=speaking=localSpeaking=responsePending=sampleOutput=false;resetOrb()
      clearTimeout(outputTimer);transcript?.remove();transcript=null;messagePart=null
      if(e.error){notice(e.error,'warn',6800);log(e.error,'warn')}
      break
    case 'stopped':
-     stopRing()
+     stopRing();stopLocalSpeech()
      if(busy||pending||draft||responsePending)sound('mic-off')
      armed=false;localHint=false;consent();resetOrb()
      target='';busy=responsePending=false;approval();$('route').textContent='';$('clear').hidden=true
      transcript?.remove();transcript=null
      {const status=(e.paused?'已暂停后续操作':'已停止后续操作')+(e.uncertain?'，已发出的操作待核实':'')
+      setMood(e.uncertain?'error':'done',status,3000)
+      say(status,{priority:'high'})
       if(e.uncertain)log(status,'warn')
       notice(status,e.uncertain?'warn':'',e.uncertain?6200:2400)}
      break

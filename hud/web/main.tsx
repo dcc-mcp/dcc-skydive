@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client'
 import { AgentModelSelector } from './AgentModelSelector'
 import { playUiSound } from './desktop/uiSounds'
 import { playConnectedChime, startDialTone, stopDialTone } from './dialTone'
+import { LocalVoiceSpeaker } from './localSpeech'
 import { handleVoicePeer } from './voicePeer'
 
 window.playBuddySound = playUiSound
@@ -9,6 +10,18 @@ window.startBuddyRing = startDialTone
 window.stopBuddyRing = stopDialTone
 window.playBuddyConnected = playConnectedChime
 window.buddyPeer = handleVoicePeer
+
+const localSpeaker = new LocalVoiceSpeaker({
+  onStateChange: (speaking) => {
+    window.onBuddySpeechState?.(speaking)
+  },
+  onLevel: (value) => {
+    window.onBuddySpeechLevel?.(value)
+  },
+})
+window.speakBuddy = (text, opts) => localSpeaker.speak(text, opts)
+window.stopBuddySpeech = () => localSpeaker.stop()
+window.setBuddySpeechMuted = (muted) => localSpeaker.setMuted(muted)
 
 const root = createRoot(document.getElementById("models")!)
 window.renderModels = (catalog, onChange) => {

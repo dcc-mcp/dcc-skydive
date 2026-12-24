@@ -24,6 +24,14 @@ pub fn configure_overlay(win: &Window) {
         );
     }
 }
+pub fn ensure_topmost(win: &Window) {
+    let hwnd = win.hwnd() as _;
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    // SAFETY: the owning event loop retains this live panel HWND.
+    unsafe {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
+}
 pub fn show_without_activation(win: &Window) {
     // SAFETY: the panel is still owned by this event loop.
     unsafe {
@@ -32,6 +40,7 @@ pub fn show_without_activation(win: &Window) {
             windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
         );
     }
+    ensure_topmost(win);
 }
 
 /// Returns true only when this process's own window currently holds OS focus.
