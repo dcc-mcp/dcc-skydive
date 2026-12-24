@@ -1857,6 +1857,12 @@ fn main() -> Result<()> {
             let _ = prior.send_event(EventMsg::Foreground(target));
         }
     });
+    if desktop.is_none() && files.is_empty() && only.is_none() {
+        let retired = platform::retire_previous_standalone("DCC Buddy · Voice");
+        if !retired.is_empty() {
+            diag::record("app.retired_previous", json!({"pids": retired}));
+        }
+    }
     let hot = proxy.clone();
     let shortcuts = hotkeys::Hotkeys::setup(move |id, pressed| {
         let _ = hot.send_event(EventMsg::Shortcut(id, pressed));

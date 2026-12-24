@@ -418,73 +418,170 @@ fn service_home() -> Result<PathBuf> {
     let home = xdg_home("XDG_STATE_HOME", ".local/state")?.join("DccBuddy/Voice/CueMesh");
     Ok(home)
 }
+#[derive(Debug, PartialEq, Eq)]
+struct EndpointHolder {
+    pid: u32,
+    owner_pid: Option<u32>,
+    version: String,
+}
+
+fn read_endpoint_holder(home: &std::path::Path) -> Option<EndpointHolder> {
+    let raw = std::fs::read(home.join("run/cuemesh.endpoint.json")).ok()?;
+    let record: Value = serde_json::from_slice(&raw).ok()?;
+    let pid = record["pid"].as_u64().and_then(|v| u32::try_from(v).ok())?;
+    let owner_pid = record["owner_pid"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok());
+    let version = record["version"].as_str().unwrap_or("unknown").to_owned();
+    Some(EndpointHolder {
+        pid,
+        owner_pid,
+        version,
+    })
+}
+
+/// When a previous standalone DCC Buddy Voice instance was just retired, its
+/// owned CueMesh child may still take a few hundred milliseconds to notice
+/// `--owner-pid` exit and release `cuemesh.service.lock`. Wait cooperatively
+/// while the previous owner is already gone before spawning our replacement.
+async fn wait_for_retiring_cuemesh(home: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let self_pid = std::process::id();
+    while Instant::now() < deadline {
+        let Some(holder) = read_endpoint_holder(home) else {
+            return;
+        };
+        if !crate::platform::process_alive(holder.pid) {
+            return;
+        }
+        let owner_gone = holder
+            .owner_pid
+            .is_some_and(|op| op != self_pid && !crate::platform::process_alive(op));
+        if !owner_gone {
+            return;
+        }
+        sleep(Duration::from_millis(150)).await;
+    }
+}
+
 async fn owned(native: bool) -> Result<Client> {
     let exe = verify_bundle()?;
     let mut home = service_home()?;
-    let mut command = crate::cua::child_process(exe);
-    command.arg("serve");
-    if native {
+    let profile_dir = if native {
         home = home.join("native-voice");
         let profile = voice_profile::Profile::create(&home)?;
-        command.arg("--dir").arg(&profile.dir);
         crate::timing::mark("native_call_profile");
-    }
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let owner = std::process::id();
-    let mut child = command
-        .args([
-            "--mode",
-            "local",
-            "--bind",
-            "127.0.0.1:0",
-            "--owner-pid",
-            &owner.to_string(),
-        ])
-        .env("CUEMESH_HOME", &home)
-        .env("CUEMESH_TOKEN", &token)
-        .env_remove("CUEMESH_API_URL")
-        .env_remove("CUEMESH_DIR")
-        .env_remove("CUEMESH_DATABASE_URL")
-        .kill_on_drop(true)
-        .spawn()?;
-    let now = Instant::now();
-    while now.elapsed() < Duration::from_secs(18) {
-        if let Some(exit) = child.try_wait()? {
-            bail!(
-                "CueMesh 启动失败（{exit}），可能已有旧版 DCC Buddy Voice 窗口正在运行，请先关闭旧窗口后重试"
-            )
+        Some(profile.dir)
+    } else {
+        None
+    };
+
+    wait_for_retiring_cuemesh(&home).await;
+
+    let max_attempts = 3u32;
+    for attempt in 1..=max_attempts {
+        let mut command = crate::cua::child_process(exe.clone());
+        command.arg("serve");
+        if let Some(dir) = &profile_dir {
+            command.arg("--dir").arg(dir);
         }
-        sleep(Duration::from_millis(100)).await;
-        let Ok(buf) = std::fs::read(home.join("run/cuemesh.endpoint.json")) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
-            continue;
-        };
-        if record["pid"] != child.id().unwrap_or(0) || record["owner_pid"] != owner {
-            continue;
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let owner = std::process::id();
+        let mut child = command
+            .args([
+                "--mode",
+                "local",
+                "--bind",
+                "127.0.0.1:0",
+                "--owner-pid",
+                &owner.to_string(),
+            ])
+            .env("CUEMESH_HOME", &home)
+            .env("CUEMESH_TOKEN", &token)
+            .env_remove("CUEMESH_API_URL")
+            .env_remove("CUEMESH_DIR")
+            .env_remove("CUEMESH_DATABASE_URL")
+            .kill_on_drop(true)
+            .spawn()?;
+        let now = Instant::now();
+        let mut lock_retry = false;
+        while now.elapsed() < Duration::from_secs(18) {
+            if let Some(exit) = child.try_wait()? {
+                if exit.code() == Some(75) && attempt < max_attempts {
+                    let holder = read_endpoint_holder(&home);
+                    let retrying_handoff = holder.as_ref().is_none_or(|h| {
+                        !crate::platform::process_alive(h.pid)
+                            || h.owner_pid.is_some_and(|op| {
+                                op != owner && !crate::platform::process_alive(op)
+                            })
+                    });
+                    if retrying_handoff {
+                        crate::diag::record(
+                            "cuemesh.lock_retry",
+                            json!({"attempt": attempt, "exit": format!("{exit}")}),
+                        );
+                        sleep(Duration::from_millis(800)).await;
+                        wait_for_retiring_cuemesh(&home).await;
+                        lock_retry = true;
+                        break;
+                    }
+                }
+                let holder_hint = match read_endpoint_holder(&home) {
+                    Some(h) if crate::platform::process_alive(h.pid) => {
+                        crate::diag::record(
+                            "cuemesh.lock_conflict",
+                            json!({"pid": h.pid, "owner_pid": h.owner_pid, "version": h.version}),
+                        );
+                        match h.owner_pid {
+                            Some(op) => format!(
+                                "，当前被旧版 CueMesh v{}（PID {}，所属进程 PID {}）占用，请关闭旧窗口后重试",
+                                h.version, h.pid, op
+                            ),
+                            None => format!(
+                                "，当前被旧版 CueMesh v{}（PID {}）占用，请关闭旧实例后重试",
+                                h.version, h.pid
+                            ),
+                        }
+                    }
+                    _ => "，可能已有旧版 DCC Buddy Voice 窗口正在运行，请先关闭旧窗口后重试".into(),
+                };
+                bail!("CueMesh 启动失败（{exit}）{holder_hint}")
+            }
+            sleep(Duration::from_millis(100)).await;
+            let Ok(buf) = std::fs::read(home.join("run/cuemesh.endpoint.json")) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
+                continue;
+            };
+            if record["pid"] != child.id().unwrap_or(0) || record["owner_pid"] != owner {
+                continue;
+            }
+            let endpoint: std::net::SocketAddr =
+                record["bind"].as_str().context("缺少本地地址")?.parse()?;
+            ensure!(
+                endpoint.ip().is_loopback()
+                    && record["token_required"] == true
+                    && record["product"] == "CueMesh",
+                "CueMesh 身份核对失败"
+            );
+            let c = Client::new(format!("http://{endpoint}"), token)?;
+            let status: Value = c.get("/api/v1/daemon/status").await?;
+            let runtime = c.handshake().await?.runtime;
+            ensure!(
+                status["pid"] == record["pid"] && record["instance_id"] == runtime.instance_id,
+                "服务实例不匹配"
+            );
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            return Ok(c);
         }
-        let endpoint: std::net::SocketAddr =
-            record["bind"].as_str().context("缺少本地地址")?.parse()?;
-        ensure!(
-            endpoint.ip().is_loopback()
-                && record["token_required"] == true
-                && record["product"] == "CueMesh",
-            "CueMesh 身份核对失败"
-        );
-        let c = Client::new(format!("http://{endpoint}"), token)?;
-        let status: Value = c.get("/api/v1/daemon/status").await?;
-        let runtime = c.handshake().await?.runtime;
-        ensure!(
-            status["pid"] == record["pid"] && record["instance_id"] == runtime.instance_id,
-            "服务实例不匹配"
-        );
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        return Ok(c);
+        if !lock_retry {
+            bail!("等待 CueMesh 超时");
+        }
     }
-    bail!("等待 CueMesh 超时")
+    bail!("CueMesh 锁交接超时，请关闭旧版窗口后重试")
 }
 
 #[cfg(test)]
@@ -547,5 +644,26 @@ mod tests {
         assert_eq!(loaded[0].label, "GPT-6.1 Terra");
         assert_eq!(loaded[1].value, "workbuddy/hy4std");
         assert_eq!(loaded[1].label, "workbuddy/hy4std");
+    }
+
+    #[test]
+    fn endpoint_holder_parses_pid_owner_and_version() {
+        let dir = std::env::temp_dir().join(format!("dcc-buddy-ep-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        std::fs::write(
+            dir.join("run/cuemesh.endpoint.json"),
+            r#"{"pid":85016,"owner_pid":46660,"version":"0.14.1","bind":"127.0.0.1:53896"}"#,
+        )
+        .unwrap();
+        let holder = read_endpoint_holder(&dir).expect("parsed endpoint holder");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            holder,
+            EndpointHolder {
+                pid: 85016,
+                owner_pid: Some(46660),
+                version: "0.14.1".into(),
+            }
+        );
     }
 }

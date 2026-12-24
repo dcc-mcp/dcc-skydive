@@ -1,17 +1,137 @@
 //! Only DCC Buddy's own windows. DCC-CUA owns all target I/O.
+use std::{
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::Path,
+    time::{Duration, Instant},
+};
 use tao::{platform::windows::WindowExtWindows, window::Window};
 use windows_sys::Win32::{
-    Foundation::POINT,
+    Foundation::{CloseHandle, HWND, LPARAM, POINT, WAIT_TIMEOUT},
     Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
     },
+    System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW, WaitForSingleObject,
+    },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+        GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
+        PostMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TRANSPARENT,
     },
 };
+
+/// Returns true when the given OS process ID is currently running.
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: read-only process liveness probe; handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
+}
+
+fn process_is_voice_exe(pid: u32) -> bool {
+    // SAFETY: read-only executable path query for `pid`; handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(handle);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path = OsString::from_wide(&buf[..len as usize]);
+        Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("dcc-buddy-voice.exe"))
+    }
+}
+
+struct WindowCollector {
+    expected_title: Vec<u16>,
+    self_pid: u32,
+    matches: Vec<(HWND, u32)>,
+}
+
+unsafe extern "system" fn collect_voice_windows(hwnd: HWND, lparam: LPARAM) -> i32 {
+    // SAFETY: `lparam` is a valid pointer to `WindowCollector` for the synchronous `EnumWindows` call.
+    let collector = unsafe { &mut *(lparam as *mut WindowCollector) };
+    let mut pid = 0u32;
+    // SAFETY: Win32 read-only window PID and title queries on enumerated top-level HWND.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 || pid == collector.self_pid {
+        return 1;
+    }
+    let mut title = [0u16; 128];
+    // SAFETY: stack buffer of 128 UTF-16 code units.
+    let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+    if len <= 0 || title[..len as usize] != collector.expected_title[..] {
+        return 1;
+    }
+    if process_is_voice_exe(pid) {
+        collector.matches.push((hwnd, pid));
+    }
+    1
+}
+
+/// Cooperatively close any previous standalone `dcc-buddy-voice.exe` window so
+/// global hotkeys and the owned CueMesh service lock hand off cleanly across
+/// upgrades or accidental double-launches.
+pub fn retire_previous_standalone(title: &str) -> Vec<u32> {
+    let mut collector = WindowCollector {
+        expected_title: std::ffi::OsStr::new(title).encode_wide().collect(),
+        self_pid: std::process::id(),
+        matches: Vec::new(),
+    };
+    // SAFETY: synchronous Win32 window enumeration with stack-owned collector pointer.
+    unsafe {
+        EnumWindows(Some(collect_voice_windows), (&raw mut collector) as LPARAM);
+    }
+    let mut pids = Vec::new();
+    for (hwnd, pid) in collector.matches {
+        if !pids.contains(&pid) {
+            pids.push(pid);
+        }
+        // SAFETY: cooperative WM_CLOSE to a verified `dcc-buddy-voice.exe` top-level window.
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    for &pid in &pids {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // SAFETY: wait for the previous standalone instance to finish graceful shutdown.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !handle.is_null() {
+                WaitForSingleObject(handle, remaining.as_millis() as u32);
+                CloseHandle(handle);
+            }
+        }
+    }
+    pids
+}
 
 pub fn configure_overlay(win: &Window) {
     let hwnd = win.hwnd() as _;

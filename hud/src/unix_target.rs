@@ -27,6 +27,20 @@ pub fn show_without_activation(window: &Window) {
 pub fn cursor_position() -> Option<(i32, i32)> {
     None
 }
+pub fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        pid != 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+pub fn retire_previous_standalone(_title: &str) -> Vec<u32> {
+    Vec::new()
+}
 pub fn foreground_is_self() -> bool {
     false
 }
