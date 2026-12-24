@@ -277,7 +277,7 @@ jobs:
   publish:
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-'))
-      || (github.event_name == 'workflow_call' && inputs.release_tag != '' && startsWith(inputs.release_tag, 'v') && !contains(inputs.release_tag, '-'))
+      || (github.event_name != 'pull_request' && inputs.release_tag != '' && inputs.release_sha != '' && startsWith(inputs.release_tag, 'v') && !contains(inputs.release_tag, '-'))
     needs: [core, windows, apple, intel, linux]
     permissions:
       contents: write

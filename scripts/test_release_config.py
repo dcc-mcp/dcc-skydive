@@ -40,6 +40,19 @@ class ReleaseConfigTests(unittest.TestCase):
             old_version = sync.validate_release_config(root)
             new_version = "0.1.99"
 
+            def external_packages(lock_path: Path) -> list[tuple[str, str, str]]:
+                lock = sync.read_toml(lock_path)
+                return sorted(
+                    (pkg["name"], pkg["version"], pkg["source"])
+                    for pkg in lock["package"]
+                    if "source" in pkg
+                )
+
+            root_external_before = external_packages(root / "Cargo.lock")
+            hud_external_before = external_packages(root / "hud/Cargo.lock")
+            self.assertTrue(root_external_before)
+            self.assertTrue(hud_external_before)
+
             (root / ".release-please-manifest.json").write_text(
                 json.dumps({".": new_version}, indent=2) + "\n", encoding="utf-8"
             )
@@ -77,14 +90,14 @@ class ReleaseConfigTests(unittest.TestCase):
             # Second pass must be a clean no-op.
             self.assertEqual(sync.write_lockfiles(root, new_version), [])
 
-            # Third-party crates at old_version must remain untouched.
-            hud_lock = sync.read_toml(root / "hud/Cargo.lock")
-            external_013 = [
-                pkg
-                for pkg in hud_lock["package"]
-                if "source" in pkg and pkg.get("version") == old_version
-            ]
-            self.assertTrue(external_013, "expected external crates with old_version to remain intact")
+            # Third-party crates in both lockfiles must remain completely untouched.
+            self.assertEqual(external_packages(root / "Cargo.lock"), root_external_before)
+            self.assertEqual(external_packages(root / "hud/Cargo.lock"), hud_external_before)
+
+    def test_publish_workflow_uses_release_inputs_not_workflow_call_event_name(self) -> None:
+        checks = (REPO_ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
+        self.assertNotIn("github.event_name == 'workflow_call'", checks)
+        self.assertIn("inputs.release_tag != '' && inputs.release_sha != ''", checks)
 
 
 if __name__ == "__main__":

@@ -241,9 +241,9 @@ fn single(raw: &str) -> Option<Intent> {
     if raw.chars().count() > 512 || raw.chars().any(char::is_control) {
         return None;
     }
-    let cmd = raw
-        .trim_end_matches(['。', '！', '!', '.', '？', '?'])
-        .trim();
+    let trimmed_punct = raw.trim_end_matches(['。', '！', '!', '.', '？', '?']);
+    let ends_with_question = raw[trimmed_punct.len()..].contains(['?', '？']);
+    let cmd = trimmed_punct.trim();
     // Control confirmations and cancellations never accept polite wrappers.
     match normalize(cmd).as_str() {
         "stop" | "停止" | "停下" | "立即停止" | "停止操作" | "停" | "停止执行" | "现在停止执行"
@@ -251,7 +251,7 @@ fn single(raw: &str) -> Option<Intent> {
             return Some(Stop);
         }
         "取消" | "取消操作" | "取消执行" | "cancel" | "算了" => return Some(Cancel),
-        "确认" | "确认执行" | "confirm" if !raw.ends_with(['?', '？']) => {
+        "确认" | "确认执行" | "confirm" if !ends_with_question => {
             return Some(Confirm);
         }
         "清除" | "隐藏网格" | "clear" | "hidegrid" => return Some(Clear),
@@ -270,10 +270,27 @@ fn single(raw: &str) -> Option<Intent> {
             None
         })
     };
+    let parse_fill = |input: &str| -> Option<Intent> {
+        let s = tail(input, &["填写", "设置", "set ", "fill "])?;
+        let (name, value) = s
+            .split_once(" 为 ")
+            .or_else(|| s.split_once('为'))
+            .or_else(|| s.split_once(" to "))
+            .or_else(|| s.split_once(" TO "))
+            .or_else(|| s.split_once('='))?;
+        if name.trim().is_empty() || value.trim().is_empty() {
+            return None;
+        }
+        Some(Act(Action::Fill(name.trim().into(), value.trim().into())))
+    };
     if let Some(s) = tail(raw, &["输入", "键入", "type "]) {
         return Some(Act(Action::Type(s)));
     }
-    if raw.ends_with(['?', '？']) || cmd.ends_with(['吗', '么']) {
+    // Keep explicit literal fill commands ahead of question filtering and punctuation trimming.
+    if let Some(fill) = parse_fill(raw) {
+        return Some(fill);
+    }
+    if ends_with_question || cmd.ends_with(['吗', '么']) {
         return None;
     }
     let cmd = strip_polite_prefix(cmd);
@@ -368,18 +385,10 @@ fn single(raw: &str) -> Option<Intent> {
             }));
         }
     }
-    if let Some(s) = tail(raw_cmd, &["填写", "设置", "set ", "fill "]) {
-        let s = s.trim_end_matches(['。', '！', '!']);
-        let (name, value) = s
-            .split_once(" 为 ")
-            .or_else(|| s.split_once('为'))
-            .or_else(|| s.split_once(" to "))
-            .or_else(|| s.split_once(" TO "))
-            .or_else(|| s.split_once('='))?;
-        if name.trim().is_empty() || value.trim().is_empty() {
-            return None;
-        }
-        return Some(Act(Action::Fill(name.trim().into(), value.trim().into())));
+    if raw_cmd != raw
+        && let Some(fill) = parse_fill(raw_cmd)
+    {
+        return Some(fill);
     }
     if let Some(s) = tail(cmd, &["依次按", "连续按", "sequence "]) {
         return Some(Act(Action::Sequence(crate::shortcut::sequence(&s)?)));
@@ -586,8 +595,23 @@ mod tests {
                 Action::Check("Grid".into(), true),
             ])))
         );
+        // Explicit fill payloads stay literal (including trailing ?, !, 。, 吗).
+        assert_eq!(
+            parse("set Title to Why?"),
+            Some(Intent::Act(Action::Fill("Title".into(), "Why?".into())))
+        );
+        assert_eq!(
+            parse("set Title to Hello!"),
+            Some(Intent::Act(Action::Fill("Title".into(), "Hello!".into())))
+        );
+        assert_eq!(
+            parse("填写助词为吗"),
+            Some(Intent::Act(Action::Fill("助词".into(), "吗".into())))
+        );
         // Polite wrappers must never turn into execution confirmations or bypass question guards.
         assert_eq!(parse("请确认"), None);
+        assert_eq!(parse("确认?!"), None);
+        assert_eq!(parse("please click Save?!"), None);
         assert_eq!(parse("帮我点击保存吗"), None);
         assert_eq!(parse("scroll down 50"), None);
     }
