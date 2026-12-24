@@ -808,6 +808,21 @@ impl App {
                     "screen_needs_review"
                 });
                 self.show(json!({"op":"result","message":outcome.message,"visual":true,"actions":outcome.actions,"warning":!outcome.observed}));
+                if let Some(binding) = self.only
+                    && self.voice_kind == "rtc"
+                    && self.remote
+                    && self.computer_active()
+                    && !self.consent.locked()
+                    && self.files.is_empty()
+                    && self.preview.is_none()
+                    && self.session.is_none()
+                    && !self.pending
+                {
+                    self.preview = Some(computer::Preview::begin(
+                        binding,
+                        self.callback(Lane::Voice(self.voice_epoch)),
+                    ));
+                }
             }
             Ok(decision::Decision::NeedsModel(text, routing)) => {
                 let event = match self.consent.offer(

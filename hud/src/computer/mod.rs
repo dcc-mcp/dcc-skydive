@@ -491,14 +491,17 @@ impl Turn<'_> {
         if !prepared {
             lease.start_feed().await?;
         }
-        let mut history = Vec::new();
+        let mut history = compact::HistoryLog::new(18, 10);
         if prepared && self.exchange.is_some() {
             history.push("The user authorized a fresh inspection after a focus change. The last command may have taken effect partially. Re-count existing objects and inspect their values first. Do not replay earlier steps or recreate existing objects.".into());
         }
         let mut previous: Option<Frame> = None;
         let mut after_input: Option<Frame> = None;
+        let mut cached_jpeg: Option<(frame::JpegProfile, String)> = None;
         let mut changed = false;
         let mut unchanged = 0;
+        let mut consecutive_replies = 0u8;
+        let mut prev_was_reply = false;
         let mut last_action: Option<serde_json::Value> = None;
         let started = Instant::now();
         let limit = if self.exchange.is_some() { 80 } else { 30 };
@@ -524,8 +527,11 @@ impl Turn<'_> {
             {
                 after_input = None;
                 previous = None;
+                cached_jpeg = None;
                 changed = true;
                 unchanged = 0;
+                consecutive_replies = 0;
+                prev_was_reply = false;
                 last_action = None;
                 history.push("Switched to the exact, authorized application window or its file dialog. Reinspect.".to_owned());
             }
@@ -542,31 +548,53 @@ impl Turn<'_> {
                     None => Frame::read(lease).await?,
                 }
             };
+            let mut reuse_cached_jpeg = false;
+            let was_reply = std::mem::take(&mut prev_was_reply);
             if let Some(old) = previous.take() {
                 let diff = old.changed(&frame);
                 changed |= diff;
                 if !diff {
-                    unchanged += 1
-                } else {
-                    unchanged = 0
-                }
-                ensure!(unchanged < 3, "多次操作未见画面变化，已停止");
-                history.push(
-                    if diff {
-                        "The window changed."
-                    } else {
-                        "No measurable change. Reassess, do not repeat."
+                    reuse_cached_jpeg = old.same_window(&frame);
+                    if !was_reply {
+                        unchanged += 1;
                     }
-                    .to_owned(),
-                )
+                } else {
+                    unchanged = 0;
+                    cached_jpeg = None;
+                }
+                if !was_reply {
+                    ensure!(unchanged < 3, "多次操作未见画面变化，已停止");
+                    history.push(
+                        if diff {
+                            "The window changed."
+                        } else {
+                            "No measurable change. Reassess, do not repeat."
+                        }
+                        .to_owned(),
+                    );
+                }
+            } else {
+                cached_jpeg = None;
             }
-            let visible_history = compact::bounded_history(&history, 14);
+            let profile = frame::JpegProfile::current();
+            let jpeg_task = if reuse_cached_jpeg
+                && cached_jpeg
+                    .as_ref()
+                    .is_some_and(|(cached_profile, _)| *cached_profile == profile)
+            {
+                timing::mark("frame_jpeg_cache_hit");
+                None
+            } else {
+                // Start off-thread JPEG encoding immediately so prompt building
+                // and read-only numeric probes overlap with image compression.
+                Some(frame.spawn_jpeg(profile))
+            };
             let mut prompt = format!(
                 "{}\nTurn {i}. Application: {}. Complete user goal: {}. Prior inputs and observations: {}",
                 compact::STEPS,
                 serde_json::to_string(&lease.target.app_name)?,
                 serde_json::to_string(&self.goal)?,
-                serde_json::to_string(&visible_history)?
+                serde_json::to_string(history.as_slice())?
             );
             if *actions == 0 {
                 prompt.push_str("\nPrefix this line with @\"literal app name\" (or @\"\" if unspecified) from the user's goal. If it differs from this window, ask instead of acting.");
@@ -578,7 +606,6 @@ impl Turn<'_> {
             if let Some(stage) = &self.exchange {
                 stage.instruct(&mut prompt, &lease.target)?;
             }
-            let jpeg = frame.jpeg_async(frame::JpegProfile::current()).await?;
             let probe = if self
                 .exchange
                 .as_ref()
@@ -597,6 +624,14 @@ impl Turn<'_> {
             } else {
                 None
             };
+            let jpeg = match jpeg_task {
+                Some(handle) => {
+                    let encoded = handle.await??;
+                    cached_jpeg = Some((profile, encoded.clone()));
+                    encoded
+                }
+                None => cached_jpeg.as_ref().expect("checked cache hit").1.clone(),
+            };
             timing::mark("frame_ready");
             let reply = self.think(&prompt, Some(&jpeg)).await?;
             let next: Next = compact::parse_next(&reply)?;
@@ -613,6 +648,35 @@ impl Turn<'_> {
                 }
                 return Ok((question.clone(), false));
             }
+            if let Step::Reply {
+                message,
+                continue_task,
+            } = &next.step
+            {
+                let message = message.trim();
+                ensure!(
+                    !message.is_empty() && message.len() < 500,
+                    "回复内容无效，已暂停"
+                );
+                if !*continue_task {
+                    if !self.updates.seal_if_idle() {
+                        continue;
+                    }
+                    return Ok((message.to_owned(), false));
+                }
+                ensure!(consecutive_replies < 2, "连续对话未推进操作，已暂停");
+                consecutive_replies += 1;
+                (self.emit)(json!({"op":"assistant","message":message}));
+                status(self.emit, message);
+                timing::mark("mid_task_side_reply");
+                history.push(format!(
+                    "Step {i}: Replied briefly ({message}); continuing original goal."
+                ));
+                prev_was_reply = true;
+                previous = Some(frame);
+                continue;
+            }
+            consecutive_replies = 0;
             if *actions == 0 {
                 let app = next
                     .requested_app

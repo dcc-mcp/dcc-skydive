@@ -30,6 +30,7 @@ key W "purpose" | key "Ctrl+Z" "purpose"  (single key or chord)
 type "literal text or number" "purpose"
 field "exact label" "before" "new value" "purpose"  (single ordinary edit box; never secrets/code)
 wait ["purpose"]  (loading only)
+reply "brief answer to a side question while continuing the active task"
 ask "specific question or blocker"
 done "short visible evidence of the complete goal in user's language"  (only when fully verified on this image)"#;
 
@@ -243,6 +244,17 @@ pub(super) fn parse_line(raw: &str) -> Result<Next> {
             let evidence = cur.read_json_string()?;
             let purpose = evidence.clone();
             (Step::Done { evidence }, purpose)
+        }
+        "reply" => {
+            let message = cur.read_json_string()?;
+            let purpose = message.clone();
+            (
+                Step::Reply {
+                    message,
+                    continue_task: true,
+                },
+                purpose,
+            )
         }
         "ask" => {
             let question = cur.read_json_string()?;
@@ -459,21 +471,94 @@ pub(super) fn summarize_action(action: &serde_json::Value) -> String {
     }
 }
 
-/// Keep prompt history bounded on long multi-step sessions (eliminates O(N^2)
-/// prompt blowup while preserving the opening context and recent steps).
-pub(super) fn bounded_history(history: &[String], max_items: usize) -> Vec<String> {
-    if max_items < 3 || history.len() <= max_items {
-        return history.to_vec();
+/// Hysteresis-compacting history log for multi-step visual sessions.
+///
+/// Appends strictly at the tail up to `high_water` entries so the serialized
+/// prompt prefix stays byte-identical across turns (preserving KV-cache prefix
+/// hits). Once `entries.len() > high_water`, folds the oldest unpinned middle
+/// entries once in a batch down to `low_water` entries while pinning index 0
+/// (the opening context) and preserving the most recent turns verbatim.
+pub(super) struct HistoryLog {
+    entries: Vec<String>,
+    high_water: usize,
+    low_water: usize,
+    folded_count: usize,
+    compactions: usize,
+}
+
+impl HistoryLog {
+    pub(super) fn new(high_water: usize, low_water: usize) -> Self {
+        assert!(low_water >= 4 && high_water > low_water);
+        Self {
+            entries: Vec::with_capacity(high_water + 1),
+            high_water,
+            low_water,
+            folded_count: 0,
+            compactions: 0,
+        }
     }
-    let keep_tail = max_items - 2;
-    let omitted = history.len() - 1 - keep_tail;
-    let mut out = Vec::with_capacity(max_items);
-    out.push(history[0].clone());
-    out.push(format!(
-        "[... {omitted} earlier observations/steps omitted]"
-    ));
-    out.extend_from_slice(&history[history.len() - keep_tail..]);
-    out
+
+    pub(super) fn push(&mut self, entry: String) {
+        self.entries.push(entry);
+        if self.entries.len() > self.high_water {
+            self.compact();
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[String] {
+        &self.entries
+    }
+
+    #[cfg(test)]
+    pub(super) fn compactions(&self) -> usize {
+        self.compactions
+    }
+
+    fn compact(&mut self) {
+        // Keep index 0 (opening anchor), 1 folded milestone slot at index 1,
+        // and `keep_tail` latest entries so total length lands at `low_water`.
+        let keep_tail = self.low_water - 2;
+        let fold_end = self.entries.len().saturating_sub(keep_tail);
+        if fold_end <= 1 {
+            return;
+        }
+        let anchor = self.entries[0].clone();
+        let has_prior_fold = self.folded_count > 0;
+        let newly_folded_start = if has_prior_fold { 2 } else { 1 };
+        let newly_folded = fold_end.saturating_sub(newly_folded_start);
+        self.folded_count += newly_folded;
+
+        // Retain up to two compact milestones from the newly evicted span.
+        let sample = self.entries[newly_folded_start..fold_end]
+            .iter()
+            .filter(|line| line.starts_with("Step "))
+            .rev()
+            .take(2)
+            .map(|line| {
+                let compact: String = line.chars().take(72).collect();
+                compact
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let summary = if sample.is_empty() {
+            format!("[Folded {} earlier observations/steps]", self.folded_count)
+        } else {
+            format!(
+                "[Folded {} earlier steps; recent milestones: {}]",
+                self.folded_count, sample
+            )
+        };
+
+        let tail = self.entries[fold_end..].to_vec();
+        self.entries.clear();
+        self.entries.push(anchor);
+        self.entries.push(summary);
+        self.entries.extend(tail);
+        self.compactions += 1;
+    }
 }
 
 #[cfg(test)]
@@ -554,6 +639,28 @@ mod tests {
         let ask = parse_next(r#"V ask "目标窗口不对，请确认""#).unwrap();
         assert!(!ask.routine());
         assert!(matches!(ask.step, Step::Ask { .. }));
+
+        let reply = parse_next(r#"R reply "当前已完成 3 个对象，正在继续放置第 4 个""#).unwrap();
+        assert!(reply.routine());
+        assert!(matches!(
+            reply.step,
+            Step::Reply {
+                ref message,
+                continue_task: true
+            } if message == "当前已完成 3 个对象，正在继续放置第 4 个"
+        ));
+
+        let json_reply_stop = parse_next(
+            r#"{"purpose":"回复","risk":"routine","step":{"action":"reply","message":"已暂停","continue_task":false}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            json_reply_stop.step,
+            Step::Reply {
+                continue_task: false,
+                ..
+            }
+        ));
 
         // Markdown fence wrapper is accepted cleanly.
         let fenced = parse_next("```ril\nR dbl 100 200 \"双击节点\"\n```").unwrap();
@@ -654,25 +761,42 @@ mod tests {
         assert!(compact.len() * 8 < raw_action.to_string().len());
 
         let mut old_hist = Vec::new();
-        let mut new_hist = Vec::new();
+        let mut log = HistoryLog::new(18, 10);
+        let mut stable_prefix_turns = 0usize;
+        let mut prev_prefix: Option<Vec<String>> = None;
         for i in 1..=80 {
             old_hist.push(format!("Step {i}: 放置小球. {}", raw_action));
-            new_hist.push(format!("Step {i}: 放置小球. {compact}"));
+            log.push(format!("Step {i}: 放置小球. {compact}"));
+            let cur = log.as_slice();
+            if let Some(prev) = &prev_prefix
+                && cur.len() > prev.len()
+                && cur[..prev.len()] == prev[..]
+            {
+                stable_prefix_turns += 1;
+            }
+            prev_prefix = Some(cur.to_vec());
         }
-        let windowed = bounded_history(&new_hist, 14);
-        assert_eq!(windowed.len(), 14);
-        assert_eq!(windowed[0], new_hist[0]);
-        assert!(windowed[1].contains("67 earlier"));
-        assert_eq!(windowed[13], new_hist[79]);
+        assert!(log.as_slice().len() <= 18);
+        assert_eq!(log.as_slice()[0], format!("Step 1: 放置小球. {compact}"));
+        assert!(log.as_slice()[1].contains("Folded"));
+        assert_eq!(
+            log.as_slice().last().unwrap(),
+            &format!("Step 80: 放置小球. {compact}")
+        );
+        // Batch hysteresis triggers ~8 compactions over 80 turns vs 66 with per-turn sliding.
+        assert!(log.compactions() <= 10);
+        assert!(stable_prefix_turns >= 70);
 
         let old_bytes = serde_json::to_string(&old_hist).unwrap().len();
-        let new_bytes = serde_json::to_string(&windowed).unwrap().len();
+        let new_bytes = serde_json::to_string(log.as_slice()).unwrap().len();
         eprintln!(
-            "Turn-80 history JSON: old={} B -> compact+windowed={} B (-{:.1}%)",
+            "Turn-80 hysteresis history: old={} B -> {} B (-{:.1}%), compactions={}, stable_prefix_turns={}/79",
             old_bytes,
             new_bytes,
-            (1.0 - new_bytes as f64 / old_bytes as f64) * 100.0
+            (1.0 - new_bytes as f64 / old_bytes as f64) * 100.0,
+            log.compactions(),
+            stable_prefix_turns,
         );
-        assert!(new_bytes * 20 < old_bytes);
+        assert!(new_bytes * 15 < old_bytes);
     }
 }

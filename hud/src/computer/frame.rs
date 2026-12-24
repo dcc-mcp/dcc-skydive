@@ -150,10 +150,12 @@ impl Frame {
     pub fn jpeg_with(&self, profile: JpegProfile) -> Result<String> {
         encode_jpeg(&self.image, self.size, profile)
     }
-    pub async fn jpeg_async(&self, profile: JpegProfile) -> Result<String> {
+    /// Launch off-thread JPEG encoding immediately so prompt construction and
+    /// read-only probes can run concurrently with image compression.
+    pub fn spawn_jpeg(&self, profile: JpegProfile) -> tokio::task::JoinHandle<Result<String>> {
         let image = Arc::clone(&self.image);
         let size = self.size;
-        tokio::task::spawn_blocking(move || encode_jpeg(&image, size, profile)).await?
+        tokio::task::spawn_blocking(move || encode_jpeg(&image, size, profile))
     }
     pub fn same_surface(&self, other: &Self) -> bool {
         self.same_window(other) && !self.changed(other)

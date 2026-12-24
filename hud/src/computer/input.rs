@@ -56,6 +56,15 @@ pub(super) enum Step {
     Ask {
         question: String,
     },
+    Reply {
+        message: String,
+        #[serde(default = "default_continue_task")]
+        continue_task: bool,
+    },
+}
+
+fn default_continue_task() -> bool {
+    true
 }
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
