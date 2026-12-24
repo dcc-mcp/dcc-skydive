@@ -65,7 +65,7 @@ function describeRoute(){
  const runtime=catalog.runtimes.find(item=>item.id===requested)
  const invalid=runtime?.status!=='ready'||(route==='helium'&&!hel)
  $('done').disabled=invalid
- const description=route==='helium'?'把每句原声发给 Helium。停止词在本机识别。':route==='codex'?'语音发给 Codex，定稿交给下方运行器。':computer?'本机转写。仅发送定稿文字与目标窗口画面。':$('shareText').checked?'本机转写。复杂请求自动发送文字。':'本机转写。发送文字前先询问。'
+ const description=route==='helium'?'把每句原声发给 Helium。停止词在本机识别。':route==='codex'?(requested==='codex'?'语音发给 Codex 实时通话，定稿交给所选 Codex 模型。':'注意：Codex 通话仍走 Codex 语音通道（消耗 Codex 配额），仅定稿交给下方运行器；切到「本机」可完全不走 Codex。'):computer?'本机离线语音（不走 Codex），仅发送定稿文字与目标窗口画面。':$('shareText').checked?'本机离线语音，复杂请求自动发送文字。':'本机离线语音，发送文字前先询问。'
  $('catalogStatus').textContent=runtime?.status==='checking'&&catalogRetries<6?'正在检测运行器…':invalid?'运行器未就绪，请刷新或切换。':description+(hel?' 首次使用会在 CueMesh 添加专用运行器。':'')
 }
 function applySettings(patch){
@@ -255,8 +255,8 @@ function refresh(){
  $('editor').disabled=blocked
  $('confirm').disabled=$('cancel').disabled=!pending||busy
  $('device').disabled=!!kind
- $('call').disabled=blocked||!!kind||!online||!ready||(choice.agent===heliumAgent&&prefs.speech!=='codex')
- $('call').title=choice.agent===heliumAgent&&prefs.speech!=='codex'?'Antigravity 使用本机离线语音或 Helium 原声，无需 Codex RTC 通话':'拨打 Codex 实时通话'
+ $('call').disabled=blocked||!!kind||!online||!ready||(choice.agent!=='codex'&&prefs.speech!=='codex')
+ $('call').title=choice.agent!=='codex'&&prefs.speech!=='codex'?'当前运行器使用本机离线语音（完全不走 Codex）；如需 Codex 实时通话请在设置中切换':'拨打 Codex 实时通话'
  $('interrupt').disabled=kind!=='rtc'||!listening
  $('limit').disabled=blocked||!target||!!limit
  $('scope').textContent=limit?'仅此窗口 · PID '+limit[0]+' / HWND '+limit[1]:target||'自动定位应用，修改前会核对目标。'
@@ -321,7 +321,7 @@ function audioLevel(e){
 }
 let catalogTimer,catalogRetries=0
 function selectRuntime(agent){
- if(agent===heliumAgent&&route==='codex')chooseRoute('local',true)
+ if(agent!=='codex'&&route==='codex')chooseRoute('local',true)
  requestCatalog(agent)
 }
 function requestCatalog(agent){

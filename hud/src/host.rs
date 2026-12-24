@@ -94,7 +94,7 @@ pub struct Model {
     pub(crate) label: String,
 }
 /// Only public catalog fields are deserialized. Do not open credential or config files.
-pub(crate) fn local_models() -> Vec<Model> {
+fn load_model_catalog_file(path: &std::path::Path) -> Vec<Model> {
     #[derive(Deserialize)]
     struct Cache {
         models: Vec<Entry>,
@@ -102,19 +102,12 @@ pub(crate) fn local_models() -> Vec<Model> {
     #[derive(Deserialize)]
     struct Entry {
         slug: String,
+        #[serde(default)]
         display_name: String,
+        #[serde(default)]
         visibility: String,
     }
-    let Some(home) = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(|s| PathBuf::from(s).join(".codex"))
-        })
-    else {
-        return vec![];
-    };
-    let Ok(file) = std::fs::File::open(home.join("models_cache.json")) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return vec![];
     };
     use std::io::Read;
@@ -124,13 +117,45 @@ pub(crate) fn local_models() -> Vec<Model> {
     cache
         .models
         .into_iter()
-        .filter(|m| m.visibility == "list" && !m.slug.is_empty() && m.slug.len() <= 200)
+        .filter(|m| {
+            (m.visibility.is_empty() || m.visibility == "list")
+                && !m.slug.is_empty()
+                && m.slug.len() <= 200
+        })
         .take(128)
         .map(|m| Model {
+            label: if m.display_name.is_empty() {
+                m.slug.clone()
+            } else {
+                m.display_name
+            },
             value: m.slug,
-            label: m.display_name,
         })
         .collect()
+}
+
+pub(crate) fn local_models() -> Vec<Model> {
+    let Some(home) = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|s| PathBuf::from(s).join(".codex"))
+        })
+    else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // Prefer custom/gateway desktop catalog (e.g. magpie-desktop-models.json)
+    // alongside Codex's default models_cache.json, deduplicating by slug.
+    for filename in ["magpie-desktop-models.json", "models_cache.json"] {
+        for model in load_model_catalog_file(&home.join(filename)) {
+            if seen.insert(model.value.clone()) {
+                out.push(model);
+            }
+        }
+    }
+    out
 }
 
 impl Desktop {
@@ -283,12 +308,11 @@ impl Host {
                 }
             }
         }
-        if self.desktop.is_none()
-            && id == "codex"
-            && o["models"].as_array().is_some_and(Vec::is_empty)
-        {
+        if self.desktop.is_none() && id == "codex" {
             for item in local_models() {
-                models.push(json!({"value":item.value,"label":item.label,"provider":id}));
+                if !models.iter().any(|m| m["value"] == item.value) {
+                    models.push(json!({"value":item.value,"label":item.label,"provider":id}));
+                }
             }
         }
         for item in o["models"].as_array().into_iter().flatten() {
@@ -498,5 +522,28 @@ mod tests {
         agents["agents"][0]["can_chat"] = json!(false);
         assert_eq!(availability(&agents, "codex"), Unavailable);
         assert_eq!(availability(&agents, "unconfigured"), Unavailable);
+    }
+
+    #[test]
+    fn model_catalog_loader_parses_gateway_and_hides_private_entries() {
+        let dir = std::env::temp_dir().join(format!("dcc-buddy-models-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("magpie-desktop-models.json");
+        std::fs::write(
+            &file,
+            r#"{"models":[
+                {"slug":"gpt-6.1-terra","display_name":"GPT-6.1 Terra","visibility":"list"},
+                {"slug":"workbuddy/hy4std","display_name":"","visibility":"list"},
+                {"slug":"secret-internal","display_name":"Hidden","visibility":"hide"}
+            ]}"#,
+        )
+        .unwrap();
+        let loaded = load_model_catalog_file(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].value, "gpt-6.1-terra");
+        assert_eq!(loaded[0].label, "GPT-6.1 Terra");
+        assert_eq!(loaded[1].value, "workbuddy/hy4std");
+        assert_eq!(loaded[1].label, "workbuddy/hy4std");
     }
 }

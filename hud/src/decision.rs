@@ -268,6 +268,9 @@ pub(crate) fn process(name: &str) -> String {
         "谷歌浏览器" | "googlechrome" => "chrome",
         "edge" | "microsoftedge" => "msedge",
         "布兰德" | "布伦德" => "blender",
+        "玛雅" => "maya",
+        "胡迪尼" => "houdini",
+        "3dmax" | "3dsmax" | "max" => "3dsmax",
         other => other,
     }
     .to_owned()
@@ -436,24 +439,95 @@ fn select_installed(apps: &[Value], name: &str) -> Result<Value> {
         })
         .collect();
     if matched.is_empty() {
+        let lower_prefix = format!("{} ", name.to_lowercase());
         matched = apps
             .iter()
             .filter(|a| {
                 a[launcher].is_string()
-                    && a["name"].as_str().is_some_and(|s| {
-                        s.to_lowercase()
-                            .starts_with(&format!("{} ", name.to_lowercase()))
-                    })
+                    && a["name"]
+                        .as_str()
+                        .is_some_and(|s| s.to_lowercase().starts_with(&lower_prefix))
             })
             .collect();
     }
     matched.sort_by_key(|e| e[launcher].as_str());
     matched.dedup_by_key(|e| e[launcher].as_str());
+    if matched.len() > 1
+        && let Some(latest) = pick_latest_versioned(&matched, name)
+    {
+        crate::diag::record(
+            "app.version_selected",
+            json!({
+                "requested": name,
+                "selected": latest["name"].as_str().unwrap_or_default(),
+                "candidates": matched.len(),
+            }),
+        );
+        return Ok(latest.clone());
+    }
+    if matched.len() > 1 {
+        let sample: Vec<&str> = matched
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .take(4)
+            .collect();
+        bail!(
+            "找到多个匹配「{name}」的应用（{}），请说出完整名称",
+            sample.join(" / ")
+        );
+    }
     ensure!(
         matched.len() == 1,
         "未找到唯一的已安装应用「{name}」，请说出完整名称"
     );
     Ok(matched[0].clone())
+}
+
+/// When a user says e.g. "打开 Maya" or "打开 3ds Max" on a machine with
+/// multiple installed versions (`Maya 2020`..`Maya 2027`), select the newest
+/// numeric version automatically instead of failing. Localized variants like
+/// `3ds Max 2027 - Brazilian Portuguese` are ignored if clean versioned apps
+/// exist.
+fn pick_latest_versioned<'a>(matched: &[&'a Value], name: &str) -> Option<&'a Value> {
+    let prefix = format!("{} ", name.trim().to_lowercase());
+    let mut versioned: Vec<(Vec<u64>, &'a Value)> = Vec::new();
+    for &entry in matched {
+        let display = entry["name"].as_str()?.trim();
+        let lower = display.to_lowercase();
+        let suffix = lower.strip_prefix(&prefix)?.trim();
+        if let Some(ver) = parse_version_tuple(suffix) {
+            versioned.push((ver, entry));
+        }
+    }
+    if versioned.is_empty() {
+        return None;
+    }
+    // Every other candidate must either also be a versioned variant (possibly
+    // with a language/edition suffix like `3ds Max 2027 - English`) of the
+    // same base app; never auto-pick across unrelated applications.
+    let all_same_family = matched.iter().all(|entry| {
+        entry["name"].as_str().is_some_and(|display| {
+            let lower = display.trim().to_lowercase();
+            lower
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(parse_version_tuple)
+                .is_some()
+        })
+    });
+    if !all_same_family {
+        return None;
+    }
+    versioned.sort_by(|a, b| a.0.cmp(&b.0));
+    versioned.last().map(|(_, entry)| *entry)
+}
+
+fn parse_version_tuple(raw: &str) -> Option<Vec<u64>> {
+    if raw.is_empty() || raw.len() > 24 {
+        return None;
+    }
+    let parts: Option<Vec<u64>> = raw.split('.').map(|p| p.parse::<u64>().ok()).collect();
+    parts.filter(|v| !v.is_empty())
 }
 
 async fn model(
@@ -933,5 +1007,31 @@ mod tests {
             .is_err()
         );
         assert!(!valid_app("app.exe --run | more"));
+    }
+
+    #[test]
+    fn select_installed_picks_latest_version_for_multi_version_dcc_apps() {
+        let launcher = if cfg!(target_os = "macos") {
+            "bundle_id"
+        } else {
+            "launch_path"
+        };
+        let apps = vec![
+            json!({"name": "Maya 2024", launcher: "C:/Maya2024/maya.exe"}),
+            json!({"name": "Maya 2027", launcher: "D:/Maya2027/maya.exe"}),
+            json!({"name": "Maya 2025", launcher: "C:/Maya2025/maya.exe"}),
+            json!({"name": "3ds Max 2024", launcher: "C:/Max2024/3dsmax.exe"}),
+            json!({"name": "3ds Max 2027 - English", launcher: "D:/Max2027/3dsmax.exe /L=ENU"}),
+            json!({"name": "3ds Max 2027", launcher: "D:/Max2027/3dsmax.exe"}),
+            json!({"name": "Adobe Photoshop", launcher: "C:/Adobe/ps.exe"}),
+            json!({"name": "Adobe Premiere", launcher: "C:/Adobe/pr.exe"}),
+        ];
+        let maya = select_installed(&apps, "Maya").unwrap();
+        assert_eq!(maya["name"], "Maya 2027");
+        let max = select_installed(&apps, "3ds Max").unwrap();
+        assert_eq!(max["name"], "3ds Max 2027");
+        // Unrelated apps sharing a brand prefix must still refuse and list candidates.
+        let err = select_installed(&apps, "Adobe").unwrap_err().to_string();
+        assert!(err.contains("Adobe Photoshop") && err.contains("Adobe Premiere"));
     }
 }

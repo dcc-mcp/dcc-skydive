@@ -233,21 +233,35 @@ impl Capture {
         } else {
             DownmixMode::StereoAverage.as_u8()
         }));
-        let stream = match conf.sample_format() {
+        let mut stream_config = conf.config();
+        #[cfg(windows)]
+        {
+            // WASAPI shared-mode default buffer_duration=0 allocates a minimal
+            // 10-20 ms ring buffer, which overflows under bursty RDP "Remote Audio"
+            // redirection. Request a 200 ms capture ring buffer and fall back to
+            // Default if the driver rejects Fixed.
+            stream_config.buffer_size =
+                cpal::BufferSize::Fixed((stream_config.sample_rate.0 / 5).max(FRAME as u32 * 4));
+        }
+        let build = |cfg: StreamConfig| match conf.sample_format() {
             SampleFormat::F32 => {
-                record::<f32>(&dev, conf.config(), tx, failed.clone(), downmix.clone())
+                record::<f32>(&dev, cfg, tx.clone(), failed.clone(), downmix.clone())
             }
             SampleFormat::I16 => {
-                record::<i16>(&dev, conf.config(), tx, failed.clone(), downmix.clone())
+                record::<i16>(&dev, cfg, tx.clone(), failed.clone(), downmix.clone())
             }
             SampleFormat::U16 => {
-                record::<u16>(&dev, conf.config(), tx, failed.clone(), downmix.clone())
+                record::<u16>(&dev, cfg, tx.clone(), failed.clone(), downmix.clone())
             }
             SampleFormat::I32 => {
-                record::<i32>(&dev, conf.config(), tx, failed.clone(), downmix.clone())
+                record::<i32>(&dev, cfg, tx.clone(), failed.clone(), downmix.clone())
             }
             _ => bail!("不支持此麦克风的音频格式"),
-        }?;
+        };
+        let stream = match build(stream_config) {
+            Ok(s) => s,
+            Err(_) => build(conf.config())?,
+        };
         stream.play()?;
         crate::diag::record("audio.open", serde_json::json!(&info));
         Ok(Self {
@@ -484,5 +498,36 @@ mod tests {
             }
         }
         assert!(peak > 0.42, "speech tone over-attenuated: {peak}");
+    }
+
+    #[tokio::test]
+    #[ignore = "live local microphone probe for diagnosing capture frame rate"]
+    async fn capture_probe_default_mic() -> Result<()> {
+        let mut cap = Capture::open("")?;
+        let start = std::time::Instant::now();
+        let mut frames = 0usize;
+        while start.elapsed() < std::time::Duration::from_secs(2) {
+            if tokio::time::timeout(std::time::Duration::from_millis(200), cap.frames.recv())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                frames += 1;
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        eprintln!(
+            "PROBE device={} rate={} ch={} fmt={} frames={} elapsed={:.2}s fps={:.1} ({:.1}% of 50fps)",
+            cap.info.name,
+            cap.info.sample_rate,
+            cap.info.channels,
+            cap.info.sample_format,
+            frames,
+            elapsed,
+            frames as f64 / elapsed,
+            100.0 * (frames as f64 / elapsed) / 50.0
+        );
+        Ok(())
     }
 }

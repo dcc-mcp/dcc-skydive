@@ -5,7 +5,7 @@
  */
 
 export const FRAME_DURATION_SEC = 0.02;
-export const JITTER_HEADROOM_SEC = 0.036;
+export const JITTER_HEADROOM_SEC = 0.056;
 export const MAX_BACKLOG_SEC = 0.24;
 export const ECHO_HANGOVER_MS = 260;
 
