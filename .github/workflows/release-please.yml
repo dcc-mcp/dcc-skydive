@@ -1,0 +1,109 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-please-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify release configuration and version parity
+        run: |
+          python3 -B scripts/sync_release_lockfiles.py --check
+          python3 -B -m unittest discover -s scripts -p test_release_config.py
+
+  release-please:
+    name: Release Please (PR, tag & draft release)
+    needs: [validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+      version: ${{ steps.rp.outputs.version }}
+      sha: ${{ steps.rp.outputs.sha || github.sha }}
+      has_pat: ${{ steps.auth.outputs.has_pat }}
+    steps:
+      - name: Detect release token capabilities
+        id: auth
+        env:
+          PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$PAT" ]]; then
+            echo "has_pat=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_pat=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
+        id: rp
+        with:
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      - name: Locate open release PR for lockfile sync
+        id: pr_info
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --label "autorelease: pending" --json headRefName --jq '.[0].headRefName // ""')"
+          if [[ -z "$branch" ]]; then
+            branch="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head "release-please--branches--main" --json headRefName --jq '.[0].headRefName // ""')"
+          fi
+          echo "head_branch=$branch" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.pr_info.outputs.head_branch != ''
+        with:
+          ref: ${{ steps.pr_info.outputs.head_branch }}
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
+          fetch-depth: 1
+      - name: Sync Cargo and npm lockfiles on open release PR
+        if: steps.pr_info.outputs.head_branch != ''
+        shell: bash
+        env:
+          HEAD_BRANCH: ${{ steps.pr_info.outputs.head_branch }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/sync_release_lockfiles.py --write
+          if [[ -n "$(git status --porcelain Cargo.lock hud/Cargo.lock hud/web/package-lock.json)" ]]; then
+            version="$(python3 -B scripts/sync_release_lockfiles.py --print-version)"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.lock hud/Cargo.lock hud/web/package-lock.json
+            git commit -m "chore(release): sync lockfiles for v${version}"
+            git push origin "HEAD:${HEAD_BRANCH}"
+          fi
+
+  publish-release:
+    name: Build, verify and publish release (GITHUB_TOKEN fallback)
+    needs: [release-please]
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.has_pat != 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/checks.yml
+    with:
+      release_tag: ${{ needs.release-please.outputs.tag_name }}
+      release_sha: ${{ needs.release-please.outputs.sha }}
+    secrets: inherit
