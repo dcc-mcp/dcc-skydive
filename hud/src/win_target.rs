@@ -5,9 +5,10 @@ use windows_sys::Win32::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_BOTTOM,
+        HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     },
 };
 
@@ -33,23 +34,37 @@ pub fn show_without_activation(win: &Window) {
     }
 }
 
+/// Returns true only when this process's own window currently holds OS focus.
+/// Never triggers when the user switches to another external application.
+pub fn foreground_is_self() -> bool {
+    // SAFETY: Win32 read-only foreground query on current desktop.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid != 0 && pid == std::process::id()
+    }
+}
+
 /// Keep capture and hotkeys alive while giving the authorized app a clear
 /// physical input path. Only move our own panel, never the target window.
 pub fn yield_pointer(win: &Window, active: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_BOTTOM, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    };
+    let hwnd = win.hwnd() as _;
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
     // SAFETY: the event loop owns the live panel and uses no external HWND.
     unsafe {
-        SetWindowPos(
-            win.hwnd() as _,
-            if active { HWND_BOTTOM } else { HWND_TOPMOST },
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
-        );
+        if active {
+            // Strip WS_EX_TOPMOST (including owned WebView2 popups) before
+            // moving to the bottom of Z-order so dcc-cua's occlusion fence
+            // never sees our panel above the target window.
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+        } else {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        }
     }
 }
 

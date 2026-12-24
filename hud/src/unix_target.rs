@@ -20,6 +20,9 @@ pub fn overlay(window: &Window, rect: Option<[i32; 4]>) {
 pub fn show_without_activation(window: &Window) {
     window.set_visible(true);
 }
+pub fn foreground_is_self() -> bool {
+    false
+}
 pub fn yield_pointer(window: &Window, active: bool) {
     window.set_always_on_top(!active);
 }

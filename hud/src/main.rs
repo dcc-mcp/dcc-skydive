@@ -1048,10 +1048,17 @@ impl App {
                     choice = if agent == helium::AGENT {
                         helium::choice()
                     } else {
-                        host::Choice {
+                        let mut next = host::Choice {
                             agent,
                             ..Default::default()
+                        };
+                        if next.agent == "codex" {
+                            preferences::apply_default_codex_model(
+                                &mut next,
+                                &host::local_models(),
+                            );
                         }
+                        next
                     }
                 }
                 let host = self.agent.host.clone();
@@ -1241,12 +1248,20 @@ impl App {
         }
         match op {
             "computer_yield" => {
-                if self.computer_updates.is_some() {
+                if let Some(updates) = &self.computer_updates {
+                    if let Ok(rect) = serde_json::from_value::<[i32; 4]>(value["rect"].clone())
+                        && let Some(live_area) = panel_position::Rect::from_rect(rect)
+                    {
+                        self.work_area = Some(live_area);
+                    }
                     let yield_now = value["active"] == true
                         && panel_position::needs_yield(&self.panel, self.work_area);
-                    if yield_now != self.yielded {
+                    if yield_now || yield_now != self.yielded {
                         platform::yield_pointer(&self.panel, yield_now);
                         self.yielded = yield_now;
+                    }
+                    if let Some(seq) = value["seq"].as_u64() {
+                        updates.acknowledge_yield(seq);
                     }
                 }
                 return Ok(());

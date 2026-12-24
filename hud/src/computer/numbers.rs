@@ -310,7 +310,7 @@ impl Fields {
             }
             if focus != Some(i) {
                 let [x, y] = fields[i].point;
-                let input = InputWindow::acquire(turn.emit);
+                let input = InputWindow::acquire(turn.emit, &turn.updates, Some(frame.rect)).await;
                 let current = frame.refresh(visual).await?;
                 ensure!(frame.same_surface(&current), "数值输入前窗口已变化，未继续");
                 send(
@@ -331,7 +331,7 @@ impl Fields {
             let following = self.fields[i + 1..].iter().any(|f| f.value != f.before);
             focus = following.then_some(i + 1);
             {
-                let _clear = InputWindow::acquire(turn.emit);
+                let _clear = InputWindow::acquire(turn.emit, &turn.updates, Some(frame.rect)).await;
                 for action in field.keys(following) {
                     let current = Frame::read(visual).await?;
                     ensure!(

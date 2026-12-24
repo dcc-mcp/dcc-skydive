@@ -296,10 +296,10 @@ impl Peer {
             }
             ensure!(
                 pairs > 0,
-                "RTC 未接通，未选中可用音频路径。仍可使用本地语音。"
+                "RTC 未接通，未选中可用音频路径。请改用「Desktop WebRTC」或切换「本机识别」（离线语音无需 RTC）。"
             );
             anyhow::bail!(
-                "RTC 未接通 · {pairs} 条候选路径，{sent} 次检查，{replies} 次应答，选中 {selected} 条。仍可使用本地语音。"
+                "RTC 未接通 · {pairs} 条候选路径，{sent} 次检查，{replies} 次应答，选中 {selected} 条。请改用「Desktop WebRTC」或切换「本机识别」。"
             )
         }
         let connected = result??;
@@ -328,6 +328,17 @@ impl Peer {
             prev_padding_packets: 0,
         };
         self.mic.write_sample(self.ssrc, 111, &sample, &[]).await?;
+        Ok(())
+    }
+    pub async fn send_greeting(&self) -> Result<()> {
+        let event = serde_json::json!({
+            "type": "response.create",
+            "response": {
+                "modalities": ["audio", "text"],
+                "instructions": "通话刚刚接通。请用简短亲切的一句话向用户打招呼（例如“你好，已接通，请说吧”），然后等待用户指令。不要调用工具，不要声称执行了任何操作。"
+            }
+        });
+        self.events.send_text(&event.to_string()).await?;
         Ok(())
     }
     pub async fn cancel_audio(&self, response: &str) -> Result<()> {

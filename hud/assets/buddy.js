@@ -42,12 +42,13 @@ function computerChoice(enabled){
  describeRoute()
 }
 const sound=name=>{if(prefs.sounds)window.playBuddySound(name)}
+const startRing=()=>{if(prefs.sounds&&!silent&&window.startBuddyRing)window.startBuddyRing()}
+const stopRing=()=>{if(window.stopBuddyRing)window.stopBuddyRing()}
 function chooseRoute(next,selected=false){
  const previous=route
  route=next
  if(selected&&previous!==next){
    if(next==='codex')computerChoice(true)
-   else if(previous==='codex'&&!prefs.computer)computerChoice(false)
  }
  for(const b of $('sources').children)b.setAttribute('aria-pressed',String(b.dataset.route===route))
  $('shareRow').hidden=route!=='local'||computer
@@ -254,12 +255,14 @@ function refresh(){
  $('editor').disabled=blocked
  $('confirm').disabled=$('cancel').disabled=!pending||busy
  $('device').disabled=!!kind
- $('call').disabled=blocked||!!kind||!online||!ready
+ $('call').disabled=blocked||!!kind||!online||!ready||(choice.agent===heliumAgent&&prefs.speech!=='codex')
+ $('call').title=choice.agent===heliumAgent&&prefs.speech!=='codex'?'Antigravity 使用本机离线语音或 Helium 原声，无需 Codex RTC 通话':'拨打 Codex 实时通话'
  $('interrupt').disabled=kind!=='rtc'||!listening
  $('limit').disabled=blocked||!target||!!limit
  $('scope').textContent=limit?'仅此窗口 · PID '+limit[0]+' / HWND '+limit[1]:target||'自动定位应用，修改前会核对目标。'
  $('route').hidden=!$('route').textContent||!['chat','settings'].includes(page)
- const brain=choice.agent===heliumAgent?'Helium '+choice.effort:(choice.model||choice.agent||'codex')
+ const modelLabel=choice.model||choice.agent||'codex'
+ const brain=choice.agent===heliumAgent?'Helium '+choice.effort:(choice.effort?modelLabel+' · '+choice.effort:modelLabel)
  $('picker').textContent=speechName[prefs.speech]+' → '+brain
  $('picker').ariaLabel='语音与执行设置'
  $('voice').title=voiceOn?'挂断语音':nativeControl?'Codex 通话 · '+brain+' 决策，按需共享目标窗口并直接操作':prefs.speech==='codex'?'拨打 Codex 通话 · '+brain:prefs.speech==='helium'?'向 Helium 发送原声指令':'开启本机语音'
@@ -317,6 +320,10 @@ function audioLevel(e){
  if(!meter.frame){meter.previous=meter.at-16;meter.frame=requestAnimationFrame(drawOrb)}
 }
 let catalogTimer,catalogRetries=0
+function selectRuntime(agent){
+ if(agent===heliumAgent&&route==='codex')chooseRoute('local',true)
+ requestCatalog(agent)
+}
 function requestCatalog(agent){
  clearTimeout(catalogTimer)
  catalogRetries=0
@@ -490,6 +497,7 @@ window.receive=e=>{
    case 'configured':{
      const changed=e.prefs.sounds!==prefs.sounds
      choice=e.choice;prefs=e.prefs;armed=false
+     if(!prefs.sounds)stopRing()
      if(changed&&prefs.sounds)sound('mic-on')
      if(page==='modelsPanel'){panel('chat');notice('语音与执行设置已更新')}
      break
@@ -520,13 +528,21 @@ window.receive=e=>{
    case 'bound':$('route').textContent=e.binding;$('route').title=e.binding;break
    case 'starting':
      kind=e.kind;listening=muted=speaking=sampleOutput=false;resetOrb()
+     if(kind==='rtc'){startRing();notice('正在拨号连接…','',0)}
      if(kind==='file')notice('正在回放测试录音…','',0)
      if(kind==='rtc'&&page==='settings')panel()
      break
-   case 'listening':listening=true;if(!e.sample)sound(e.rtc?'call-connect':'mic-on');break
+   case 'listening':
+     stopRing()
+     listening=true
+     if(!e.sample)sound(e.rtc?'call-connect':'mic-on')
+     if(!e.sample&&!e.fixture){
+       notice(e.rtc?'已接通，你好！请直接说出你想做的事。':'语音已开启，我在听，请直接说。','good',4200)
+     }
+     break
    case 'sample_output':sampleOutput=true;resetOrb();break
    case 'mute':if(muted!==e.muted)sound(e.muted?'mic-off':'mic-on');muted=e.muted;if(!speaking)resetOrb();break
-   case 'output':if(silent!==e.muted)sound(e.muted?'speaker-off':'speaker-on');silent=e.muted;if(silent&&speaking)resetOrb();break
+   case 'output':if(silent!==e.muted)sound(e.muted?'speaker-off':'speaker-on');silent=e.muted;if(silent){stopRing();if(speaking)resetOrb()};break
    case 'partial':
      if(draft||localOnly&&localHint&&page!=='chat')break
      if(page==='chat'){
@@ -573,6 +589,7 @@ window.receive=e=>{
      target='';$('route').textContent=''
      busy=false;approval();notice(msg,'warn',6200);log(msg,'warn');break
    case 'ended':
+     stopRing()
      if(['mic','rtc','ptt'].includes(kind)&&listening)sound(kind==='rtc'?'call-end':'mic-off')
      if(kind==='file'&&!busy&&!localHint)notice()
      kind='';listening=muted=speaking=responsePending=sampleOutput=false;resetOrb()
@@ -580,6 +597,7 @@ window.receive=e=>{
      if(e.error){notice(e.error,'warn',6800);log(e.error,'warn')}
      break
    case 'stopped':
+     stopRing()
      if(busy||pending||draft||responsePending)sound('mic-off')
      armed=false;localHint=false;consent();resetOrb()
      target='';busy=responsePending=false;approval();$('route').textContent='';$('clear').hidden=true
@@ -633,9 +651,9 @@ $('computer').onclick=()=>computerChoice(!computer)
 $('direct').onclick=()=>applySettings({direct:!prefs.direct,computer:false,call_control:false})
 $('sounds').onclick=()=>applySettings({sounds:!prefs.sounds})
 for(const b of $('sources').children)b.onclick=()=>chooseRoute(b.dataset.route,true)
-$('pickHelium').onclick=()=>requestCatalog(heliumAgent)
-$('pickClaude').onclick=()=>requestCatalog('claude-code')
-$('pickCodex').onclick=()=>requestCatalog('codex')
+$('pickHelium').onclick=()=>selectRuntime(heliumAgent)
+$('pickClaude').onclick=()=>selectRuntime('claude-code')
+$('pickCodex').onclick=()=>selectRuntime('codex')
 $('shareText').onchange=describeRoute
 $('stop').onclick=()=>dispatch('stop')
 $('exit').onclick=()=>dispatch('close')
@@ -646,7 +664,7 @@ $('call').onclick=()=>dispatch('call',{device:$('device').value})
 $('interrupt').onclick=()=>dispatch('interrupt')
 $('device').onchange=()=>dispatch('device',{name:$('device').value})
 $('limit').onclick=()=>dispatch('limit')
-$('runtime').onchange=()=>requestCatalog($('runtime').value)
+$('runtime').onchange=()=>selectRuntime($('runtime').value)
 $('reload').onclick=()=>requestCatalog($('runtime').value||choice.agent)
 $('done').onclick=()=>{
  if(!catalog||catalog.choice.agent!==requested)return

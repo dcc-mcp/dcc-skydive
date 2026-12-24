@@ -11,6 +11,14 @@ pub(super) struct Rect {
     height: i64,
 }
 impl Rect {
+    pub(super) fn from_rect(rect: [i32; 4]) -> Option<Self> {
+        (rect[2] > 0 && rect[3] > 0).then_some(Self {
+            x: rect[0].into(),
+            y: rect[1].into(),
+            width: rect[2].into(),
+            height: rect[3].into(),
+        })
+    }
     fn panel(win: &Window) -> Option<Self> {
         let origin = win.outer_position().ok()?;
         let size = win.outer_size();

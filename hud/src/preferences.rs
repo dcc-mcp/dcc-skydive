@@ -73,16 +73,7 @@ impl Preferences {
         prefs
     }
     fn prefer_terra(&mut self, models: &[crate::host::Model]) {
-        const TERRA: &str = "gpt-6.1-terra";
-        if self.choice.agent == "codex"
-            && self.choice.model.is_empty()
-            && models.iter().any(|item| item.value == TERRA)
-        {
-            self.choice.model = TERRA.into();
-            if self.choice.effort.is_empty() {
-                self.choice.effort = "low".into();
-            }
-        }
+        apply_default_codex_model(&mut self.choice, models);
     }
 
     fn resolve(
@@ -167,6 +158,19 @@ impl Preferences {
             return Err(error.into());
         }
         Ok(())
+    }
+}
+
+pub(crate) fn apply_default_codex_model(choice: &mut Choice, models: &[crate::host::Model]) {
+    const TERRA: &str = "gpt-6.1-terra";
+    if choice.agent == "codex"
+        && choice.model.is_empty()
+        && models.iter().any(|item| item.value == TERRA)
+    {
+        choice.model = TERRA.into();
+        if choice.effort.is_empty() {
+            choice.effort = "low".into();
+        }
     }
 }
 

@@ -26,10 +26,16 @@ pub use preview::Preview;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+    sync::{Notify, watch},
+    time::sleep,
+};
 
 pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol.
 For subsequent live voice turns (voice_live_call), return ONLY one JSON object. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. Use the following routes in order.
@@ -177,6 +183,9 @@ pub struct Updates {
     words: Arc<Mutex<Option<Vec<String>>>>,
     awaiting: Arc<watch::Sender<bool>>,
     review: focus::Review,
+    yield_seq: Arc<AtomicU64>,
+    yield_done: Arc<AtomicU64>,
+    yield_notify: Arc<Notify>,
 }
 impl Default for Updates {
     fn default() -> Self {
@@ -184,10 +193,32 @@ impl Default for Updates {
             words: Arc::new(Mutex::new(Some(Vec::new()))),
             awaiting: Arc::new(watch::channel(false).0),
             review: focus::Review::default(),
+            yield_seq: Arc::new(AtomicU64::new(0)),
+            yield_done: Arc::new(AtomicU64::new(0)),
+            yield_notify: Arc::new(Notify::new()),
         }
     }
 }
 impl Updates {
+    pub fn next_yield_seq(&self) -> u64 {
+        self.yield_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    pub fn acknowledge_yield(&self, seq: u64) {
+        self.yield_done.fetch_max(seq, Ordering::AcqRel);
+        self.yield_notify.notify_waiters();
+    }
+    async fn wait_yield_ack(&self, seq: u64) {
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            while self.yield_done.load(Ordering::Acquire) < seq {
+                let notified = self.yield_notify.notified();
+                if self.yield_done.load(Ordering::Acquire) >= seq {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
     pub fn pending_focus(&self) -> bool {
         self.review.pending()
     }
@@ -292,8 +323,14 @@ fn status(emit: &Emit, text: &str) {
 
 struct InputWindow<'a>(&'a Emit);
 impl<'a> InputWindow<'a> {
-    fn acquire(emit: &'a Emit) -> Self {
-        emit(json!({"op":"computer_yield","active":true}));
+    /// Demote DCC Buddy's own floating window synchronously before reading a
+    /// pre-input frame or dispatching mouse/keyboard input to `target_rect`.
+    async fn acquire(emit: &'a Emit, updates: &Updates, target_rect: Option<[i32; 4]>) -> Self {
+        let seq = updates.next_yield_seq();
+        emit(json!({"op":"computer_yield","active":true,"seq":seq,"rect":target_rect}));
+        updates.wait_yield_ack(seq).await;
+        #[cfg(windows)]
+        sleep(Duration::from_millis(24)).await;
         Self(emit)
     }
 }
@@ -301,6 +338,22 @@ impl Drop for InputWindow<'_> {
     fn drop(&mut self) {
         (self.0)(json!({"op":"computer_yield","active":false}));
     }
+}
+
+/// If DCC Buddy's own floating HUD accidentally holds OS keyboard focus (for
+/// example right after clicking the voice or mute button), return focus to the
+/// authorized target window. Never steals focus from another external app.
+async fn reclaim_self_focus(lease: &mut Lease, mode: &watch::Receiver<Mode>) -> Result<()> {
+    if !crate::platform::foreground_is_self() {
+        return Ok(());
+    }
+    running(mode)?;
+    let _ = lease
+        .call("change_window_state", json!({"operation":"activate"}))
+        .await;
+    sleep(Duration::from_millis(120)).await;
+    crate::timing::mark("self_focus_returned");
+    Ok(())
 }
 
 struct Turn<'a> {
@@ -536,10 +589,14 @@ impl Turn<'_> {
                 history.push("Switched to the exact, authorized application window or its file dialog. Reinspect.".to_owned());
             }
             let frame = {
-                let _clear = self
-                    .exchange
-                    .as_ref()
-                    .map(|_| InputWindow::acquire(self.emit));
+                let _clear = if self.exchange.is_some() {
+                    Some(InputWindow::acquire(self.emit, &self.updates, None).await)
+                } else {
+                    None
+                };
+                if after_input.is_none() {
+                    reclaim_self_focus(lease, self.mode).await?;
+                }
                 match after_input.take() {
                     Some(frame) => frame,
                     None if self.exchange.is_some() => {
@@ -769,9 +826,11 @@ impl Turn<'_> {
             if unchanged > 0 && last_action.as_ref() == Some(&action) {
                 bail!("界面未变化，已阻止重复输入")
             }
-            // Reasoning does not grant input. Replace the observation immediately
-            // before dispatch and re-plan if layout, focus or the task changed.
-            let clear = InputWindow::acquire(self.emit);
+            // Reasoning does not grant input. Synchronously demote our own
+            // floating HUD before replacing the observation and dispatching so
+            // dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
+            let clear = InputWindow::acquire(self.emit, &self.updates, Some(frame.rect)).await;
+            reclaim_self_focus(lease, self.mode).await?;
             let fresh = frame.refresh(lease).await?;
             running(self.mode)?;
             let changed_goal = self.updates.merge(&mut self.goal);
@@ -826,7 +885,6 @@ impl Turn<'_> {
             {
                 stage.note_location();
             }
-            drop(clear);
             *actions += 1;
             running(self.mode)?;
             if matches!(next.step,Step::Click{ref modifiers,..} if modifiers.is_empty())
@@ -836,6 +894,7 @@ impl Turn<'_> {
                     .is_some_and(|s| s.source_editor(&lease.target))
                 && menu::after_click(self, lease).await?
             {
+                drop(clear);
                 *actions += 1;
                 last_action = None;
                 history.push("The selected-object export dialog appeared in a separate window after the menu command. Verify it before entering the assigned location.".to_owned());
@@ -846,6 +905,7 @@ impl Turn<'_> {
             if self.exchange.is_none() {
                 after_input = Some(Frame::after(lease, receipt, &fresh).await?);
             }
+            drop(clear);
             let recorded = if matches!(next.step, Step::ExchangePath { .. }) {
                 "authorized file location".into()
             } else {
@@ -995,6 +1055,33 @@ mod tests {
         assert!(running(&rx).is_err());
         drop(tx);
         assert!(running(&rx).is_err());
+    }
+
+    #[tokio::test]
+    async fn input_window_awaits_synchronous_yield_ack_with_live_rect() {
+        let updates = Updates::default();
+        let ack_updates = updates.clone();
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_cb = seen.clone();
+        let emit: Emit = Arc::new(move |val| {
+            seen_cb.lock().unwrap().push(val.clone());
+            if val["op"] == "computer_yield" && val["active"] == true {
+                let seq = val["seq"].as_u64().unwrap();
+                let u = ack_updates.clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(5)).await;
+                    u.acknowledge_yield(seq);
+                });
+            }
+        });
+        let guard = InputWindow::acquire(&emit, &updates, Some([10, 20, 1280, 720])).await;
+        assert_eq!(updates.yield_done.load(Ordering::Acquire), 1);
+        drop(guard);
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["active"], true);
+        assert_eq!(events[0]["rect"], json!([10, 20, 1280, 720]));
+        assert_eq!(events[1]["active"], false);
     }
 
     #[tokio::test]

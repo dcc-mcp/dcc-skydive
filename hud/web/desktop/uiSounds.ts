@@ -15,6 +15,8 @@ export type UiSoundKind =
   | 'pin-drop';
 
 let sharedCtx: AudioContext | null = null;
+let ringTimer: ReturnType<typeof setInterval> | null = null;
+let ringActiveNodes: Array<{ osc: OscillatorNode; gain: GainNode }> = [];
 
 function isUiSoundsEnabled(): boolean {
   if (typeof window === 'undefined') return false;
@@ -106,4 +108,80 @@ export function playUiSound(kind: UiSoundKind): void {
       playTone(ctx, 740, 980, 0.055, 0, 0.045, 'sine');
       break;
   }
+}
+
+function stopRingNodes(): void {
+  const ctx = sharedCtx;
+  for (const { osc, gain } of ringActiveNodes) {
+    try {
+      if (ctx) {
+        const now = ctx.currentTime;
+        gain.gain.cancelScheduledValues?.(now);
+        gain.gain.setValueAtTime(0.0001, now);
+      }
+      osc.stop();
+    } catch {
+      // Oscillator may have already finished.
+    }
+    try {
+      osc.disconnect();
+      gain.disconnect();
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+  ringActiveNodes = [];
+}
+
+function playRingBurst(ctx: AudioContext): void {
+  stopRingNodes();
+  const start = ctx.currentTime;
+  const durationSec = 0.85;
+  const peakGain = 0.024;
+  // Soft warm dual-tone ringback (440 Hz + 480 Hz) with smooth attack/release.
+  for (const freq of [440, 480]) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, start);
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.exponentialRampToValueAtTime(peakGain, start + 0.035);
+    gain.gain.setValueAtTime(peakGain, start + durationSec - 0.06);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + durationSec);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + durationSec + 0.02);
+    ringActiveNodes.push({ osc, gain });
+  }
+}
+
+/** Play a subtle repeating phone ringback tone while a live call is dialing. */
+export function startDialTone(): void {
+  stopDialTone();
+  if (!isUiSoundsEnabled()) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  playRingBurst(ctx);
+  ringTimer = setInterval(() => {
+    if (!isUiSoundsEnabled()) {
+      stopDialTone();
+      return;
+    }
+    const activeCtx = getAudioContext();
+    if (!activeCtx) {
+      stopDialTone();
+      return;
+    }
+    playRingBurst(activeCtx);
+  }, 3000);
+}
+
+/** Immediately stop any active dialing ringback tone and release nodes. */
+export function stopDialTone(): void {
+  if (ringTimer !== null) {
+    clearInterval(ringTimer);
+    ringTimer = null;
+  }
+  stopRingNodes();
 }

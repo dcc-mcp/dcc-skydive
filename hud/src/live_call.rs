@@ -137,10 +137,8 @@ impl Conversation {
     pub fn choose(&mut self, choice: crate::host::Choice) {
         if self.choice != choice {
             self.contract = Arc::default();
-            self.audio_session = Default::default()
-        }
-        if self.choice.agent != choice.agent {
             self.session = Arc::default();
+            self.audio_session = Default::default();
         }
         self.choice = choice;
     }
@@ -475,6 +473,9 @@ impl Conversation {
                 if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
                 let mut capture=Capture::open(&device)?;
                 let mut speaker=Some(Speaker::open(output_muted.clone())?);
+                if !output_muted.load(Ordering::Acquire) {
+                    let _ = peer.send_greeting().await;
+                }
                 let mut mic_started=false;
                 let mut playback=PlaybackGate::default();
                 emit(json!({"op":"mute","muted":muted}));
