@@ -82,16 +82,11 @@ impl Dial {
         let id = self.id;
         timing::mark("desktop_peer_start");
         emit(json!({"op":"rtc_open","id":id,"silent":muted_output.load(Ordering::Acquire)}));
-        let result = self.negotiate(&mut mode, emit, &muted_output).await;
+        let result = self.negotiate(&mut mode, emit).await;
         emit(json!({"op":"rtc_close","id":id}));
         result
     }
-    async fn negotiate(
-        &mut self,
-        mode: &mut watch::Receiver<Mode>,
-        emit: &Emit,
-        muted_output: &AtomicBool,
-    ) -> Result<()> {
+    async fn negotiate(&mut self, mode: &mut watch::Receiver<Mode>, emit: &Emit) -> Result<()> {
         if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
             return Ok(());
         }
@@ -173,9 +168,6 @@ impl Dial {
             ensure!(!self.events.is_closed(),"通话窗口已关闭");
             if mode.has_changed().is_err() || matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
             emit(json!({"op":"rtc_admit","id":self.id}));
-            if self.sample.is_none() && !muted_output.load(Ordering::Acquire) {
-                emit(json!({"op":"rtc_greet","id":self.id}));
-            }
             timing::mark("desktop_connected");
             self.stream(&client,call,&session,muted,mode,emit).await
         }.await;

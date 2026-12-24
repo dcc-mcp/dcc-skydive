@@ -1,11 +1,13 @@
 import { createRoot } from 'react-dom/client'
 import { AgentModelSelector } from './AgentModelSelector'
-import { playUiSound, startDialTone, stopDialTone } from './desktop/uiSounds'
+import { playUiSound } from './desktop/uiSounds'
+import { playConnectedChime, startDialTone, stopDialTone } from './dialTone'
 import { handleVoicePeer } from './voicePeer'
 
 window.playBuddySound = playUiSound
 window.startBuddyRing = startDialTone
 window.stopBuddyRing = stopDialTone
+window.playBuddyConnected = playConnectedChime
 window.buddyPeer = handleVoicePeer
 
 const root = createRoot(document.getElementById("models")!)

@@ -397,7 +397,7 @@ impl Conversation {
             "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-buddy"});
         if self.computer {
             body["context"] = json!(
-                "DCC Buddy Computer Use. The local client alone controls the authorized window. Acknowledge speech briefly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
+                "DCC Buddy Computer Use. The local client alone controls the authorized window. When the user speaks, acknowledge briefly and warmly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
             );
         }
         if let Some(tag) = target {
@@ -473,9 +473,6 @@ impl Conversation {
                 if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
                 let mut capture=Capture::open(&device)?;
                 let mut speaker=Some(Speaker::open(output_muted.clone())?);
-                if !output_muted.load(Ordering::Acquire) {
-                    let _ = peer.send_greeting().await;
-                }
                 let mut mic_started=false;
                 let mut playback=PlaybackGate::default();
                 emit(json!({"op":"mute","muted":muted}));

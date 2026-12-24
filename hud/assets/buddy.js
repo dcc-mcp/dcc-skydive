@@ -535,9 +535,14 @@ window.receive=e=>{
    case 'listening':
      stopRing()
      listening=true
-     if(!e.sample)sound(e.rtc?'call-connect':'mic-on')
+     if(!e.sample){
+       if(e.rtc&&prefs.sounds&&!silent&&window.playBuddyConnected)window.playBuddyConnected()
+       else sound(e.rtc?'call-connect':'mic-on')
+     }
      if(!e.sample&&!e.fixture){
-       notice(e.rtc?'已接通，你好！请直接说出你想做的事。':'语音已开启，我在听，请直接说。','good',4200)
+       const greeting=e.rtc?'已接通，你好！请直接说出你想做的事。':'语音已开启，我在听，请直接说。'
+       notice(greeting,'good',4200)
+       log(greeting,'note',false)
      }
      break
    case 'sample_output':sampleOutput=true;resetOrb();break

@@ -6,7 +6,10 @@ import { transformSync } from 'esbuild'
 // Exercise the actual pinned Desktop scheduler without an OS playback device.
 const source = readFileSync(new URL('./desktop/uiSounds.ts', import.meta.url), 'utf8')
 const {code} = transformSync(source, {loader:'ts', format:'esm'})
-const {playUiSound, setUiSoundsEnabled, startDialTone, stopDialTone} = await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'))
+const {playUiSound, setUiSoundsEnabled} = await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'))
+const dialSource = readFileSync(new URL('./dialTone.ts', import.meta.url), 'utf8')
+const {code: dialCode} = transformSync(dialSource, {loader:'ts', format:'esm'})
+const {startDialTone, stopDialTone, playConnectedChime} = await import('data:text/javascript;base64,'+Buffer.from(dialCode).toString('base64'))
 
 test('button sounds respect mute, share a context and have bounded envelopes', () => {
   let contexts=0, setting, activeCtx
@@ -109,6 +112,10 @@ test('dial ringback tone plays soft dual-tone bursts, respects mute, and stops c
 
     stopDialTone()
     assert.equal(stopped, 2)
+
+    const beforeChime = notes.length
+    playConnectedChime()
+    assert.equal(notes.length - beforeChime, 3)
   } finally {
     stopDialTone()
     delete globalThis.AudioContext

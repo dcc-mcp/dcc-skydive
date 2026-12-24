@@ -330,17 +330,6 @@ impl Peer {
         self.mic.write_sample(self.ssrc, 111, &sample, &[]).await?;
         Ok(())
     }
-    pub async fn send_greeting(&self) -> Result<()> {
-        let event = serde_json::json!({
-            "type": "response.create",
-            "response": {
-                "modalities": ["audio", "text"],
-                "instructions": "通话刚刚接通。请用简短亲切的一句话向用户打招呼（例如“你好，已接通，请说吧”），然后等待用户指令。不要调用工具，不要声称执行了任何操作。"
-            }
-        });
-        self.events.send_text(&event.to_string()).await?;
-        Ok(())
-    }
     pub async fn cancel_audio(&self, response: &str) -> Result<()> {
         let event = serde_json::json!({"type":"response.cancel","response_id":response});
         self.events.send_text(&event.to_string()).await?;

@@ -173,17 +173,6 @@ export function handleVoicePeer(e:Command){
     case 'rtc_admit':
       if(c.connected){c.admitted=true;applyOutput(c)}
       break
-    case 'rtc_greet':
-      if(mediaReady(c)&&!c.speakerOff){
-        c.dial?.sendEvent({
-          type:'response.create',
-          response:{
-            modalities:['audio','text'],
-            instructions:'通话刚刚接通。请用简短亲切的一句话向用户打招呼（例如“你好，已接通，请说吧”），然后等待用户指令。不要调用工具，不要声称执行了任何操作。',
-          },
-        })
-      }
-      break
     case 'rtc_answer':
       if(c.dial&&e.sdp)void c.dial.applyAnswer(e.sdp).catch(()=>report(c,'invalid_answer'))
       break
