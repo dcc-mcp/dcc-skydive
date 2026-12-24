@@ -1,6 +1,15 @@
 name: Native Linux build
 on:
   workflow_call:
+    inputs:
+      ref:
+        required: false
+        type: string
+        default: ''
+      release_tag:
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -17,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -46,7 +56,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/linux.sh fetch
-      - run: bash scripts/linux.sh build
+      - name: Build and verify Linux x64 archive
+        env:
+          DCC_BUDDY_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: bash scripts/linux.sh build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: DCC-Buddy-Linux-x64

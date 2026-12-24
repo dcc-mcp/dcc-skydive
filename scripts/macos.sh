@@ -23,8 +23,12 @@ speech="sherpa-onnx-v2.0.4-osx-$arch-shared-lib"
 cua="dcc-cua-1.35.0-$rust_arch-apple-darwin.tar.gz"
 version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' hud/Cargo.toml)
 test -n "$version"
-if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
-  test "${GITHUB_REF_NAME%%-*}" = "v$version"
+expected_tag="${DCC_BUDDY_RELEASE_TAG:-}"
+if [[ -z "$expected_tag" && ${GITHUB_REF_TYPE:-} == tag ]]; then
+  expected_tag="${GITHUB_REF_NAME}"
+fi
+if [[ -n "$expected_tag" ]]; then
+  test "${expected_tag%%-*}" = "v$version"
 fi
 export CARGO_TARGET_DIR="$PWD/target"
 export SHERPA_ONNX_ARCHIVE_DIR="$PWD/.work/mac"

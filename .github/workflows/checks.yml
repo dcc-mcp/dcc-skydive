@@ -5,10 +5,22 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Immutable release tag created by release-please
+        required: false
+        type: string
+        default: ''
+      release_sha:
+        description: Immutable commit SHA that release_tag must point to
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: voice-${{ github.workflow }}-${{ github.ref }}
+  group: voice-${{ github.workflow }}-${{ inputs.release_tag || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
@@ -26,12 +38,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || inputs.release_tag || '' }}
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable test --locked
       - name: Verify historical timing records and failure handling
         run: python -m unittest discover -s scripts -p test_voice_benchmark.py
+      - name: Verify release configuration and lockfile parity
+        run: python -m unittest discover -s scripts -p test_release_config.py
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
 
   cua:
@@ -86,6 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_sha || inputs.release_tag || '' }}
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -145,10 +161,13 @@ jobs:
           ./scripts/test-client.ps1
       - name: Build and verify the exact MSI and ZIP
         shell: pwsh
+        env:
+          DCC_BUDDY_RELEASE_TAG: ${{ inputs.release_tag || '' }}
         run: |
           $version=(Get-Content hud/Cargo.toml | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and ($env:GITHUB_REF_NAME -split '-')[0] -ne "v$version") {
-            throw 'Tag does not match the package version'
+          $expectedTag = if ($env:DCC_BUDDY_RELEASE_TAG) { $env:DCC_BUDDY_RELEASE_TAG } elseif ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
+          if ($expectedTag -and ($expectedTag -split '-')[0] -ne "v$version") {
+            throw "Tag $expectedTag does not match the package version v$version"
           }
           ./scripts/package.ps1 -Version $version -Bin target/release -Cua .work/pinned/dcc-cua.exe
           ./scripts/smoke.ps1
@@ -166,18 +185,25 @@ jobs:
   linux:
     name: Linux
     uses: ./.github/workflows/native-linux.yml
+    with:
+      ref: ${{ inputs.release_sha || inputs.release_tag || '' }}
+      release_tag: ${{ inputs.release_tag || '' }}
 
   apple:
     name: Apple Silicon
     uses: ./.github/workflows/native-mac.yml
     with:
       arch: arm64
+      ref: ${{ inputs.release_sha || inputs.release_tag || '' }}
+      release_tag: ${{ inputs.release_tag || '' }}
 
   intel:
     name: Intel Mac
     uses: ./.github/workflows/native-mac.yml
     with:
       arch: x64
+      ref: ${{ inputs.release_sha || inputs.release_tag || '' }}
+      release_tag: ${{ inputs.release_tag || '' }}
 
   # Release candidates are independently installable per platform. A platform
   # is attached only after both its tests and exact-package checks pass.
@@ -249,7 +275,9 @@ jobs:
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$name" SHA256SUMS-linux-x64
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-'))
+      || (github.event_name != 'pull_request' && inputs.release_tag != '' && inputs.release_sha != '' && startsWith(inputs.release_tag, 'v') && !contains(inputs.release_tag, '-'))
     needs: [core, windows, apple, intel, linux]
     permissions:
       contents: write
@@ -265,7 +293,8 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+          EXPECTED_SHA: ${{ inputs.release_sha || github.sha }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
@@ -276,5 +305,19 @@ jobs:
           test -s "$base-linux-x64.tar.gz"
           cat SHA256SUMS-mac-arm64 SHA256SUMS-mac-x64 SHA256SUMS-linux-x64 >> SHA256SUMS
           sha256sum -c SHA256SUMS
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DCC Buddy Voice $TAG" --notes "Windows x64, Apple Silicon, Intel Mac and Linux x64. See README for setup, sharing permissions and validation limits." "$base-windows-x64.msi" "$base-windows-x64.zip" "$base-macos-arm64.zip" "$base-macos-x64.zip" "$base-linux-x64.tar.gz" SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$EXPECTED_SHA"
+          assets=(
+            "$base-windows-x64.msi"
+            "$base-windows-x64.zip"
+            "$base-macos-arm64.zip"
+            "$base-macos-x64.zip"
+            "$base-linux-x64.tar.gz"
+            SHA256SUMS
+          )
+          release_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$TAG" 'map(select(.tag_name == $tag)) | .[0].id // empty')"
+          if [[ -n "$release_id" ]]; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "DCC Buddy Voice $TAG" --draft=false --latest
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DCC Buddy Voice $TAG" --notes "Windows x64, Apple Silicon, Intel Mac and Linux x64. See README for setup, sharing permissions and validation limits." "${assets[@]}"
+          fi
