@@ -1,1 +1,9 @@
 /target/
+
+/.work/
+/hud/web/node_modules/
+/hud/assets/selector.js*
+/hud/target/
+/dist/
+__pycache__/
+*.pyc

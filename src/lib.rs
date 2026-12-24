@@ -1,6 +1,9 @@
 //! Client-side scheduling contract. Actual target binding, authorization,
 //! input fencing and cancellation remain the responsibility of the host.
 
+pub mod cuemesh;
+pub mod keyboard;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Guide,

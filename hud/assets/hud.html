@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN" data-dcc-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>DCC Buddy</title>
+<style>__STYLES__</style>
+</head>
+<body>
+<main id="launcher">
+  <section id="sheet" class="plate" hidden>
+    <header class="row">
+      <img src="data:image/png;base64,__ICON__" alt="" width="22" height="22">
+      <strong id="pageTitle" class="grow">DCC Buddy</strong>
+      <button class="icon" id="back" title="返回对话" data-icon="back" hidden></button>
+      <button class="icon" id="gear" title="设置" data-icon="tune"></button>
+      <button class="icon" id="fold" title="收起" data-icon="down"></button>
+    </header>
+    <div id="chat">
+      <div id="timeline" role="log" aria-label="会话记录">
+        <div id="intro"><strong>想让我做什么？</strong><span>可以说“把 PPT 这页标题改成微软雅黑”，也可以直接输入任务。</span></div>
+      </div>
+      <div id="testFiles" hidden>
+        <div class="row"><small class="grow">合成验收 · 麦克风已禁用</small><button id="arm" hidden>授权下一条</button></div>
+        <div id="recordings"></div>
+      </div>
+      <div id="question" class="row">
+        <textarea class="grow" id="entry" aria-label="任务" placeholder="告诉小模你想做什么…" rows="1" maxlength="2048"></textarea>
+        <button id="send" class="icon primary" data-icon="send" title="提交指令"></button>
+      </div>
+      <div id="choices" class="row">
+        <button id="picker" class="grow">语音与执行</button>
+        <small id="privacy">本机识别</small>
+      </div>
+    </div>
+    <div id="settings" class="scroll" hidden>
+      <label for="device">麦克风</label><select id="device"></select>
+      <div class="row" id="remoteTools"><button id="call" class="grow" data-icon="call">Codex 实时通话</button><button id="interrupt" data-icon="break">打断回复</button></div>
+      <small id="audioHint">普通语音在本机转写。实时通话会把音频发送给 CueMesh 连接的服务。</small>
+      <div class="row"><button id="configure" class="grow">语音与执行</button><button id="keysButton">快捷键</button></div>
+      <div class="row"><button id="direct" class="grow" aria-pressed="true">直接执行</button><button id="sounds" aria-pressed="true">按钮音效</button></div>
+      <small id="applyHint">可回读的表单和文档操作直接执行。点击、键鼠与敏感操作仍需确认。</small>
+      <div class="row"><button id="limit" class="grow">只操作当前目标</button><button id="list">显示控件</button></div>
+      <small id="scope">自动定位应用，修改前会核对目标。</small>
+      <small id="session"></small>
+    </div>
+    <div id="settingsFooter" class="row" hidden><button id="help">指令示例</button><span class="grow"></span><button id="exit">退出 DCC Buddy</button></div>
+    <div id="modelsPanel" class="scroll" hidden>
+      <div id="sources" class="segments" aria-label="语音来源">
+        <button id="inputLocal" data-route="local">本机识别</button>
+        <button id="inputCodex" data-route="codex">Codex 通话</button>
+        <button id="inputHelium" data-route="helium">Helium 原声</button>
+      </div>
+      <div id="computerRow" class="row">
+        <button id="computer" aria-pressed="false">电脑操作</button>
+        <small class="grow" id="computerHint">允许将指令和目标窗口画面发给所选模型，自动操作键鼠。</small>
+      </div>
+      <div id="callEngine" class="row" hidden><label for="media">通话引擎</label><select id="media" class="grow"><option value="desktop">Desktop WebRTC</option><option value="rust">Rust WebRTC</option></select></div>
+      <div class="row"><label for="runtime">决策</label><select id="runtime" class="grow"></select><button class="icon" id="reload" title="刷新运行器" data-icon="refresh"></button></div>
+      <div id="fastChoices" class="segments">
+        <button id="pickCodex">Codex</button><button id="pickHelium">Helium Low</button><button id="pickClaude">Claude Code</button>
+      </div>
+      <div id="models"></div>
+      <div class="row"><select id="effort" class="grow" aria-label="推理力度"></select><select id="tier" class="grow" aria-label="速度"></select></div>
+      <label id="shareRow" class="row"><input type="checkbox" id="shareText">复杂指令自动发送定稿文字</label>
+      <small id="catalogStatus" role="status"></small>
+    </div>
+    <button id="done" class="primary" hidden>保存语音与执行</button>
+    <div id="keysPanel" hidden>
+      <small>输入组合键，如 Ctrl+Alt+J。硬件按钮可以直接映射 F13–F24。留空可取消绑定。</small>
+      <div class="scroll" id="keys"></div>
+      <small id="conflict" role="status"></small>
+      <div class="row"><button class="grow" id="preset">填入 F13–F24</button><button id="saveKeys" class="primary">保存快捷键</button></div>
+    </div>
+    <small id="route" hidden></small>
+  </section>
+  <section id="messages" aria-label="消息" hidden>
+    <div id="history" role="log" aria-label="最近消息"></div>
+    <div class="row"><button id="resume">回到对话</button><button id="hideMessages">收起消息</button></div>
+  </section>
+  <section id="consent" class="plate" hidden>
+    <div id="goal" aria-label="待处理文字"></div>
+    <small id="consentHint"></small>
+    <button id="allowComputer" class="primary" hidden>仅本次共享目标窗口并操作</button>
+    <div class="row"><button id="dismiss">放弃</button><button id="continue" class="primary grow">仅发送本次文字</button></div>
+  </section>
+  <section id="approval" class="plate" hidden>
+    <strong id="pending"></strong>
+    <small id="destination"></small>
+    <div class="row"><small id="countdown" class="grow"></small><button id="cancel">取消</button><button id="confirm" class="primary">确认</button></div>
+  </section>
+  <section id="notice" class="plate row" hidden>
+    <button id="summary" class="grow" role="status" aria-live="polite"></button>
+    <button class="icon" id="clear" title="清除指引" data-icon="close" hidden></button>
+  </section>
+  <div id="island" hidden>
+    <div id="orb" aria-hidden="true"><i></i></div>
+    <span id="phase" role="status" aria-live="polite" class="grow"></span>
+    <button class="icon" id="mic" title="麦克风静音" data-icon="mic"></button>
+    <button class="icon" id="speaker" title="关闭语音输出" data-icon="volume"></button>
+    <button class="icon" id="hangup" title="挂断" data-icon="hangup"></button>
+  </div>
+  <div id="pet" title="小模 · 拖动以移动，右键打开设置">
+    <img id="cat" src="data:image/png;base64,__CAT__" draggable="false" alt="小模">
+  </div>
+  <nav id="tools" aria-label="小模">
+    <button class="icon" id="editor" title="新建对话" data-icon="edit"></button>
+    <button class="icon" id="voice" title="开启语音" data-icon="wave"></button>
+    <button class="icon" id="bell" title="消息" data-icon="bell" aria-expanded="false"><i id="unread" hidden></i></button>
+    <button class="icon" id="stop" title="立即停止" data-icon="stop" hidden></button>
+  </nav>
+</main>
+<script>__SELECTOR__</script>
+<script>__BUDDY__</script>
+</body></html>

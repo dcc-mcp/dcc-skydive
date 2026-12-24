@@ -1,0 +1,20 @@
+<!doctype html>
+<html data-dcc-theme="dark"><meta charset="utf-8"><style>
+__TOKENS__
+*{box-sizing:border-box;pointer-events:none}
+body{margin:0;height:100vh;display:grid;grid-template:repeat(9,1fr)/repeat(9,1fr);border:3px solid var(--dcc-action);border-radius:8px;background:rgba(22,185,230,.07);overflow:hidden}
+body.grid{border:none;border-radius:0}
+div{border:1px solid #57d4f38a;display:grid;place-items:center}
+b{font:600 13px "Segoe UI";background:var(--dcc-canvas);color:var(--dcc-text);border-radius:4px;padding:1px 6px}
+</style><body><script>
+function hint(grid){
+  document.body.replaceChildren()
+  document.body.classList.toggle("grid",grid)
+  if(grid)for(let i=1;i<=81;i++){
+    const cell=document.createElement("div"),number=document.createElement("b")
+    number.textContent=i
+    cell.append(number)
+    document.body.append(cell)
+  }
+}
+</script></body></html>

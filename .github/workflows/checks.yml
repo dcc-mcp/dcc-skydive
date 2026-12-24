@@ -1,24 +1,280 @@
-name: Core checks
+name: Test and package DCC Buddy
 on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: voice-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CARGO_INCREMENTAL: '0'
+  DCC_CUA_NO_UPDATE_CHECK: '1'
 jobs:
   core:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
-      - name: Format
-        run: cargo +stable fmt --all -- --check
-      - name: Test
-        run: cargo +stable test --locked
-      - name: Clippy
-        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable test --locked
+      - name: Verify historical timing records and failure handling
+        run: python -m unittest discover -s scripts -p test_voice_benchmark.py
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+
+  cua:
+    name: Build DCC-CUA with guarded Windows input
+    runs-on: windows-latest
+    timeout-minutes: 65
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dcc-mcp/dcc-cua
+          ref: 00e77920c9673b92c2eab593cbc46f0ae82f8e13
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: buddy-cua-00e77920
+      - run: cargo build --release --locked --bin dcc-cua
+      - run: cargo build --release --locked -p dcc-cua-uia -p dcc-cua-sdk
+      - name: Check overlay routing and refusal cases
+        shell: pwsh
+        run: |
+          $output = cargo test --release --locked -p dcc-cua-platform-windows --lib visible_capture::pointer_route::tests
+          if ($LASTEXITCODE -or !($output -match 'disabled_overlay_proof_is_scoped_to_physical_input')) {
+            $output
+            throw 'The pinned driver must pass the disabled overlay and recipient tests'
+          }
+          $output
+      - run: cargo test --release --locked -p dcc-cua-platform-windows --lib windows_modifier_uses_the_extended
+      - run: cargo test --release --locked -p dcc-cua-platform-windows --lib every_windows_keyboard_chord -- --nocapture
+      - run: cargo test --release --locked -p dcc-cua-platform-windows --lib hover_only
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-cua
+          path: |
+            target/release/dcc-cua.exe
+            target/release/dcc-cua-uia.exe
+            target/release/dcc_cua_sdk.dll
+          if-no-files-found: error
+          retention-days: 2
+
+  windows:
+    needs: cua
+    name: Windows voice, WebRTC and packages
+    runs-on: windows-latest
+    timeout-minutes: 65
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}\.work\vendor
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dcc-mcp/cuemesh
+          ref: fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+          path: .work/cuemesh-source
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: voice-hud
+          workspaces: |
+            . -> target
+            hud -> target
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-cua
+          path: .work/pinned
+      - name: Check artwork, build Desktop selector and verify dependencies
+        shell: pwsh
+        run: |
+          ./scripts/use-cua.ps1 -Directory .work/pinned
+          ./scripts/verify-artwork.ps1
+          npm ci --prefix hud/web --no-fund --no-audit
+          if ($LASTEXITCODE) { exit 1 }
+          npm run build --prefix hud/web
+          if ($LASTEXITCODE) { exit 1 }
+          npm test --prefix hud/web
+          if ($LASTEXITCODE) { exit 1 }
+          node --check hud/assets/buddy.js
+          if ($LASTEXITCODE) { exit 1 }
+          ./scripts/dependencies.ps1
+          "SHERPA_ONNX_LIB_DIR=$env:SHERPA_ONNX_LIB_DIR" >> $env:GITHUB_ENV
+          ./scripts/build-cuemesh.ps1
+          if ($LASTEXITCODE) { exit 1 }
+          "DCC_BUDDY_CUEMESH_SHA256=$env:DCC_BUDDY_CUEMESH_SHA256" >> $env:GITHUB_ENV
+          ./scripts/build-office.ps1 ./target/release
+          ./scripts/voice-fixtures.ps1 .work/voice
+      - run: cargo +stable fmt --manifest-path hud/Cargo.toml -- --check
+      - run: cargo +stable build --locked --release
+      # Cargo fingerprints can survive a cache restore without the import
+      # library and runtime DLLs extracted by this dependency's build script.
+      - name: Re-extract the verified speech libraries on this runner
+        run: cargo +stable clean --manifest-path hud/Cargo.toml --release -p sherpa-onnx-sys
+      - run: cargo +stable build --manifest-path hud/Cargo.toml --release --locked
+      - name: Place pinned speech DLLs beside the client
+        shell: pwsh
+        run: |
+          foreach ($dll in 'sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll') {
+            Copy-Item -LiteralPath (Join-Path $env:SHERPA_ONNX_LIB_DIR $dll) -Destination ./target/release -Force
+          }
+      - run: cargo +stable clippy --manifest-path hud/Cargo.toml --all-targets --release --locked -- -D warnings
+      - name: Verify two real WebRTC peers and speech recognition
+        run: |
+          $env:BUDDY_TEST_MODEL=(Get-ChildItem .work/vendor/*x-asr* -Directory).FullName
+          $env:BUDDY_TEST_VOICE=(Resolve-Path .work/voice).Path
+          ./scripts/test-client.ps1
+      - name: Build and verify the exact MSI and ZIP
+        shell: pwsh
+        run: |
+          $version=(Get-Content hud/Cargo.toml | Select-String '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and ($env:GITHUB_REF_NAME -split '-')[0] -ne "v$version") {
+            throw 'Tag does not match the package version'
+          }
+          ./scripts/package.ps1 -Version $version -Bin target/release -Cua .work/pinned/dcc-cua.exe
+          ./scripts/smoke.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DCC-Buddy-Windows-x64
+          path: |
+            dist/*.msi
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  linux:
+    name: Linux
+    uses: ./.github/workflows/native-linux.yml
+
+  apple:
+    name: Apple Silicon
+    uses: ./.github/workflows/native-mac.yml
+    with:
+      arch: arm64
+
+  intel:
+    name: Intel Mac
+    uses: ./.github/workflows/native-mac.yml
+    with:
+      arch: x64
+
+  # Release candidates are independently installable per platform. A platform
+  # is attached only after both its tests and exact-package checks pass.
+  preview:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')
+    needs: [core, windows]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DCC-Buddy-Windows-x64
+          path: dist
+      - name: Publish verified Windows preview
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
+          base="dcc-buddy-voice-${BASH_REMATCH[1]}-windows-x64"
+          test -s "$base.zip" && test -s "$base.msi"
+          sha256sum -c SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "DCC Buddy Voice $TAG" --notes "Windows x64 preview. Start with the MSI or unpack the entire ZIP. On a new Codex profile, pressing voice starts a live call with direct actions and target-window sharing. Choose local speech first for offline dictation. Existing preferences are preserved. Use disposable documents. Visual steps can be slow and may need review. Windows packages are unsigned. Each Mac preview and its separate checksum are attached only after its native checks pass. Mac builds are ad hoc signed and have not been notarized or interactively verified." "$base.msi" "$base.zip" SHA256SUMS
+
+  preview-apple:
+    needs: [preview, apple]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/append-mac-preview.yml
+    with:
+      arch: arm64
+
+  preview-intel:
+    needs: [preview, intel]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/append-mac-preview.yml
+    with:
+      arch: x64
+
+  preview-linux:
+    needs: [preview, linux]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DCC-Buddy-Linux-x64
+          path: dist
+      - name: Attach verified Linux preview to the same commit
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
+          name="dcc-buddy-voice-${BASH_REMATCH[1]}-linux-x64.tar.gz"
+          test "$(sha256sum "$name")" = "$(cat SHA256SUMS-linux-x64)"
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$name" SHA256SUMS-linux-x64
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [core, windows, apple, intel, linux]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: DCC-Buddy-*
+          merge-multiple: true
+          path: dist
+      - name: Verify all native packages and publish a stable version
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+          version="${BASH_REMATCH[1]}"
+          base="dcc-buddy-voice-$version"
+          test -s "$base-windows-x64.msi" && test -s "$base-windows-x64.zip"
+          test -s "$base-macos-arm64.zip" && test -s "$base-macos-x64.zip"
+          test -s "$base-linux-x64.tar.gz"
+          cat SHA256SUMS-mac-arm64 SHA256SUMS-mac-x64 SHA256SUMS-linux-x64 >> SHA256SUMS
+          sha256sum -c SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DCC Buddy Voice $TAG" --notes "Windows x64, Apple Silicon, Intel Mac and Linux x64. See README for setup, sharing permissions and validation limits." "$base-windows-x64.msi" "$base-windows-x64.zip" "$base-macos-arm64.zip" "$base-macos-x64.zip" "$base-linux-x64.tar.gz" SHA256SUMS
