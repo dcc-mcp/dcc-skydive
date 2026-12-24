@@ -397,6 +397,85 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Summarize an executed CUA action payload without repeating constant
+/// boilerplate (`input_kind`, `delivery_mode`, `intent`) on every turn.
+pub(super) fn summarize_action(action: &serde_json::Value) -> String {
+    let kind = action["action"].as_str().unwrap_or("action");
+    let mods = action["modifiers"]
+        .as_array()
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            let joined = m
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join("+");
+            format!(" {joined}")
+        })
+        .unwrap_or_default();
+    match kind {
+        "click" | "double_click" | "right_click" | "move" => {
+            let x = action["x"].as_u64().unwrap_or(0);
+            let y = action["y"].as_u64().unwrap_or(0);
+            let btn = action["button"]
+                .as_str()
+                .filter(|&b| kind == "click" && b != "left")
+                .map(|b| format!(" {b}"))
+                .unwrap_or_default();
+            format!("{kind}({x},{y}{btn}{mods})")
+        }
+        "drag" => {
+            let p0 = &action["path"][0];
+            let p1 = &action["path"][1];
+            let btn = action["button"].as_str().unwrap_or("left");
+            format!(
+                "drag({},{})->({},{}) {btn}{mods}",
+                p0["x"].as_u64().unwrap_or(0),
+                p0["y"].as_u64().unwrap_or(0),
+                p1["x"].as_u64().unwrap_or(0),
+                p1["y"].as_u64().unwrap_or(0),
+            )
+        }
+        "scroll" => format!(
+            "scroll({},{},lines={}{mods})",
+            action["x"].as_u64().unwrap_or(0),
+            action["y"].as_u64().unwrap_or(0),
+            action["scroll_y"].as_i64().unwrap_or(0),
+        ),
+        "keypress" | "keyboard_shortcut" | "key_sequence" => {
+            let keys = action["keys"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("+")
+                })
+                .unwrap_or_default();
+            format!("key({keys})")
+        }
+        "type" => format!("type({:?})", action["text"].as_str().unwrap_or("")),
+        _ => action.to_string(),
+    }
+}
+
+/// Keep prompt history bounded on long multi-step sessions (eliminates O(N^2)
+/// prompt blowup while preserving the opening context and recent steps).
+pub(super) fn bounded_history(history: &[String], max_items: usize) -> Vec<String> {
+    if max_items < 3 || history.len() <= max_items {
+        return history.to_vec();
+    }
+    let keep_tail = max_items - 2;
+    let omitted = history.len() - 1 - keep_tail;
+    let mut out = Vec::with_capacity(max_items);
+    out.push(history[0].clone());
+    out.push(format!(
+        "[... {omitted} earlier observations/steps omitted]"
+    ));
+    out.extend_from_slice(&history[history.len() - keep_tail..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,5 +636,43 @@ mod tests {
         // Print exact ratios under --nocapture for benchmark records.
         let json_steps_len = 2645usize;
         assert!(STEPS.len() < json_steps_len);
+    }
+
+    #[test]
+    fn compact_history_and_sliding_window_eliminate_quadratic_prompt_growth() {
+        let raw_action = json!({
+            "action": "click",
+            "button": "left",
+            "x": 1920,
+            "y": 522,
+            "input_kind": "raw_input",
+            "delivery_mode": "foreground",
+            "intent": "DCC Buddy user-delegated visual action in an exact window"
+        });
+        let compact = summarize_action(&raw_action);
+        assert_eq!(compact, "click(1920,522)");
+        assert!(compact.len() * 8 < raw_action.to_string().len());
+
+        let mut old_hist = Vec::new();
+        let mut new_hist = Vec::new();
+        for i in 1..=80 {
+            old_hist.push(format!("Step {i}: 放置小球. {}", raw_action));
+            new_hist.push(format!("Step {i}: 放置小球. {compact}"));
+        }
+        let windowed = bounded_history(&new_hist, 14);
+        assert_eq!(windowed.len(), 14);
+        assert_eq!(windowed[0], new_hist[0]);
+        assert!(windowed[1].contains("67 earlier"));
+        assert_eq!(windowed[13], new_hist[79]);
+
+        let old_bytes = serde_json::to_string(&old_hist).unwrap().len();
+        let new_bytes = serde_json::to_string(&windowed).unwrap().len();
+        eprintln!(
+            "Turn-80 history JSON: old={} B -> compact+windowed={} B (-{:.1}%)",
+            old_bytes,
+            new_bytes,
+            (1.0 - new_bytes as f64 / old_bytes as f64) * 100.0
+        );
+        assert!(new_bytes * 20 < old_bytes);
     }
 }

@@ -5,7 +5,55 @@ use image::{
     DynamicImage, GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
 use serde_json::Value;
-use std::io::Cursor;
+use std::{
+    io::Cursor,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+const SLOW_UPLOAD_THRESHOLD: Duration = Duration::from_millis(1200);
+static AUTO_WEAK_NETWORK: AtomicBool = AtomicBool::new(false);
+
+/// Adaptive image upload budget. Normalized `[0..999]` coordinates always map
+/// against `Frame::size` (exact full-resolution capture pixels), so downsizing
+/// the uploaded JPEG preserves click precision while slashing weak-link latency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JpegProfile {
+    Standard,
+    WeakNetwork,
+}
+
+impl JpegProfile {
+    pub(crate) fn current() -> Self {
+        if AUTO_WEAK_NETWORK.load(Ordering::Relaxed)
+            || std::env::var("DCC_BUDDY_WEAK_NETWORK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        {
+            Self::WeakNetwork
+        } else {
+            Self::Standard
+        }
+    }
+    fn limits(self) -> (u32, &'static [u8], usize) {
+        match self {
+            Self::Standard => (1600, &[78, 62, 46], 450_000),
+            Self::WeakNetwork => (1280, &[70, 54, 42], 220_000),
+        }
+    }
+}
+
+/// Downshift to `WeakNetwork` JPEG budgets when an image upload takes too long,
+/// and return to `Standard` if a fast upload proves bandwidth recovered.
+pub(crate) fn note_upload_duration(elapsed: Duration) {
+    if elapsed >= SLOW_UPLOAD_THRESHOLD {
+        if !AUTO_WEAK_NETWORK.swap(true, Ordering::Relaxed) {
+            crate::timing::mark("weak_network_jpeg_enabled");
+        }
+    } else if elapsed <= Duration::from_millis(450) {
+        AUTO_WEAK_NETWORK.store(false, Ordering::Relaxed);
+    }
+}
 
 pub(super) struct Frame {
     pub id: String,
@@ -95,21 +143,14 @@ impl Frame {
             image,
         })
     }
-    pub fn jpeg(&self) -> Result<String> {
-        let resized = if self.size[0].max(self.size[1]) > 1920 {
-            self.image.resize(1920, 1920, FilterType::Triangle)
-        } else {
-            self.image.clone()
-        };
-        let rgb = resized.to_rgb8();
-        for quality in [86, 68, 46] {
-            let mut bytes = Vec::new();
-            JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(&rgb)?;
-            if bytes.len() <= 1_048_576 {
-                return Ok(STANDARD.encode(bytes));
-            }
-        }
-        anyhow::bail!("当前画面超过模型输入限制，未上传")
+    #[cfg(test)]
+    pub fn jpeg_with(&self, profile: JpegProfile) -> Result<String> {
+        encode_jpeg(&self.image, self.size, profile)
+    }
+    pub async fn jpeg_async(&self, profile: JpegProfile) -> Result<String> {
+        let image = self.image.clone();
+        let size = self.size;
+        tokio::task::spawn_blocking(move || encode_jpeg(&image, size, profile)).await?
     }
     pub fn same_surface(&self, other: &Self) -> bool {
         self.same_window(other) && !self.changed(other)
@@ -178,6 +219,31 @@ impl Frame {
     }
 }
 
+fn encode_jpeg(image: &DynamicImage, size: [u32; 2], profile: JpegProfile) -> Result<String> {
+    let (max_edge, qualities, budget) = profile.limits();
+    let resized = if size[0].max(size[1]) > max_edge {
+        image.resize(max_edge, max_edge, FilterType::Triangle)
+    } else {
+        image.clone()
+    };
+    let rgb = resized.to_rgb8();
+    let mut smallest = None;
+    for &quality in qualities {
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(&rgb)?;
+        if bytes.len() <= budget {
+            return Ok(STANDARD.encode(bytes));
+        }
+        if bytes.len() <= 1_048_576 {
+            smallest = Some(bytes);
+        }
+    }
+    if let Some(bytes) = smallest {
+        return Ok(STANDARD.encode(bytes));
+    }
+    anyhow::bail!("当前画面超过模型输入限制，未上传")
+}
+
 fn decode(raw: &str, size: [u32; 2]) -> Result<DynamicImage> {
     let png = STANDARD.decode(raw)?;
     ensure!(
@@ -239,5 +305,53 @@ mod tests {
         second.image.as_mut_rgb8().unwrap().get_pixel_mut(531, 273)[1] = 255;
         assert!(first.changed(&second));
         assert!(!first.same_surface(&second));
+    }
+
+    #[test]
+    fn adaptive_jpeg_profiles_shrink_high_res_uploads_for_weak_networks() {
+        // Synthesize a realistic high-detail 1920x1080 UI canvas (toolbars, grids, text-like edges).
+        let mut img = image::RgbImage::new(1920, 1080);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let panel = (x / 160 + y / 90) % 2 == 0;
+            let edge = x % 24 == 0 || y % 18 == 0;
+            let checker = ((x ^ y) & 7) == 0;
+            let r = if edge {
+                235
+            } else if panel {
+                38 + ((x * 3) % 40) as u8
+            } else {
+                64 + ((y * 5) % 50) as u8
+            };
+            let g = if checker { 190 } else { r.saturating_add(14) };
+            let b = if edge { 245 } else { 90 + ((x + y) % 60) as u8 };
+            *px = image::Rgb([r, g, b]);
+        }
+        let dyn_img = DynamicImage::ImageRgb8(img);
+        let frame = Frame {
+            id: "obs-1".into(),
+            title: "DCC Viewport".into(),
+            size: [1920, 1080],
+            rect: [0, 0, 1920, 1080],
+            image: dyn_img.clone(),
+        };
+        let mut legacy = Vec::new();
+        JpegEncoder::new_with_quality(&mut legacy, 86)
+            .encode_image(&dyn_img.to_rgb8())
+            .unwrap();
+        let legacy_b64 = STANDARD.encode(&legacy);
+        let std_b64 = frame.jpeg_with(JpegProfile::Standard).unwrap();
+        let weak_b64 = frame.jpeg_with(JpegProfile::WeakNetwork).unwrap();
+        eprintln!(
+            "1080p UI JPEG Base64: legacy={} KB, standard={} KB (-{:.1}%), weak={} KB (-{:.1}%)",
+            legacy_b64.len() / 1024,
+            std_b64.len() / 1024,
+            (1.0 - std_b64.len() as f64 / legacy_b64.len() as f64) * 100.0,
+            weak_b64.len() / 1024,
+            (1.0 - weak_b64.len() as f64 / legacy_b64.len() as f64) * 100.0,
+        );
+        assert!(std_b64.len() < legacy_b64.len());
+        assert!(weak_b64.len() < std_b64.len());
+        // Full-resolution coordinate size is never mutated by JPEG profile downsizing.
+        assert_eq!(frame.size, [1920, 1080]);
     }
 }

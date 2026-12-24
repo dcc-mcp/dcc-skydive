@@ -39,6 +39,38 @@ use webrtc::{
 
 pub const FRAME: usize = 960;
 pub const RATE: u32 = 48000;
+const VOICE_BITRATE_BPS: i32 = 24_000;
+const EXPECTED_PACKET_LOSS_PERC: i32 = 15;
+const MAX_PLC_FRAMES: usize = 4;
+
+fn build_voice_encoder() -> Result<opus::Encoder> {
+    let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
+    encoder.set_bitrate(opus::Bitrate::Bits(VOICE_BITRATE_BPS))?;
+    encoder.set_inband_fec(true)?;
+    encoder.set_packet_loss_perc(EXPECTED_PACKET_LOSS_PERC)?;
+    Ok(encoder)
+}
+
+fn conceal_loss(
+    decoder: &mut opus::Decoder,
+    delta: u16,
+    payload: &[u8],
+    pcm: &mut [f32; 5760],
+    audio: &mpsc::Sender<Vec<f32>>,
+) {
+    if delta == 2 {
+        if let Ok(n) = decoder.decode_float(payload, &mut pcm[..FRAME], true) {
+            let _ = audio.try_send(pcm[..n].to_vec());
+        }
+    } else if (3..=6).contains(&delta) {
+        let missing = usize::from(delta - 1).min(MAX_PLC_FRAMES);
+        for _ in 0..missing {
+            if let Ok(n) = decoder.decode_float(&[], &mut pcm[..FRAME], false) {
+                let _ = audio.try_send(pcm[..n].to_vec());
+            }
+        }
+    }
+}
 struct Events {
     done: Arc<Notify>,
     state: watch::Sender<State>,
@@ -84,12 +116,7 @@ impl PeerConnectionEventHandler for Events {
                     if delta == 0 || delta > 32768 {
                         continue;
                     }
-                    if delta == 2
-                        && let Ok(n) =
-                            decoder.decode_float(&packet.payload, &mut pcm[..FRAME], true)
-                    {
-                        let _ = audio.try_send(pcm[..n].to_vec());
-                    }
+                    conceal_loss(&mut decoder, delta, &packet.payload, &mut pcm, &audio);
                 }
                 last = Some(seq);
                 if let Ok(n) = decoder.decode_float(&packet.payload, &mut pcm, false) {
@@ -211,16 +238,16 @@ impl Peer {
             ssrc,
             events,
             reader,
-            encoder: opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?,
+            encoder: build_voice_encoder()?,
             audio,
             data,
         })
     }
     async fn gather(&self, desc: RTCSessionDescription) -> Result<String> {
         self.pc.set_local_description(desc).await?;
-        timeout(Duration::from_secs(6), self.done.notified())
+        let completed = timeout(Duration::from_secs(6), self.done.notified())
             .await
-            .context("ICE gathering timed out")?;
+            .is_ok();
         let sdp = self
             .pc
             .local_description()
@@ -231,8 +258,15 @@ impl Peer {
             sdp.contains("a=candidate:")
                 && sdp.contains("m=audio")
                 && sdp.contains("m=application"),
-            "Incomplete media offer"
+            if completed {
+                "Incomplete media offer"
+            } else {
+                "ICE gathering timed out"
+            }
         );
+        if !completed {
+            crate::timing::mark("ice_gather_partial_used");
+        }
         Ok(sdp)
     }
     pub async fn offer(&self) -> Result<String> {
@@ -342,6 +376,34 @@ mod tests {
         b.close().await;
         eprintln!("first decoded 20 ms Opus frames {observed:?}");
         assert!(observed.iter().all(Option::is_some));
+        Ok(())
+    }
+
+    #[test]
+    fn voice_encoder_uses_weak_network_fec_bitrate_and_burst_plc() -> Result<()> {
+        let mut encoder = build_voice_encoder()?;
+        let mut decoder = opus::Decoder::new(RATE, opus::Channels::Mono)?;
+        let tone: Vec<f32> = (0..FRAME).map(|i| (i as f32 * 0.08).sin() * 0.45).collect();
+        let mut packets = Vec::new();
+        for _ in 0..8 {
+            let mut buf = [0u8; 1500];
+            let n = encoder.encode_float(&tone, &mut buf)?;
+            // 24 kbps @ 20 ms averages ~60 bytes/packet (far smaller than 64 kbps ~160 bytes).
+            assert!(n <= 120, "unexpected large VoIP frame: {n} bytes");
+            packets.push(buf[..n].to_vec());
+        }
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut pcm = [0f32; 5760];
+        // Decode packet 0 cleanly, then simulate single-packet loss (delta=2, FEC) and burst loss (delta=4, PLC).
+        let n0 = decoder.decode_float(&packets[0], &mut pcm, false)?;
+        assert_eq!(n0, FRAME);
+        conceal_loss(&mut decoder, 2, &packets[2], &mut pcm, &tx);
+        assert_eq!(rx.try_recv()?.len(), FRAME);
+        conceal_loss(&mut decoder, 4, &packets[6], &mut pcm, &tx);
+        for _ in 0..3 {
+            assert_eq!(rx.try_recv()?.len(), FRAME);
+        }
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 }
