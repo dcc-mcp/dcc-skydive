@@ -1,40 +1,53 @@
 /**
  * Click-free playout scheduler and soft speaker-echo ducking for Desktop WebRTC
  * PCM frames forwarded from Rust `cpal`. Pure TypeScript so Node unit tests can
- * verify jitter/underrun/echo behavior deterministically without WebView2.
+ * verify jitter/underrun/drift/echo behavior deterministically without WebView2.
  */
 
 export const FRAME_DURATION_SEC = 0.02;
 export const JITTER_HEADROOM_SEC = 0.056;
-export const MAX_BACKLOG_SEC = 0.24;
+export const DRIFT_TRIM_SEC = 0.16;
+export const SILENCE_RMS_THRESHOLD = 0.004;
+export const MAX_BACKLOG_SEC = 0.8;
 export const ECHO_HANGOVER_MS = 260;
 
 export interface ScheduleDecision {
   start: number;
   fadeIn: boolean;
+  skip: boolean;
   backlog: boolean;
   underrun: boolean;
 }
 
 /**
  * Schedules 20 ms PCM buffers onto a Web Audio timeline with enough jitter
- * headroom for WebView2 UI stalls and smooth fade-in on recovery so gaps never
- * inject step-function clicks into upstream Realtime ASR.
+ * headroom for WebView2 UI stalls and WASAPI bursts, silent-frame clock-drift
+ * trimming (e.g. RDP virtual mic running slightly faster than AudioContext),
+ * and smooth fade-in on recovery so gaps never inject clicks into Realtime ASR.
  */
 export class PcmPlayoutPlanner {
   endsAt = 0;
   underruns = 0;
   backlogDrops = 0;
+  driftTrims = 0;
   scheduledFrames = 0;
 
   reset(): void {
     this.endsAt = 0;
   }
 
-  schedule(nowSec: number): ScheduleDecision {
-    if (this.endsAt > nowSec + MAX_BACKLOG_SEC) {
+  schedule(nowSec: number, micRms = 1): ScheduleDecision {
+    const queued = this.endsAt > 0 ? this.endsAt - nowSec : 0;
+    if (queued > MAX_BACKLOG_SEC) {
       this.backlogDrops += 1;
-      return { start: this.endsAt, fadeIn: false, backlog: true, underrun: false };
+      return { start: this.endsAt, fadeIn: false, skip: false, backlog: true, underrun: false };
+    }
+    // Gently bleed off small clock-skew buildup (e.g. +0.5% RDP mic vs AudioContext)
+    // only on silent/low-energy frames so speech is never clipped and long calls
+    // never drift into a false backlog disconnect.
+    if (queued > DRIFT_TRIM_SEC && micRms < SILENCE_RMS_THRESHOLD) {
+      this.driftTrims += 1;
+      return { start: this.endsAt, fadeIn: false, skip: true, backlog: false, underrun: false };
     }
     const fresh = this.endsAt === 0;
     const underrun = !fresh && nowSec > this.endsAt - 0.002;
@@ -47,7 +60,7 @@ export class PcmPlayoutPlanner {
     }
     this.endsAt = start + FRAME_DURATION_SEC;
     this.scheduledFrames += 1;
-    return { start, fadeIn: fresh || underrun, backlog: false, underrun };
+    return { start, fadeIn: fresh || underrun, skip: false, backlog: false, underrun };
   }
 }
 

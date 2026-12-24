@@ -238,10 +238,10 @@ impl Capture {
         {
             // WASAPI shared-mode default buffer_duration=0 allocates a minimal
             // 10-20 ms ring buffer, which overflows under bursty RDP "Remote Audio"
-            // redirection. Request a 200 ms capture ring buffer and fall back to
-            // Default if the driver rejects Fixed.
+            // redirection. Request a 100 ms capture ring buffer (small bursts,
+            // zero RDP overflow) and fall back to Default if the driver rejects Fixed.
             stream_config.buffer_size =
-                cpal::BufferSize::Fixed((stream_config.sample_rate.0 / 5).max(FRAME as u32 * 4));
+                cpal::BufferSize::Fixed((stream_config.sample_rate.0 / 10).max(FRAME as u32 * 4));
         }
         let build = |cfg: StreamConfig| match conf.sample_format() {
             SampleFormat::F32 => {

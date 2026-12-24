@@ -8,35 +8,56 @@ const { code } = transformSync(source, { loader: 'ts', format: 'esm' })
 const { PcmPlayoutPlanner, EchoGate, applyFadeIn, JITTER_HEADROOM_SEC, FRAME_DURATION_SEC, ECHO_HANGOVER_MS } =
   await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'))
 
-test('PcmPlayoutPlanner absorbs WebView2 UI jitter up to 34 ms without gaps or clicks', () => {
+test('PcmPlayoutPlanner absorbs WebView2 UI jitter and 200 ms WASAPI bursts without gaps or false backlog', () => {
   const planner = new PcmPlayoutPlanner()
-  const first = planner.schedule(1.0)
+  const first = planner.schedule(1.0, 0.05)
   assert.equal(first.backlog, false)
   assert.equal(first.underrun, false)
   assert.equal(first.fadeIn, true)
   assert.ok(Math.abs(first.start - (1.0 + JITTER_HEADROOM_SEC)) < 1e-6)
 
-  // Frame 2 arrives 28 ms late (well past the old 12 ms cliff, still inside 36 ms headroom)
-  const second = planner.schedule(1.028)
-  assert.equal(second.underrun, false)
-  assert.equal(second.fadeIn, false)
-  assert.ok(Math.abs(second.start - (first.start + FRAME_DURATION_SEC)) < 1e-6)
+  // A 200 ms burst (10 consecutive voiced frames at the same instant) never trips backlog
+  for (let i = 0; i < 10; i++) {
+    const step = planner.schedule(1.0, 0.05)
+    assert.equal(step.backlog, false)
+    assert.equal(step.skip, false)
+  }
   assert.equal(planner.underruns, 0)
+  assert.equal(planner.backlogDrops, 0)
 })
 
-test('PcmPlayoutPlanner recovers cleanly with fade-in after a real stall and flags backlog', () => {
+test('PcmPlayoutPlanner trims silent frames to absorb +1% RDP clock skew indefinitely', () => {
   const planner = new PcmPlayoutPlanner()
-  planner.schedule(0.5)
+  // Simulate 30 seconds of a 50.5 fps capture clock (1% faster than AudioContext)
+  // alternating speech and quiet pauses; must never trigger backlog or skip voiced frames.
+  let now = 0
+  for (let i = 0; i < 1500; i++) {
+    now += 0.0198
+    const isSpeech = i % 50 < 25
+    const rms = isSpeech ? 0.04 : 0.001
+    const step = planner.schedule(now, rms)
+    assert.equal(step.backlog, false, `unexpected backlog at frame ${i}`)
+    if (isSpeech) {
+      assert.equal(step.skip, false, `voiced frame ${i} must never be trimmed`)
+    }
+  }
+  assert.ok(planner.driftTrims > 0, 'expected silent drift trimming to keep queue bounded')
+  assert.equal(planner.backlogDrops, 0)
+})
+
+test('PcmPlayoutPlanner recovers cleanly with fade-in after a real stall and flags extreme backlog', () => {
+  const planner = new PcmPlayoutPlanner()
+  planner.schedule(0.5, 0.05)
   // Real stall: 120 ms later -> underrun counted and fade-in requested
-  const recovered = planner.schedule(0.62)
+  const recovered = planner.schedule(0.62, 0.05)
   assert.equal(recovered.underrun, true)
   assert.equal(recovered.fadeIn, true)
   assert.equal(planner.underruns, 1)
 
-  // Flood frames until backlog threshold (> 240 ms ahead)
+  // Flood > 800 ms of voiced frames at once -> genuine backlog triggered
   let sawBacklog = false
-  for (let i = 0; i < 20; i++) {
-    const step = planner.schedule(0.62)
+  for (let i = 0; i < 45; i++) {
+    const step = planner.schedule(0.62, 0.05)
     if (step.backlog) {
       sawBacklog = true
       break

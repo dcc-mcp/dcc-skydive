@@ -96,6 +96,7 @@ function ready(c:Call){
           rtt_ms:rttMs,
           underruns:c.planner.underruns,
           backlog_drops:c.planner.backlogDrops,
+          drift_trims:c.planner.driftTrims,
           ducked_frames:c.echo.duckedFrames,
           barge_in_frames:c.echo.bargeInFrames,
           scheduled_frames:c.planner.scheduledFrames,
@@ -176,8 +177,6 @@ async function open(id:number,silent:boolean){
 // credential nor permission to open devices or choose an execution target.
 function feed(c:Call,data:string){
   if(!mediaReady(c)||c.muted||data.length!==2560)return
-  const slot=c.planner.schedule(c.context.currentTime)
-  if(slot.backlog){report(c,'backlog');return}
   const raw=atob(data)
   const buffer=c.context.createBuffer(1,960,48000)
   const pcm=buffer.getChannelData(0)
@@ -189,6 +188,9 @@ function feed(c:Call,data:string){
     sumSq+=sample*sample
   }
   const micRms=Math.sqrt(sumSq/960)
+  const slot=c.planner.schedule(c.context.currentTime,micRms)
+  if(slot.backlog){report(c,'backlog');return}
+  if(slot.skip)return
   const gain=c.echo.gain(micRms,performance.now())
   if(gain<1){
     for(let i=0;i<960;i++)pcm[i]*=gain
