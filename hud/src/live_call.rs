@@ -397,7 +397,11 @@ impl Conversation {
             "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-buddy"});
         if self.computer {
             body["context"] = json!(
-                "DCC Buddy Computer Use. The local client alone controls the authorized window. When the user speaks, acknowledge briefly and warmly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
+                "DCC Buddy Computer Use. Primary spoken languages: Simplified Chinese (zh-CN) and English (en-US). Always transcribe and respond in Simplified Chinese or English matching the user's speech; never switch to unrelated scripts (such as Devanagari, Nepali, or Hindi) on room noise, chimes, or unclear audio—if unclear, briefly ask in Simplified Chinese to repeat. The local client alone controls the authorized window. When the user speaks, acknowledge briefly and warmly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
+            );
+        } else {
+            body["context"] = json!(
+                "DCC Buddy Voice. Primary spoken languages: Simplified Chinese (zh-CN) and English (en-US). Always transcribe and reply in Simplified Chinese or English matching the user's speech; if background noise or unclear audio is heard, briefly ask in Simplified Chinese to repeat instead of switching to another language."
             );
         }
         if let Some(tag) = target {
@@ -474,6 +478,9 @@ impl Conversation {
                 let mut capture=Capture::open(&device)?;
                 let mut speaker=Some(Speaker::open(output_muted.clone())?);
                 let mut mic_started=false;
+                let mut live_frames=0usize;
+                const CHIME_BLANK_FRAMES:usize=24;
+                let silence=[0f32;crate::webrtc_peer::FRAME];
                 let mut playback=PlaybackGate::default();
                 emit(json!({"op":"mute","muted":muted}));
                 let mut last_level=Instant::now();
@@ -529,13 +536,18 @@ impl Conversation {
                         pcm=capture.frames.recv()=>{
                             let pcm=pcm.context("麦克风已断开")?;
                             last_frame=Instant::now();
+                            live_frames+=1;
                             if !mic_started{emit(json!({"op":"listening","rtc":true}));mic_started=true}
                             if !muted{
-                                if last_level.elapsed()>=Duration::from_millis(32) && last_output.is_none_or(|t:Instant|t.elapsed()>Duration::from_millis(165)){
-                                    emit(json!({"op":"level","value":rms(&pcm)}));last_level=Instant::now()
+                                if live_frames<=CHIME_BLANK_FRAMES{
+                                    timeout(Duration::from_millis(400),peer.send(&silence)).await??;
+                                }else{
+                                    if last_level.elapsed()>=Duration::from_millis(32) && last_output.is_none_or(|t:Instant|t.elapsed()>Duration::from_millis(165)){
+                                        emit(json!({"op":"level","value":rms(&pcm)}));last_level=Instant::now()
+                                    }
+                                    timeout(Duration::from_millis(400),peer.send(&pcm)).await??;
+                                    captions.feed(&pcm);
                                 }
-                                timeout(Duration::from_millis(400),peer.send(&pcm)).await??;
-                                captions.feed(&pcm);
                             }
                         }
                         pcm=peer.audio.recv()=>{
@@ -922,7 +934,14 @@ mod tests {
             assert_eq!(offer["agentId"], agent);
             assert_eq!(offer["provider"], "codex");
             assert!(offer.get("dccTarget").is_none());
+            let ctx = offer["context"].as_str().unwrap_or_default();
+            assert!(ctx.contains("Simplified Chinese (zh-CN)"));
+            assert!(ctx.contains("English (en-US)"));
         }
+        c.computer = false;
+        let plain_offer = c.offer("test", "sdp".into(), &None, false);
+        let plain_ctx = plain_offer["context"].as_str().unwrap_or_default();
+        assert!(plain_ctx.contains("Simplified Chinese (zh-CN)"));
     }
     #[test]
     fn codex_voice_and_helium_model_have_distinct_owners() {

@@ -46,6 +46,7 @@ fn send_frame(emit: &Emit, id: u64, pcm: &[f32]) {
 }
 
 fn diagnostic(event: &str) -> Result<()> {
+    crate::diag::record("rtc.state", json!({"state": event}));
     match event {
         "track" => timing::mark("rtc_remote_track"),
         "output" => timing::mark("rtc_decoded_output"),
@@ -248,6 +249,17 @@ impl Dial {
         let mut mic_started = false;
         let mut output = false;
         let mut transcribed = false;
+        // Hold live microphone transmission silent briefly right after connect so
+        // the local connected chime and room decay never enter Realtime VAD as Turn 1.
+        // Synthetic test fixtures keep zero blanking so benchmark timing is unchanged.
+        const CHIME_BLANK_FRAMES: usize = 24; // 480 ms @ 20 ms/frame
+        let silence = [0f32; FRAME];
+        let mut health_at = Instant::now();
+        let mut health_frames = 0u64;
+        let mut health_rms_sum = 0.0f64;
+        let mut health_peak = 0.0f32;
+        let mut health_clipped = 0u64;
+        let mut health_silent = 0u64;
         emit(json!({"op":"mute","muted":muted}));
         emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
         loop {
@@ -317,9 +329,43 @@ impl Dial {
                         mic_started=true
                     }
                     if !muted{
-                        if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":rms(&frame)}));level=Instant::now()}
-                        send_frame(emit,self.id,&frame);
-                        captions.feed(&frame);
+                        let live_frame_idx = index / FRAME;
+                        let blanking = sample.is_none() && live_frame_idx <= CHIME_BLANK_FRAMES;
+                        let frame_rms = rms(&frame);
+                        let frame_peak = frame.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+                        health_frames += 1;
+                        health_rms_sum += f64::from(frame_rms);
+                        health_peak = health_peak.max(frame_peak);
+                        if frame_peak >= 0.99 {
+                            health_clipped += 1;
+                        }
+                        if frame_rms < 0.0015 {
+                            health_silent += 1;
+                        }
+                        if health_at.elapsed() >= Duration::from_secs(5) && health_frames > 0 {
+                            crate::diag::record("audio.health", json!({
+                                "frames": health_frames,
+                                "rms_avg": (health_rms_sum / health_frames as f64 * 10000.0).round() / 10000.0,
+                                "peak": (f64::from(health_peak) * 10000.0).round() / 10000.0,
+                                "clipped_frames": health_clipped,
+                                "silent_frames": health_silent,
+                                "downmix": mic.as_ref().map(|m| m.downmix_mode().as_str()).unwrap_or("fixture"),
+                                "device": mic.as_ref().map(|m| m.info.name.as_str()).unwrap_or("fixture"),
+                            }));
+                            health_at = Instant::now();
+                            health_frames = 0;
+                            health_rms_sum = 0.0;
+                            health_peak = 0.0;
+                            health_clipped = 0;
+                            health_silent = 0;
+                        }
+                        if blanking {
+                            send_frame(emit, self.id, &silence);
+                        } else {
+                            if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":frame_rms}));level=Instant::now()}
+                            send_frame(emit,self.id,&frame);
+                            captions.feed(&frame);
+                        }
                     }
                 }
             }

@@ -38,7 +38,7 @@ use tokio::{
 };
 
 pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol.
-For subsequent live voice turns (voice_live_call), return ONLY one JSON object. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. Use the following routes in order.
+For subsequent live voice turns (voice_live_call), return ONLY one JSON object. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. User speech is expected in Simplified Chinese (zh-CN) or English (en-US); always write ask/goal in Simplified Chinese (or English when the user speaks English). If a transcript is clearly garbled noise or an unrelated non-Chinese/non-English script with no actionable desktop goal, return {"ask":"刚才没听清，请用中文或英文再说一遍。"} instead of switching languages. Use the following routes in order.
 1. If unsafe, ambiguous, a question, a password or a permission request: {"ask":"short answer or clarification"}.
 2. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order.
 3. For ONE spoken field and explicit literal value: {"app":"","goal":"verbatim transcript","edit":{"label":"exact spoken label","value":"exact new text","complete":true}}.
@@ -353,6 +353,7 @@ async fn reclaim_self_focus(lease: &mut Lease, mode: &watch::Receiver<Mode>) -> 
         .await;
     sleep(Duration::from_millis(120)).await;
     crate::timing::mark("self_focus_returned");
+    crate::diag::record("focus.self_returned", json!({}));
     Ok(())
 }
 

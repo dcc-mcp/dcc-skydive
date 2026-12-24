@@ -7,6 +7,7 @@ mod consent;
 mod cua;
 mod decision;
 mod desktop_peer;
+mod diag;
 mod helium;
 mod host;
 mod hotkeys;
@@ -129,6 +130,10 @@ enum Command {
         id: u64,
         state: String,
         sdp: Option<String>,
+    },
+    RtcMetrics {
+        id: u64,
+        metrics: Value,
     },
     Ask {
         text: String,
@@ -798,6 +803,14 @@ impl App {
         self.executing = false;
         match result {
             Ok(decision::Decision::Computer(outcome)) => {
+                diag::record(
+                    "plan.completed",
+                    json!({
+                        "app": outcome.target.app_name,
+                        "observed": outcome.observed,
+                        "actions": outcome.actions,
+                    }),
+                );
                 self.prior = Some((outcome.target.pid, outcome.target.window_id));
                 self.target = Some(outcome.target);
                 self.armed_fixture = false;
@@ -886,6 +899,10 @@ impl App {
                     }
                     Err(e) => {
                         timing::mark("plan_failed");
+                        diag::record(
+                            "plan.failed",
+                            json!({"error": diag::preview(&e.to_string(), 160)}),
+                        );
                         self.show(json!({"op":"plan_failed","message":e.to_string()}))
                     }
                     _ => unreachable!(),
@@ -1014,11 +1031,24 @@ impl App {
             },
             Command::Ready => {
                 timing::mark("ready");
-                let inputs = if self.files.is_empty() {
-                    audio_io::inputs()
+                let input_info = if self.files.is_empty() {
+                    audio_io::input_details()
                 } else {
                     Vec::new()
                 };
+                let inputs: Vec<String> = input_info.iter().map(|d| d.name.clone()).collect();
+                diag::record(
+                    "app.ready",
+                    json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "speech": self.prefs.speech,
+                        "media": self.prefs.media,
+                        "computer": self.prefs.computer,
+                        "call_control": self.prefs.call_control,
+                        "choice": self.agent.choice,
+                        "inputs": input_info,
+                    }),
+                );
                 let names: Vec<_> = self
                     .files
                     .iter()
@@ -1174,6 +1204,11 @@ impl App {
                     let _ = tx.try_send(desktop_peer::Event { state, sdp });
                 }
             }
+            Command::RtcMetrics { id, metrics } => {
+                if id == self.voice_epoch && metrics.is_object() {
+                    diag::record("rtc.metrics", metrics);
+                }
+            }
             Command::Ask { text } => {
                 ensure!(
                     !text.trim().is_empty() && text.len() <= 8192,
@@ -1287,6 +1322,27 @@ impl App {
                 match value["event"].as_str() {
                     Some("live.transcript.done") => {
                         let text = value["data"]["text"].as_str().unwrap_or_default();
+                        let script = diag::classify_script(text);
+                        diag::record(
+                            "live.transcript",
+                            json!({
+                                "utterance_id": value["data"]["utteranceId"],
+                                "script": script,
+                                "chars": text.chars().count(),
+                                "preview": diag::preview(text, 80),
+                            }),
+                        );
+                        if script.is_likely_drift() {
+                            diag::record(
+                                "transcript.script_anomaly",
+                                json!({
+                                    "dominant": script.dominant,
+                                    "unexpected": script.unexpected,
+                                    "preview": diag::preview(text, 80),
+                                }),
+                            );
+                            self.warn("疑似环境噪声或回声导致转写语种漂移，请靠近麦克风用中文或英文再说一次");
+                        }
                         use interruption::Request;
                         let cut = std::mem::take(&mut self.cut_early);
                         match interruption::parse(text) {
@@ -1356,6 +1412,9 @@ impl App {
                         if !live_call::take_matching(&mut self.live_utterance, &value["utterance"])
                         {
                             timing::mark("stale_live_reply_dropped");
+                            if self.live_utterance.is_none() {
+                                self.show(json!({"op":"live_plan"}));
+                            }
                             return Ok(());
                         }
                         timing::mark("live_plan_accepted");
@@ -1568,10 +1627,23 @@ fn main() -> Result<()> {
         args.is_empty()
             || matches!(
                 args[0].as_str(),
-                "--target" | "--desktop" | "--voice-files" | "--check-bundle" | "--self-test"
+                "--target"
+                    | "--desktop"
+                    | "--voice-files"
+                    | "--check-bundle"
+                    | "--self-test"
+                    | "--doctor"
             ),
         "无效的启动参数"
     );
+    if args.first().is_some_and(|a| a == "--doctor") {
+        let as_json = args.get(1).is_some_and(|flag| flag == "--json");
+        ensure!(
+            args.len() == 1 || (args.len() == 2 && as_json),
+            "--doctor [--json]"
+        );
+        return diag::print_doctor(as_json);
+    }
     if args.as_slice() == ["--check-bundle"] {
         cua::verify_bundle()?;
         host::verify_bundle()?;

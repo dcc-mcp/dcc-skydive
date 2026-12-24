@@ -5,17 +5,159 @@ use cpal::{
     Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use serde::Serialize;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
 };
 use tokio::sync::mpsc;
 
 pub type Frame = Vec<f32>;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InputDeviceInfo {
+    pub name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_format: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownmixMode {
+    Mono,
+    StereoAverage,
+    LeftOnly,
+    RightOnly,
+    PhaseGuard,
+}
+
+impl DownmixMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::StereoAverage,
+            2 => Self::LeftOnly,
+            3 => Self::RightOnly,
+            4 => Self::PhaseGuard,
+            _ => Self::Mono,
+        }
+    }
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Mono => 0,
+            Self::StereoAverage => 1,
+            Self::LeftOnly => 2,
+            Self::RightOnly => 3,
+            Self::PhaseGuard => 4,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mono => "mono",
+            Self::StereoAverage => "stereo_avg",
+            Self::LeftOnly => "left_only",
+            Self::RightOnly => "right_only",
+            Self::PhaseGuard => "phase_guard",
+        }
+    }
+}
+
+/// Real-time front-end conditioner for microphone audio:
+/// 1. Smart stereo-to-mono downmix that protects against dead-channel USB mics
+///    (common on 2ch WASAPI interfaces) and phase-inverted stereo pairs.
+/// 2. 1st-order DC-blocking / ~80 Hz high-pass filter to strip DC offset and
+///    low-frequency desk/AC hum before WebRTC Opus encoding or local ASR.
+pub(crate) struct Conditioner {
+    channels: usize,
+    left_env: f32,
+    right_env: f32,
+    sum_env: f32,
+    abs_env: f32,
+    hp_prev_in: f32,
+    hp_prev_out: f32,
+    mode: DownmixMode,
+}
+
+impl Conditioner {
+    // 1st-order high-pass coefficient for ~80 Hz at 48 kHz:
+    // alpha = 1 / (1 + 2*pi*80/48000) ≈ 0.9896
+    const HP_ALPHA: f32 = 0.9896;
+
+    pub fn new(channels: usize) -> Self {
+        Self {
+            channels: channels.max(1),
+            left_env: 0.0,
+            right_env: 0.0,
+            sum_env: 0.0,
+            abs_env: 0.0,
+            hp_prev_in: 0.0,
+            hp_prev_out: 0.0,
+            mode: if channels <= 1 {
+                DownmixMode::Mono
+            } else {
+                DownmixMode::StereoAverage
+            },
+        }
+    }
+
+    pub fn mode(&self) -> DownmixMode {
+        self.mode
+    }
+
+    pub fn downmix(&mut self, frame: &[f32]) -> f32 {
+        if self.channels == 1 || frame.len() == 1 {
+            self.mode = DownmixMode::Mono;
+            return frame.first().copied().unwrap_or(0.0);
+        }
+        if self.channels == 2 && frame.len() >= 2 {
+            let l = frame[0];
+            let r = frame[1];
+            const DECAY: f32 = 0.995;
+            self.left_env = self.left_env * DECAY + l.abs() * (1.0 - DECAY);
+            self.right_env = self.right_env * DECAY + r.abs() * (1.0 - DECAY);
+            self.sum_env = self.sum_env * DECAY + (l + r).abs() * (1.0 - DECAY);
+            self.abs_env = self.abs_env * DECAY + (l.abs() + r.abs()) * (1.0 - DECAY);
+
+            // Detect one-channel USB mic routed to stereo (e.g. L active, R dead).
+            if self.left_env > 0.002 && self.right_env < self.left_env * 0.05 {
+                self.mode = DownmixMode::LeftOnly;
+                return l;
+            }
+            if self.right_env > 0.002 && self.left_env < self.right_env * 0.05 {
+                self.mode = DownmixMode::RightOnly;
+                return r;
+            }
+            // Detect inverted-phase stereo where (L + R) cancels the voice.
+            if self.abs_env > 0.004 && self.sum_env < self.abs_env * 0.15 {
+                self.mode = DownmixMode::PhaseGuard;
+                return l;
+            }
+            self.mode = DownmixMode::StereoAverage;
+            return 0.5 * (l + r);
+        }
+        self.mode = DownmixMode::StereoAverage;
+        frame.iter().copied().sum::<f32>() / frame.len().max(1) as f32
+    }
+
+    pub fn highpass(&mut self, sample: f32) -> f32 {
+        let out = Self::HP_ALPHA * (self.hp_prev_out + sample - self.hp_prev_in);
+        self.hp_prev_in = sample;
+        self.hp_prev_out = if out.is_finite() { out } else { 0.0 };
+        self.hp_prev_out.clamp(-1.0, 1.0)
+    }
+}
+
 pub struct Capture {
     _device: Stream,
     pub frames: mpsc::Receiver<Frame>,
     pub failed: Arc<AtomicBool>,
+    pub info: InputDeviceInfo,
+    downmix: Arc<AtomicU8>,
+}
+impl Capture {
+    pub fn downmix_mode(&self) -> DownmixMode {
+        DownmixMode::from_u8(self.downmix.load(Ordering::Relaxed))
+    }
 }
 pub fn disabled() -> bool {
     std::env::var("DCC_BUDDY_DISABLE_MICROPHONE").is_ok_and(|v| {
@@ -25,14 +167,28 @@ pub fn disabled() -> bool {
         )
     })
 }
-pub fn inputs() -> Vec<String> {
+pub fn input_details() -> Vec<InputDeviceInfo> {
     if disabled() {
         return vec![];
     }
-    cpal::default_host()
-        .input_devices()
-        .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
-        .unwrap_or_default()
+    let host = cpal::default_host();
+    let default_name = host.default_input_device().and_then(|d| d.name().ok());
+    let Ok(devices) = host.input_devices() else {
+        return vec![];
+    };
+    devices
+        .filter_map(|dev| {
+            let name = dev.name().ok()?;
+            let conf = dev.default_input_config().ok()?;
+            Some(InputDeviceInfo {
+                is_default: default_name.as_deref() == Some(name.as_str()),
+                name,
+                sample_rate: conf.sample_rate().0,
+                channels: conf.channels(),
+                sample_format: format!("{:?}", conf.sample_format()),
+            })
+        })
+        .collect()
 }
 pub fn rms(pcm: &[f32]) -> f32 {
     (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len().max(1) as f32)
@@ -61,21 +217,45 @@ impl Capture {
                 .find(|d| d.name().is_ok_and(|n| n == name))
         }
         .context("所选麦克风不可用，请检查设备或 Windows 权限")?;
+        let resolved_name = dev.name().unwrap_or_else(|_| name.to_owned());
         let conf = dev.default_input_config()?;
+        let info = InputDeviceInfo {
+            name: resolved_name,
+            sample_rate: conf.sample_rate().0,
+            channels: conf.channels(),
+            sample_format: format!("{:?}", conf.sample_format()),
+            is_default: name.is_empty(),
+        };
         let (tx, frames) = mpsc::channel(20);
         let failed = Arc::new(AtomicBool::new(false));
+        let downmix = Arc::new(AtomicU8::new(if info.channels <= 1 {
+            DownmixMode::Mono.as_u8()
+        } else {
+            DownmixMode::StereoAverage.as_u8()
+        }));
         let stream = match conf.sample_format() {
-            SampleFormat::F32 => record::<f32>(&dev, conf.config(), tx, failed.clone()),
-            SampleFormat::I16 => record::<i16>(&dev, conf.config(), tx, failed.clone()),
-            SampleFormat::U16 => record::<u16>(&dev, conf.config(), tx, failed.clone()),
-            SampleFormat::I32 => record::<i32>(&dev, conf.config(), tx, failed.clone()),
+            SampleFormat::F32 => {
+                record::<f32>(&dev, conf.config(), tx, failed.clone(), downmix.clone())
+            }
+            SampleFormat::I16 => {
+                record::<i16>(&dev, conf.config(), tx, failed.clone(), downmix.clone())
+            }
+            SampleFormat::U16 => {
+                record::<u16>(&dev, conf.config(), tx, failed.clone(), downmix.clone())
+            }
+            SampleFormat::I32 => {
+                record::<i32>(&dev, conf.config(), tx, failed.clone(), downmix.clone())
+            }
             _ => bail!("不支持此麦克风的音频格式"),
         }?;
         stream.play()?;
+        crate::diag::record("audio.open", serde_json::json!(&info));
         Ok(Self {
             _device: stream,
             frames,
             failed,
+            info,
+            downmix,
         })
     }
 }
@@ -85,6 +265,7 @@ fn record<T: SizedSample>(
     conf: StreamConfig,
     tx: mpsc::Sender<Frame>,
     failed: Arc<AtomicBool>,
+    downmix: Arc<AtomicU8>,
 ) -> Result<Stream>
 where
     f32: FromSample<T>,
@@ -92,6 +273,8 @@ where
     let channels = usize::from(conf.channels);
     let rate = conf.sample_rate.0;
     let mut chunk = Vec::with_capacity(FRAME);
+    let mut scratch = vec![0f32; channels.max(1)];
+    let mut conditioner = Conditioner::new(channels);
     let mut phase = 0;
     let mut last = 0f32;
     let overflow = failed.clone();
@@ -99,13 +282,17 @@ where
         &conf,
         move |samples: &[T], _| {
             for frame in samples.chunks_exact(channels) {
-                let mono =
-                    frame.iter().map(|&s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
+                for (slot, &sample) in scratch.iter_mut().zip(frame.iter()) {
+                    *slot = sample.to_sample::<f32>();
+                }
+                let mono = conditioner.downmix(&scratch);
                 phase += RATE;
                 while phase >= rate {
                     phase -= rate;
-                    chunk.push(mono + (last - mono) * (phase as f32 / RATE as f32));
+                    let resampled = mono + (last - mono) * (phase as f32 / RATE as f32);
+                    chunk.push(conditioner.highpass(resampled));
                     if chunk.len() == FRAME {
+                        downmix.store(conditioner.mode().as_u8(), Ordering::Relaxed);
                         let block = std::mem::replace(&mut chunk, Vec::with_capacity(FRAME));
                         // A gap might change the meaning of a command. Discard the whole turn.
                         match tx.try_send(block) {
@@ -246,5 +433,56 @@ mod tests {
         assert_eq!(meter.take(), 0.);
         meter.submit(0., 16);
         assert_eq!(meter.take(), 0.);
+    }
+
+    #[test]
+    fn conditioner_recovers_dead_channel_and_phase_inverted_stereo_mics() {
+        // One-channel USB mic routed to stereo (left active, right dead)
+        let mut one_ch = Conditioner::new(2);
+        let mut last_out = 0.0;
+        for i in 0..1000 {
+            let sig = ((i as f32) * 0.05).sin() * 0.4;
+            last_out = one_ch.downmix(&[sig, 0.0]);
+        }
+        assert_eq!(one_ch.mode(), DownmixMode::LeftOnly);
+        let probe = 0.35;
+        assert!((one_ch.downmix(&[probe, 0.0]) - probe).abs() < 1e-6);
+        let _ = last_out;
+
+        // Inverted-phase stereo mic (L = +s, R = -s) must NOT cancel voice to 0
+        let mut inverted = Conditioner::new(2);
+        let mut energy = 0.0;
+        for i in 0..1000 {
+            let sig = ((i as f32) * 0.05).sin() * 0.4;
+            let y = inverted.downmix(&[sig, -sig]);
+            if i >= 500 {
+                energy += y * y;
+            }
+        }
+        assert_eq!(inverted.mode(), DownmixMode::PhaseGuard);
+        assert!(energy / 500.0 > 0.05, "phase-inverted voice was cancelled");
+    }
+
+    #[test]
+    fn conditioner_highpass_removes_dc_offset_while_preserving_speech_band() {
+        let mut hp = Conditioner::new(1);
+        // Pure DC offset settles toward 0
+        let mut dc_out = 1.0;
+        for _ in 0..2000 {
+            dc_out = hp.highpass(0.5);
+        }
+        assert!(dc_out.abs() < 0.01, "DC offset leaked: {dc_out}");
+
+        // 500 Hz speech-band tone passes cleanly with >85% amplitude
+        let mut hp_voice = Conditioner::new(1);
+        let mut peak = 0.0f32;
+        for i in 0..2400 {
+            let s = (2.0 * std::f32::consts::PI * 500.0 * (i as f32) / RATE as f32).sin() * 0.5;
+            let y = hp_voice.highpass(s);
+            if i > 1200 {
+                peak = peak.max(y.abs());
+            }
+        }
+        assert!(peak > 0.42, "speech tone over-attenuated: {peak}");
     }
 }
