@@ -484,7 +484,7 @@ impl App {
             Source::Text(..) => "text",
         };
         self.voice_kind = kind;
-        if let Some(binding) = self.only
+        if let Some(binding) = self.only.or(self.prior)
             && self.computer_active()
             && !self.consent.locked()
             && !self.busy
@@ -493,10 +493,12 @@ impl App {
             && matches!(kind, "mic" | "ptt" | "file" | "rtc")
             && (self.files.is_empty() || self.armed_fixture)
         {
-            self.preview = Some(computer::Preview::begin(
-                binding,
-                self.callback(Lane::Voice(self.voice_epoch)),
-            ));
+            let emit = self.callback(Lane::Voice(self.voice_epoch));
+            self.preview = Some(if self.only.is_some() {
+                computer::Preview::begin(binding, emit)
+            } else {
+                computer::Preview::begin_speculative(binding, emit)
+            });
         }
         let original_audio =
             self.prefs.speech == preferences::Speech::Helium && !self.consent.locked();

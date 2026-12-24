@@ -32,7 +32,8 @@ field "exact label" "before" "new value" "purpose"  (single ordinary edit box; n
 wait ["purpose"]  (loading only)
 reply "brief answer to a side question while continuing the active task"
 ask "specific question or blocker"
-done "short visible evidence of the complete goal in user's language"  (only when fully verified on this image)"#;
+done "short visible evidence of the complete goal in user's language"  (only when fully verified on this image)
+Optional burst: chain 2-4 deterministic routine GUI steps on ONE line separated by " ; " (e.g. R click 400 220 "focus" ; R key "Ctrl+A" "select" ; R type "10" "enter" ; R key Return "confirm"). Never mix V/B/ask/done/reply/field/nums in a burst."#;
 
 /// Strip a single optional markdown code fence around the model reply.
 pub(super) fn strip_fence(raw: &str) -> Result<&str> {
@@ -49,11 +50,10 @@ pub(super) fn strip_fence(raw: &str) -> Result<&str> {
 }
 
 /// Extract the first completed non-empty line from a streaming reply buffer.
-/// Returns `None` until a terminating `\n` arrives so a future streaming
-/// session can validate and dispatch as soon as line 1 finishes without
-/// waiting for trailing commentary.
-#[allow(dead_code)]
-pub(super) fn complete_first_line(buffer: &str) -> Option<&str> {
+/// Returns `None` until a terminating `\n` arrives so the streaming SSE client
+/// can validate and dispatch as soon as line 1 finishes without waiting for
+/// trailing commentary or run teardown.
+pub(crate) fn complete_first_line(buffer: &str) -> Option<&str> {
     let mut rest = buffer;
     loop {
         let (line, tail) = rest.split_once('\n')?;
@@ -65,7 +65,105 @@ pub(super) fn complete_first_line(buffer: &str) -> Option<&str> {
     }
 }
 
+const MAX_BURST_STEPS: usize = 4;
+
+/// Split a single-line compact action burst on unquoted `;` delimiters.
+fn split_burst_segments(line: &str) -> Result<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            ';' => {
+                let seg = line[start..idx].trim();
+                ensure!(!seg.is_empty(), "批量步骤中存在空段，已拒绝");
+                parts.push(seg);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    ensure!(!in_quotes, "动作引号未闭合，已拒绝");
+    let tail = line[start..].trim();
+    ensure!(!tail.is_empty(), "批量步骤末尾存在多余分号，已拒绝");
+    parts.push(tail);
+    Ok(parts)
+}
+
+fn burst_step_allowed(next: &Next) -> bool {
+    next.routine()
+        && matches!(
+            next.step,
+            Step::Click { .. }
+                | Step::DoubleClick { .. }
+                | Step::RightClick { .. }
+                | Step::MiddleClick { .. }
+                | Step::Move { .. }
+                | Step::Drag { .. }
+                | Step::Scroll { .. }
+                | Step::Press { .. }
+                | Step::Type { .. }
+                | Step::Wait
+        )
+}
+
+/// Parse a single compact/JSON step OR a bounded 2-4 step single-line routine burst.
+pub(super) fn parse_plan(raw: &str) -> Result<Vec<Next>> {
+    let text = strip_fence(raw)?;
+    if text.starts_with('{') {
+        return Ok(vec![
+            serde_json::from_str(text).context("模型没有返回有效的界面步骤，已停止")?,
+        ]);
+    }
+    ensure!(
+        !text.is_empty() && text.len() <= MAX_BYTES,
+        "模型没有返回有效的界面步骤，已停止"
+    );
+    ensure!(
+        !text.contains(['\n', '\r']),
+        "极简步骤只允许单行，已拒绝多行输出"
+    );
+    let segments = split_burst_segments(text)?;
+    if segments.len() == 1 {
+        return Ok(vec![parse_line(segments[0])?]);
+    }
+    ensure!(
+        segments.len() <= MAX_BURST_STEPS,
+        "单轮连续动作最多允许 {MAX_BURST_STEPS} 步，已拒绝"
+    );
+    let mut plan = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let next = parse_line(seg)?;
+        if idx > 0 {
+            ensure!(
+                next.requested_app.is_none(),
+                "连续动作的后续步骤不能切换应用标记"
+            );
+        }
+        ensure!(
+            burst_step_allowed(&next),
+            "连续动作中仅允许常规键鼠步骤，已拒绝 · {}",
+            next.purpose
+        );
+        plan.push(next);
+    }
+    Ok(plan)
+}
+
 /// Parse either a legacy JSON `Next` payload or the compact single-line format.
+#[allow(dead_code)]
 pub(super) fn parse_next(raw: &str) -> Result<Next> {
     let text = strip_fence(raw)?;
     if text.starts_with('{') {
@@ -798,5 +896,31 @@ mod tests {
             stable_prefix_turns,
         );
         assert!(new_bytes * 15 < old_bytes);
+    }
+
+    #[test]
+    fn parse_plan_supports_bounded_routine_bursts_and_quoted_semicolons() {
+        let line = r#"@"Blender" R click 400 220 "聚焦输入框" ; R key "Ctrl+A" "全选内容" ; R type "10;20" "输入数值" ; R key Return "确认""#;
+        let plan = parse_plan(line).unwrap();
+        assert_eq!(plan.len(), 4);
+        assert_eq!(plan[0].requested_app.as_deref(), Some("Blender"));
+        assert!(matches!(
+            plan[0].step,
+            Step::Click {
+                point: [400, 220],
+                ..
+            }
+        ));
+        assert!(matches!(plan[2].step, Step::Type { ref text } if text == "10;20"));
+        assert!(matches!(plan[3].step, Step::Press { ref keys } if keys == "Return"));
+
+        // Reject > 4 steps
+        let too_long = r#"R click 10 10 "a" ; R click 20 20 "b" ; R click 30 30 "c" ; R click 40 40 "d" ; R click 50 50 "e""#;
+        assert!(parse_plan(too_long).is_err());
+
+        // Reject non-routine or terminal/review actions inside a burst
+        assert!(parse_plan(r#"R click 10 10 "a" ; R done "完成""#).is_err());
+        assert!(parse_plan(r#"R click 10 10 "a" ; V click 20 20 "删除文件""#).is_err());
+        assert!(parse_plan(r#"R click 10 10 "a" ; R ask "确认吗？""#).is_err());
     }
 }

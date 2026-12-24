@@ -1,14 +1,15 @@
 //! Only DCC Buddy's own windows. DCC-CUA owns all target I/O.
 use tao::{platform::windows::WindowExtWindows, window::Window};
 use windows_sys::Win32::{
+    Foundation::POINT,
     Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
     },
     UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_BOTTOM,
-        HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+        GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     },
 };
 
@@ -41,6 +42,14 @@ pub fn show_without_activation(win: &Window) {
         );
     }
     ensure_topmost(win);
+}
+
+/// Read physical cursor coordinates so multi-step execution can immediately
+/// pause if the human user takes over the mouse between agent steps.
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: Win32 read-only cursor query into stack-allocated POINT.
+    unsafe { (GetCursorPos(&mut pt) != 0).then_some((pt.x, pt.y)) }
 }
 
 /// Returns true only when this process's own window currently holds OS focus.

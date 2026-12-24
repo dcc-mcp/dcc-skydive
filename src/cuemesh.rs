@@ -385,6 +385,27 @@ impl Client {
             })
     }
 
+    /// Stream real-time SSE token deltas and terminal status for a single run.
+    pub async fn run_events(&self, run_id: &str, after: i64) -> Result<reqwest::Response, Error> {
+        let path = format!("/api/v1/runs/{}/events", checked_id(run_id)?);
+        let mut req = self
+            .http
+            .get(self.base.join(&path).map_err(|_| Error::CrossOriginPath)?)
+            .query(&[("after", after)]);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        req.header("Accept", "text/event-stream")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| Error::Request {
+                method: "GET",
+                path,
+                detail: e.to_string(),
+            })
+    }
+
     pub async fn negotiate(&self, body: Value) -> Result<Value, Error> {
         let route = if body.get("dccTarget").is_some() {
             "/api/v1/live/dcc-sessions"

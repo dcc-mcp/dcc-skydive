@@ -450,7 +450,9 @@ async fn owned(native: bool) -> Result<Client> {
     let now = Instant::now();
     while now.elapsed() < Duration::from_secs(18) {
         if let Some(exit) = child.try_wait()? {
-            bail!("CueMesh 启动失败（{exit}），请检查是否已有独立窗口在运行")
+            bail!(
+                "CueMesh 启动失败（{exit}），可能已有旧版 DCC Buddy Voice 窗口正在运行，请先关闭旧窗口后重试"
+            )
         }
         sleep(Duration::from_millis(100)).await;
         let Ok(buf) = std::fs::read(home.join("run/cuemesh.endpoint.json")) else {

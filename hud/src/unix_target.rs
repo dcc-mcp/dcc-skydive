@@ -24,6 +24,9 @@ pub fn show_without_activation(window: &Window) {
     window.set_visible(true);
     ensure_topmost(window);
 }
+pub fn cursor_position() -> Option<(i32, i32)> {
+    None
+}
 pub fn foreground_is_self() -> bool {
     false
 }

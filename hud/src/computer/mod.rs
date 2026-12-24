@@ -1,7 +1,7 @@
 //! An observed, single-window desktop turn. App-specific skills, shell commands
 //! and generated macros never cross this boundary. A launch is one observation,
 //! not evidence that the rest of a user's goal was completed.
-mod compact;
+pub(crate) mod compact;
 pub(crate) mod exchange;
 mod field;
 mod focus;
@@ -21,7 +21,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use frame::Frame;
-use input::{Next, Step};
+use input::Step;
 pub use preview::Preview;
 use serde::Deserialize;
 use serde_json::json;
@@ -407,6 +407,216 @@ async fn reclaim_self_focus(lease: &mut Lease, mode: &watch::Receiver<Mode>) -> 
     Ok(())
 }
 
+const HUMAN_CURSOR_TAKEOVER_PX: i32 = 42;
+
+fn cursor_moved_by_user(anchor: Option<(i32, i32)>) -> bool {
+    if timing::enabled() {
+        return false;
+    }
+    let (Some((ax, ay)), Some((bx, by))) = (anchor, crate::platform::cursor_position()) else {
+        return false;
+    };
+    let dx = bx.saturating_sub(ax);
+    let dy = by.saturating_sub(ay);
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+        >= HUMAN_CURSOR_TAKEOVER_PX * HUMAN_CURSOR_TAKEOVER_PX
+}
+
+const KNOWN_FAST_APPS: &[(&str, &str)] = &[
+    ("blender", "blender"),
+    ("布兰德", "blender"),
+    ("布伦德", "blender"),
+    ("maya", "maya"),
+    ("玛雅", "maya"),
+    ("houdini", "houdini"),
+    ("胡迪尼", "houdini"),
+    ("3ds max", "3dsmax"),
+    ("3dsmax", "3dsmax"),
+    ("3dmax", "3dsmax"),
+    ("powerpoint", "powerpoint"),
+    ("ppt", "powerpoint"),
+    ("幻灯片", "powerpoint"),
+    ("演示文稿", "powerpoint"),
+    ("photoshop", "photoshop"),
+    ("unreal", "unreal"),
+    ("nuke", "nuke"),
+    ("zbrush", "zbrush"),
+    ("chrome", "chrome"),
+    ("谷歌浏览器", "chrome"),
+    ("edge", "msedge"),
+    ("notepad", "notepad"),
+    ("记事本", "notepad"),
+    ("calculator", "calculator"),
+    ("计算器", "calculator"),
+    ("word", "word"),
+    ("excel", "excel"),
+    ("paint", "mspaint"),
+    ("画图", "mspaint"),
+];
+
+fn match_known_app_prefix(rest: &str) -> Option<&'static str> {
+    let lower = rest.trim_start().to_lowercase();
+    for &(alias, canonical) in KNOWN_FAST_APPS {
+        if let Some(after) = lower.strip_prefix(alias) {
+            let boundary_ok = after.is_empty()
+                || !alias.is_ascii()
+                || !after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if boundary_ok {
+                return Some(canonical);
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_pure_question(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.ends_with(['?', '？']) {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    [
+        "什么是",
+        "为什么",
+        "怎么回事",
+        "介绍一下",
+        "能不能",
+        "可以吗",
+        "what is",
+        "why ",
+        "how does",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+}
+
+/// Deterministic `< 5 ms` local app router that bypasses the extra `ROUTE` LLM
+/// round-trip whenever the user explicitly names a known app to open/control or
+/// directs an unambiguous action at the current foreground window.
+fn fast_route_local(
+    goal: &str,
+    windows: &[Target],
+    current: Option<(u32, u64)>,
+) -> Option<Destination> {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || looks_like_pure_question(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+
+    // 1. Explicit open/launch prefix: "打开 Blender 创建十个小球" / "启动 Maya ..."
+    for prefix in [
+        "帮我打开",
+        "请打开",
+        "打开",
+        "帮我启动",
+        "请启动",
+        "启动",
+        "open ",
+        "launch ",
+        "start ",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && let Some(canonical) = match_known_app_prefix(rest)
+        {
+            if decision::allowed_application(canonical).is_err() {
+                return None;
+            }
+            let already_open = windows
+                .iter()
+                .any(|w| decision::process(&w.app_name) == canonical);
+            return Some(Destination {
+                controls: Vec::new(),
+                edit: None,
+                app: canonical.to_owned(),
+                launch: !already_open,
+                goal: trimmed.to_owned(),
+                ask: String::new(),
+            });
+        }
+    }
+
+    // 2. Explicit in-app phrasing: "在 Blender 里创建..." / "切换到 Maya..."
+    for prefix in ["帮我在", "请在", "在", "切换到", "切到", "回到"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && let Some(canonical) = match_known_app_prefix(rest)
+            && decision::allowed_application(canonical).is_ok()
+            && windows
+                .iter()
+                .any(|w| decision::process(&w.app_name) == canonical)
+        {
+            return Some(Destination {
+                controls: Vec::new(),
+                edit: None,
+                app: canonical.to_owned(),
+                launch: false,
+                goal: trimmed.to_owned(),
+                ask: String::new(),
+            });
+        }
+    }
+
+    // 3. Direct UI action on an already-focused allowed foreground window.
+    let current_target = current
+        .and_then(|(pid, hwnd)| windows.iter().find(|w| w.pid == pid && w.window_id == hwnd))?;
+    if decision::allowed_application(&current_target.app_name).is_err() {
+        return None;
+    }
+    let current_window_cue = [
+        "在当前窗口",
+        "当前窗口",
+        "当前画面",
+        "这个窗口",
+        "这里",
+        "把",
+        "点击",
+        "点一下",
+        "双击",
+        "右键",
+        "输入",
+        "创建",
+        "新建",
+        "添加",
+        "选择",
+        "选中",
+        "移动",
+        "拖动",
+        "滚动",
+        "放大",
+        "缩小",
+        "保存",
+        "撤销",
+        "click ",
+        "press ",
+        "type ",
+        "create ",
+        "add ",
+    ]
+    .iter()
+    .any(|cue| lower.starts_with(cue));
+    if current_window_cue {
+        // Guard against naming a different app inside the sentence (e.g. "把 Chrome 切到 Blender").
+        let cur_proc = decision::process(&current_target.app_name);
+        let names_other_app = KNOWN_FAST_APPS
+            .iter()
+            .any(|&(alias, canonical)| canonical != cur_proc && lower.contains(alias));
+        if !names_other_app {
+            return Some(Destination {
+                controls: Vec::new(),
+                edit: None,
+                app: String::new(),
+                launch: false,
+                goal: trimmed.to_owned(),
+                ask: String::new(),
+            });
+        }
+    }
+    None
+}
+
 struct Turn<'a> {
     agent: &'a Conversation,
     emit: &'a Emit,
@@ -433,7 +643,25 @@ impl Turn<'_> {
         }
         decision::ask(self.agent, prompt, frame, self.mode, self.emit).await
     }
+    async fn think_step(&mut self, prompt: &str, frame: Option<&str>) -> Result<String> {
+        running(self.mode)?;
+        if self.audio
+            && let Some(data) = frame
+        {
+            return self.think(prompt, Some(data)).await;
+        }
+        decision::ask_stream(
+            self.agent,
+            prompt,
+            frame,
+            self.mode,
+            self.emit,
+            Some(|line: &str| compact::parse_plan(line).is_ok()),
+        )
+        .await
+    }
     async fn select(&mut self, input: Goal, routing: Routing) -> Result<(Target, Option<u32>)> {
+        let mut windows_prefetched: Option<Vec<Target>> = None;
         let mut dest = match input {
             // On an explicitly scoped window, audio and first observation
             // share one model turn. Never send that same clip again.
@@ -481,11 +709,27 @@ impl Turn<'_> {
                         ask: String::new(),
                     }
                 } else {
-                    let prompt = format!(
-                        "{ROUTE}\nUser request: {}",
-                        serde_json::to_string(&self.goal)?
-                    );
-                    parse(&self.think(&prompt, None).await?)?
+                    let existing = cua::matching_windows(None).await.unwrap_or_default();
+                    let fg = existing
+                        .iter()
+                        .find(|w| w.is_foreground)
+                        .map(|t| (t.pid, t.window_id))
+                        .or(routing.known);
+                    if let Some(fast) = fast_route_local(&self.goal, &existing, fg) {
+                        timing::mark("fast_route_local_hit");
+                        crate::diag::record(
+                            "computer.fast_route",
+                            json!({"app": fast.app, "launch": fast.launch}),
+                        );
+                        windows_prefetched = Some(existing);
+                        fast
+                    } else {
+                        let prompt = format!(
+                            "{ROUTE}\nUser request: {}",
+                            serde_json::to_string(&self.goal)?
+                        );
+                        parse(&self.think(&prompt, None).await?)?
+                    }
                 }
             }
         };
@@ -497,7 +741,10 @@ impl Turn<'_> {
             "请说出完整的应用和目标"
         );
         running(self.mode)?;
-        let mut windows = cua::matching_windows(routing.only).await?;
+        let mut windows = match windows_prefetched {
+            Some(list) => list,
+            None => cua::matching_windows(routing.only).await?,
+        };
         let current = routing
             .only
             .or_else(|| {
@@ -760,8 +1007,14 @@ impl Turn<'_> {
                 None => cached_jpeg.as_ref().expect("checked cache hit").1.clone(),
             };
             timing::mark("frame_ready");
-            let reply = self.think(&prompt, Some(&jpeg)).await?;
-            let next: Next = compact::parse_next(&reply)?;
+            let reply = self.think_step(&prompt, Some(&jpeg)).await?;
+            let mut plan = compact::parse_plan(&reply)?;
+            let burst_tail = if plan.len() > 1 {
+                plan.split_off(1)
+            } else {
+                Vec::new()
+            };
+            let next = plan.into_iter().next().context("模型未返回有效步骤")?;
             running(self.mode)?;
             if self.updates.merge(&mut self.goal) {
                 history.push(
@@ -912,129 +1165,190 @@ impl Turn<'_> {
                 }
                 continue;
             }
-            let action = match (&next.step, &mut self.exchange) {
-                (Step::ExchangePath { part }, Some(stage)) => {
-                    stage.path_input(*part, &lease.target)?
-                }
-                (Step::Type { text }, Some(stage)) if stage.format_filter(text) => {
-                    next.step.input(frame.size, text)?
-                }
-                _ => next.step.input(frame.size, &self.goal)?,
-            };
-            if unchanged > 0 && last_action.as_ref() == Some(&action) {
-                bail!("界面未变化，已阻止重复输入")
+            let mut burst_steps = Vec::with_capacity(1 + burst_tail.len());
+            burst_steps.push(next);
+            burst_steps.extend(burst_tail);
+            let burst_len = burst_steps.len();
+            if burst_len > 1 {
+                timing::mark("burst_plan_started");
+                crate::diag::record("computer.burst", json!({"steps": burst_len}));
             }
-            // Show trajectory / reticle / keycap / checklist note briefly on the
-            // click-through overlay BEFORE yielding for dcc-cua physical dispatch.
-            let (badge, point, from, to, key) = hud_step_meta(&next.step);
-            (self.emit)(json!({
-                "op": "computer_hud",
-                "phase": "preview",
-                "step": i,
-                "note": next.purpose,
-                "badge": badge,
-                "point": point,
-                "from": from,
-                "to": to,
-                "key": key,
-                "rect": frame.rect,
-            }));
-            if !timing::enabled() {
-                sleep(Duration::from_millis(220)).await;
-            }
-            // Reasoning does not grant input. Synchronously demote our own
-            // floating HUD before replacing the observation and dispatching so
-            // dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
-            let clear = InputWindow::acquire(self.emit, &self.updates, Some(frame.rect)).await;
-            reclaim_self_focus(lease, self.mode).await?;
-            let fresh = frame.refresh(lease).await?;
-            running(self.mode)?;
-            let changed_goal = self.updates.merge(&mut self.goal);
-            if changed_goal || !frame.same_surface(&fresh) {
-                timing::mark(if changed_goal {
-                    "stale_goal"
-                } else if !frame.same_window(&fresh) {
-                    "stale_window"
+            let mut cur_frame = frame;
+            let mut burst_aborted = false;
+            for (sub_idx, step_item) in burst_steps.into_iter().enumerate() {
+                running(self.mode)?;
+                ensure!(
+                    step_item.routine(),
+                    "这一步需要你核对，已暂停 · {}",
+                    step_item.purpose
+                );
+                ensure!(
+                    step_item
+                        .step
+                        .respects_user_limit(&self.goal, &step_item.purpose),
+                    "这一步超出仅移动指针的要求，未执行"
+                );
+                if matches!(step_item.step, Step::Wait) {
+                    sleep(Duration::from_millis(180)).await;
+                    continue;
+                }
+                let action = match (&step_item.step, &mut self.exchange) {
+                    (Step::ExchangePath { part }, Some(stage)) => {
+                        stage.path_input(*part, &lease.target)?
+                    }
+                    (Step::Type { text }, Some(stage)) if stage.format_filter(text) => {
+                        step_item.step.input(cur_frame.size, text)?
+                    }
+                    _ => step_item.step.input(cur_frame.size, &self.goal)?,
+                };
+                if sub_idx == 0 && unchanged > 0 && last_action.as_ref() == Some(&action) {
+                    bail!("界面未变化，已阻止重复输入")
+                }
+                // Show trajectory / reticle / keycap / checklist note briefly on the
+                // click-through overlay BEFORE yielding for dcc-cua physical dispatch.
+                let (badge, point, from, to, key) = hud_step_meta(&step_item.step);
+                let cursor_anchor = crate::platform::cursor_position();
+                (self.emit)(json!({
+                    "op": "computer_hud",
+                    "phase": "preview",
+                    "step": i * 10 + sub_idx,
+                    "note": step_item.purpose,
+                    "badge": badge,
+                    "point": point,
+                    "from": from,
+                    "to": to,
+                    "key": key,
+                    "rect": cur_frame.rect,
+                }));
+                if !timing::enabled() {
+                    sleep(Duration::from_millis(if sub_idx == 0 { 160 } else { 90 })).await;
+                }
+                if cursor_moved_by_user(cursor_anchor) {
+                    timing::mark("human_cursor_takeover");
+                    crate::diag::record(
+                        "computer.human_takeover",
+                        json!({"step": i, "sub": sub_idx}),
+                    );
+                    bail!("检测到你手动移动鼠标，已自动暂停，避免抢控");
+                }
+                // Reasoning does not grant input. Synchronously demote our own
+                // floating HUD before replacing the observation and dispatching so
+                // dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
+                let clear =
+                    InputWindow::acquire(self.emit, &self.updates, Some(cur_frame.rect)).await;
+                reclaim_self_focus(lease, self.mode).await?;
+                let fresh = cur_frame.refresh(lease).await?;
+                running(self.mode)?;
+                let changed_goal = self.updates.merge(&mut self.goal);
+                if changed_goal
+                    || (sub_idx == 0 && !cur_frame.same_surface(&fresh))
+                    || !cur_frame.same_window(&fresh)
+                {
+                    timing::mark(if changed_goal {
+                        "stale_goal"
+                    } else if !cur_frame.same_window(&fresh) {
+                        "stale_window"
+                    } else {
+                        "stale_pixels"
+                    });
+                    timing::mark("stale_step_discarded");
+                    history
+                        .push("No input sent: task or view changed. Inspect the new frame.".into());
+                    burst_aborted = true;
+                    break;
+                }
+                status(self.emit, &step_item.purpose);
+                last_action = Some(action.clone());
+                self.input_attempted = true;
+                if matches!(step_item.step, Step::Move { .. }) {
+                    timing::mark("hover_requested");
+                }
+                (self.emit)(json!({"op":"computer_dispatch"}));
+                timing::mark("dispatch_requested");
+                let receipt = if self.exchange.is_some() {
+                    lease
+                        .call(
+                            "execute_action",
+                            json!({"observation_id":fresh.id,"action":action}),
+                        )
+                        .await
                 } else {
-                    "stale_pixels"
-                });
-                timing::mark("stale_step_discarded");
-                history.push("No input sent: task or view changed. Inspect the new frame.".into());
-                continue;
-            }
-            status(self.emit, &next.purpose);
-            last_action = Some(action.clone());
-            self.input_attempted = true;
-            if matches!(next.step, Step::Move { .. }) {
-                timing::mark("hover_requested");
-            }
-            (self.emit)(json!({"op":"computer_dispatch"}));
-            timing::mark("dispatch_requested");
-            let receipt = if self.exchange.is_some() {
-                lease
-                    .call(
-                        "execute_action",
-                        json!({"observation_id":fresh.id,"action":action}),
-                    )
-                    .await
-            } else {
-                lease.input_with_frame(&fresh.id, &action).await
-            }
-            .map_err(|e| {
-                if e.is::<cua::FocusLeft>() {
-                    e
-                } else {
-                    anyhow::anyhow!("本次输入未获回执，不会重试 · {e}")
+                    lease.input_with_frame(&fresh.id, &action).await
                 }
-            })?;
-            ensure!(
-                receipt["success"] == true && receipt["status"] == "succeeded",
-                "此次输入未获确认，已停止"
-            );
-            if self.exchange.is_some() {
-                timing::mark("dispatch_ack")
-            } else {
-                timing::mark("dispatch_with_frame_ack")
-            };
-            if let Some(stage) = &mut self.exchange
-                && matches!(next.step, Step::ExchangePath { .. })
-            {
-                stage.note_location();
-            }
-            *actions += 1;
-            running(self.mode)?;
-            if matches!(next.step,Step::Click{ref modifiers,..} if modifiers.is_empty())
-                && self
-                    .exchange
-                    .as_ref()
-                    .is_some_and(|s| s.source_editor(&lease.target))
-                && menu::after_click(self, lease).await?
-            {
-                drop(clear);
+                .map_err(|e| {
+                    if e.is::<cua::FocusLeft>() {
+                        e
+                    } else {
+                        anyhow::anyhow!("本次输入未获回执，不会重试 · {e}")
+                    }
+                })?;
+                ensure!(
+                    receipt["success"] == true && receipt["status"] == "succeeded",
+                    "此次输入未获确认，已停止"
+                );
+                if self.exchange.is_some() {
+                    timing::mark("dispatch_ack")
+                } else {
+                    timing::mark("dispatch_with_frame_ack")
+                };
+                if let Some(stage) = &mut self.exchange
+                    && matches!(step_item.step, Step::ExchangePath { .. })
+                {
+                    stage.note_location();
+                }
                 *actions += 1;
-                last_action = None;
-                history.push("The selected-object export dialog appeared in a separate window after the menu command. Verify it before entering the assigned location.".to_owned());
-                previous = None;
-                changed = true;
+                running(self.mode)?;
+                if matches!(step_item.step,Step::Click{ref modifiers,..} if modifiers.is_empty())
+                    && self
+                        .exchange
+                        .as_ref()
+                        .is_some_and(|s| s.source_editor(&lease.target))
+                    && menu::after_click(self, lease).await?
+                {
+                    drop(clear);
+                    *actions += 1;
+                    last_action = None;
+                    history.push("The selected-object export dialog appeared in a separate window after the menu command. Verify it before entering the assigned location.".to_owned());
+                    previous = None;
+                    changed = true;
+                    burst_aborted = true;
+                    break;
+                }
+                let post = if self.exchange.is_none() {
+                    Some(Frame::after(lease, receipt, &fresh).await?)
+                } else {
+                    None
+                };
+                drop(clear);
+                (self.emit)(json!({
+                    "op": "computer_hud",
+                    "phase": "step_done",
+                    "step": i * 10 + sub_idx,
+                    "rect": post.as_ref().map(|f| f.rect).unwrap_or(fresh.rect),
+                }));
+                let recorded = if matches!(step_item.step, Step::ExchangePath { .. }) {
+                    "authorized file location".into()
+                } else {
+                    compact::summarize_action(&action)
+                };
+                history.push(format!("Step {i}: {}. {}", step_item.purpose, recorded));
+                if sub_idx + 1 < burst_len {
+                    if let Some(next_frame) = post {
+                        if fresh.changed(&next_frame) {
+                            changed = true;
+                        }
+                        cur_frame = next_frame;
+                    } else {
+                        cur_frame = fresh;
+                    }
+                } else {
+                    after_input = post;
+                    previous = Some(fresh);
+                }
+            }
+            if burst_aborted {
                 continue;
             }
-            if self.exchange.is_none() {
-                after_input = Some(Frame::after(lease, receipt, &fresh).await?);
-            }
-            drop(clear);
-            (self.emit)(json!({
-                "op": "computer_hud",
-                "phase": "step_done",
-                "step": i,
-                "rect": after_input.as_ref().map(|f| f.rect).unwrap_or(fresh.rect),
-            }));
-            let recorded = if matches!(next.step, Step::ExchangePath { .. }) {
-                "authorized file location".into()
-            } else {
-                compact::summarize_action(&action)
-            };
-            history.push(format!("Step {i}: {}. {}", next.purpose, recorded));
-            previous = Some(fresh);
         }
         bail!("已达到 {limit} 步操作上限，结果待核实")
     }
@@ -1225,5 +1539,50 @@ mod tests {
         input.hold();
         tx.send(Mode::Stop).unwrap();
         assert!(input.wait(&mut rx).await.is_err());
+    }
+
+    #[test]
+    fn fast_route_local_skips_route_llm_for_explicit_apps_and_active_actions() {
+        let blender = Target {
+            pid: 101,
+            window_id: 202,
+            title: "Blender 4.3".into(),
+            app_name: "blender.exe".into(),
+            class_name: String::new(),
+            owner_window_id: None,
+            bounds: None,
+            is_foreground: true,
+            minimized: false,
+        };
+        let open_new = fast_route_local(
+            "打开 Maya 创建三个小球",
+            std::slice::from_ref(&blender),
+            Some((101, 202)),
+        )
+        .expect("explicit launch");
+        assert_eq!(open_new.app, "maya");
+        assert!(open_new.launch);
+        assert_eq!(open_new.goal, "打开 Maya 创建三个小球");
+
+        let open_existing = fast_route_local(
+            "打开 Blender 创建十个小球",
+            std::slice::from_ref(&blender),
+            Some((101, 202)),
+        )
+        .expect("already open");
+        assert_eq!(open_existing.app, "blender");
+        assert!(!open_existing.launch);
+
+        let in_current = fast_route_local(
+            "创建三个水滴小球",
+            std::slice::from_ref(&blender),
+            Some((101, 202)),
+        )
+        .expect("current foreground action");
+        assert_eq!(in_current.app, "");
+        assert!(!in_current.launch);
+
+        // Pure questions must still go through the planner LLM.
+        assert!(fast_route_local("这是什么软件？", &[blender], Some((101, 202))).is_none());
     }
 }

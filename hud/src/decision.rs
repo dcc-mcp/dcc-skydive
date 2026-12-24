@@ -566,6 +566,41 @@ pub(crate) fn is_transient_poll_error(err: &dcc_skydive::cuemesh::Error) -> bool
     matches!(err, dcc_skydive::cuemesh::Error::Request { .. })
 }
 
+#[derive(Default)]
+struct SseBuffer {
+    pending: String,
+    event: String,
+    data: String,
+}
+
+impl SseBuffer {
+    fn push(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
+        self.pending.push_str(&String::from_utf8_lossy(bytes));
+        let mut out = Vec::new();
+        while let Some(pos) = self.pending.find('\n') {
+            let line = self.pending[..pos].trim_end_matches('\r').to_owned();
+            self.pending.drain(..=pos);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    let event = std::mem::take(&mut self.event);
+                    let data = std::mem::take(&mut self.data);
+                    out.push((event, data));
+                } else {
+                    self.event.clear();
+                }
+            } else if let Some(ev) = line.strip_prefix("event:") {
+                self.event = ev.trim().to_owned();
+            } else if let Some(chunk) = line.strip_prefix("data:") {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(chunk.strip_prefix(' ').unwrap_or(chunk));
+            }
+        }
+        out
+    }
+}
+
 pub(crate) async fn ask(
     agent: &Conversation,
     prompt: &str,
@@ -573,10 +608,32 @@ pub(crate) async fn ask(
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<String> {
+    ask_stream(agent, prompt, image, mode, emit, None::<fn(&str) -> bool>).await
+}
+
+pub(crate) async fn ask_stream<F>(
+    agent: &Conversation,
+    prompt: &str,
+    image: Option<&str>,
+    mode: &mut watch::Receiver<Mode>,
+    emit: &Emit,
+    mut early_line: Option<F>,
+) -> Result<String>
+where
+    F: FnMut(&str) -> bool,
+{
     let (client, session, _) = tokio::select! {
         biased;
         _=mode.changed()=>bail!("已停止，未提交计划"),
-        result=agent.attach(None,emit)=>result.context("未能连接智能规划，未发送本次文字")?
+        result=agent.attach(None,emit)=>match result {
+            Ok(v) => v,
+            Err(err) => {
+                let detail = format!("{err:#}");
+                crate::diag::record("agent.attach_failed", json!({"error": detail}));
+                let short = crate::diag::preview(&detail, 110);
+                bail!("未能连接智能规划（{short}），未发送本次文字")
+            }
+        }
     };
     crate::timing::mark("session_ready");
     let context = if let Some(jpeg) = image {
@@ -601,6 +658,99 @@ pub(crate) async fn ask(
     crate::timing::mark("run_accepted");
     ensure!(run["session_id"] == session, "会话不匹配");
     let started = Instant::now();
+
+    // Stream real-time token deltas over CueMesh SSE (`/api/v1/runs/{id}/events`)
+    // instead of blind HTTP polling. When `early_line` is supplied, return the
+    // very instant a validated compact action line finishes with `\n`.
+    if let Ok(mut response) = client.run_events(id, -1).await {
+        let mut sse = SseBuffer::default();
+        let mut streamed = String::new();
+        let mut first_delta = false;
+        let deadline = Duration::from_secs(180);
+        'sse: loop {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                let _ = client.cancel_run(id).await;
+                bail!("计划超时，未执行窗口操作");
+            }
+            tokio::select! {
+                biased;
+                _=mode.changed()=>{
+                    let receipt=client.cancel_run(id).await;
+                    emit(json!({"op":"backend","message":if receipt.is_ok(){"已收到计划取消请求回执"}else{"未收到取消回执，请核对会话"}}));
+                    bail!("已停止")
+                }
+                chunk=tokio::time::timeout(remaining, response.chunk())=>{
+                    let Ok(chunk_res) = chunk else {
+                        let _ = client.cancel_run(id).await;
+                        bail!("计划超时，未执行窗口操作");
+                    };
+                    let Ok(Some(bytes)) = chunk_res else {
+                        // Stream closed cleanly or transiently; verify final state below.
+                        break 'sse;
+                    };
+                    for (ev_type, data_raw) in sse.push(&bytes) {
+                        let data: Value = serde_json::from_str(&data_raw).unwrap_or_default();
+                        match ev_type.as_str() {
+                            "prompt.reply.promote_to_thought" => {
+                                streamed.clear();
+                            }
+                            "prompt.delta" => {
+                                if let Some(delta) = data["delta"].as_str()
+                                    && !delta.is_empty()
+                                {
+                                    if !first_delta {
+                                        first_delta = true;
+                                        crate::timing::mark("stream_first_delta");
+                                    }
+                                    streamed.push_str(delta);
+                                    if streamed.len() > 16384 {
+                                        let _ = client.cancel_run(id).await;
+                                        bail!("计划过长");
+                                    }
+                                    if let Some(accept) = early_line.as_mut()
+                                        && let Some(line) =
+                                            crate::computer::compact::complete_first_line(&streamed)
+                                        && accept(line)
+                                    {
+                                        crate::timing::mark("stream_first_line_ready");
+                                        crate::diag::record(
+                                            "stream.early_dispatch",
+                                            json!({
+                                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                                                "line_len": line.len(),
+                                            }),
+                                        );
+                                        return Ok(line.to_owned());
+                                    }
+                                }
+                            }
+                            "prompt.completed" => {
+                                crate::timing::mark("agent_plan_received");
+                                let trimmed = streamed.trim();
+                                if data["needs_reconciliation"] != true && !trimmed.is_empty() {
+                                    ensure!(trimmed.len() <= 16384, "计划过长");
+                                    return Ok(trimmed.to_owned());
+                                }
+                                break 'sse;
+                            }
+                            "prompt.failed" | "prompt.provider_failed" | "prompt.cancelled" => {
+                                let detail = data["error"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("运行器未完成本次规划");
+                                bail!("规划失败 · {}", crate::diag::preview(detail, 140));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback or post-close verification when SSE ended without a terminal event
+    // (or against an older CueMesh build without `/api/v1/runs/{id}/events`).
     let mut consecutive_errors = 0u32;
     loop {
         let wait = poll_delay(started.elapsed(), consecutive_errors);
@@ -611,7 +761,17 @@ pub(crate) async fn ask(
                 emit(json!({"op":"backend","message":if receipt.is_ok(){"已收到计划取消请求回执"}else{"未收到取消回执，请核对会话"}}));
                 bail!("已停止")
             }
-            result=async{sleep(wait).await;client.get::<Value>(&format!("/api/v1/runs/{id}")).await}=>{
+            result=async{
+                let first_check = client.get::<Value>(&format!("/api/v1/runs/{id}")).await;
+                match first_check {
+                    Ok(v) if v["status"] == "completed" => Ok(v),
+                    Ok(_) => {
+                        sleep(wait).await;
+                        client.get::<Value>(&format!("/api/v1/runs/{id}")).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }=>{
                 let r = match result {
                     Ok(value) => {
                         consecutive_errors = 0;
@@ -1033,5 +1193,23 @@ mod tests {
         // Unrelated apps sharing a brand prefix must still refuse and list candidates.
         let err = select_installed(&apps, "Adobe").unwrap_err().to_string();
         assert!(err.contains("Adobe Photoshop") && err.contains("Adobe Premiere"));
+    }
+
+    #[test]
+    fn sse_buffer_reassembles_split_chunks_for_early_first_line_dispatch() {
+        let mut buf = SseBuffer::default();
+        assert!(buf.push(b"id: 1\nevent: prompt.de").is_empty());
+        let events = buf.push(
+            b"lta\ndata: {\"delta\":\"R click 100 200 \\\"ok\\\"\\n\"}\n\nevent: prompt.completed\ndata: {}\n\n",
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, "prompt.delta");
+        let parsed: Value = serde_json::from_str(&events[0].1).unwrap();
+        let delta = parsed["delta"].as_str().unwrap();
+        assert_eq!(
+            crate::computer::compact::complete_first_line(delta),
+            Some("R click 100 200 \"ok\"")
+        );
+        assert_eq!(events[1].0, "prompt.completed");
     }
 }
