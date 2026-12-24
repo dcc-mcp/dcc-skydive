@@ -5,14 +5,65 @@ use image::{
     DynamicImage, GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
 use serde_json::Value;
-use std::io::Cursor;
+use std::{
+    io::Cursor,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+const SLOW_UPLOAD_THRESHOLD: Duration = Duration::from_millis(1200);
+static AUTO_WEAK_NETWORK: AtomicBool = AtomicBool::new(false);
+
+/// Adaptive image upload budget. Normalized `[0..999]` coordinates always map
+/// against `Frame::size` (exact full-resolution capture pixels), so downsizing
+/// the uploaded JPEG preserves click precision while slashing weak-link latency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JpegProfile {
+    Standard,
+    WeakNetwork,
+}
+
+impl JpegProfile {
+    pub(crate) fn current() -> Self {
+        if AUTO_WEAK_NETWORK.load(Ordering::Relaxed)
+            || std::env::var("DCC_BUDDY_WEAK_NETWORK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        {
+            Self::WeakNetwork
+        } else {
+            Self::Standard
+        }
+    }
+    fn limits(self) -> (u32, &'static [u8], usize) {
+        match self {
+            Self::Standard => (1600, &[78, 62, 46], 450_000),
+            Self::WeakNetwork => (1280, &[70, 54, 42], 220_000),
+        }
+    }
+}
+
+/// Downshift to `WeakNetwork` JPEG budgets when an image upload takes too long,
+/// and return to `Standard` if a fast upload proves bandwidth recovered.
+pub(crate) fn note_upload_duration(elapsed: Duration) {
+    if elapsed >= SLOW_UPLOAD_THRESHOLD {
+        if !AUTO_WEAK_NETWORK.swap(true, Ordering::Relaxed) {
+            crate::timing::mark("weak_network_jpeg_enabled");
+        }
+    } else if elapsed <= Duration::from_millis(450) {
+        AUTO_WEAK_NETWORK.store(false, Ordering::Relaxed);
+    }
+}
 
 pub(super) struct Frame {
     pub id: String,
     pub title: String,
     pub size: [u32; 2],
     pub rect: [i32; 4],
-    image: DynamicImage,
+    image: Arc<DynamicImage>,
 }
 
 impl Frame {
@@ -92,24 +143,17 @@ impl Frame {
                 .to_owned(),
             size,
             rect,
-            image,
+            image: Arc::new(image),
         })
     }
-    pub fn jpeg(&self) -> Result<String> {
-        let resized = if self.size[0].max(self.size[1]) > 1920 {
-            self.image.resize(1920, 1920, FilterType::Triangle)
-        } else {
-            self.image.clone()
-        };
-        let rgb = resized.to_rgb8();
-        for quality in [86, 68, 46] {
-            let mut bytes = Vec::new();
-            JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(&rgb)?;
-            if bytes.len() <= 1_048_576 {
-                return Ok(STANDARD.encode(bytes));
-            }
-        }
-        anyhow::bail!("当前画面超过模型输入限制，未上传")
+    #[cfg(test)]
+    pub fn jpeg_with(&self, profile: JpegProfile) -> Result<String> {
+        encode_jpeg(&self.image, self.size, profile)
+    }
+    pub async fn jpeg_async(&self, profile: JpegProfile) -> Result<String> {
+        let image = Arc::clone(&self.image);
+        let size = self.size;
+        tokio::task::spawn_blocking(move || encode_jpeg(&image, size, profile)).await?
     }
     pub fn same_surface(&self, other: &Self) -> bool {
         self.same_window(other) && !self.changed(other)
@@ -151,6 +195,7 @@ impl Frame {
         for _ in 0..2 {
             if self.same_surface(&next)
                 || self.size != next.size
+                || self.image.color() != next.image.color()
                 || self.rect != next.rect
                 || self.title != next.title
             {
@@ -158,16 +203,7 @@ impl Frame {
             }
             // A large change calls for a new plan immediately. A small
             // difference only grants another read, never an action.
-            if self
-                .image
-                .as_bytes()
-                .iter()
-                .zip(next.image.as_bytes())
-                .filter(|(a, b)| a != b)
-                .take(2049)
-                .count()
-                > 2048
-            {
+            if diff_bytes_exceeds(self.image.as_bytes(), next.image.as_bytes(), 2048) {
                 break;
             }
             crate::timing::mark("rechecking_minor_change");
@@ -175,6 +211,145 @@ impl Frame {
             next = Self::read(lease).await?;
         }
         Ok(next)
+    }
+}
+
+/// Exact byte-difference check with 4 KiB block skipping so `memcmp`/SIMD skips
+/// unchanged spans of 4K (33 MB) frames in sub-millisecond time while yielding
+/// the identical count boundary as byte-by-byte comparison.
+fn diff_bytes_exceeds(a: &[u8], b: &[u8], limit: usize) -> bool {
+    const CHUNK: usize = 4096;
+    let mut diff = 0usize;
+    let (a_chunks, _) = a.as_chunks::<CHUNK>();
+    let (b_chunks, _) = b.as_chunks::<CHUNK>();
+    let paired = a_chunks.len().min(b_chunks.len());
+    for (ac, bc) in a_chunks[..paired].iter().zip(&b_chunks[..paired]) {
+        if ac == bc {
+            continue;
+        }
+        for (&x, &y) in ac.iter().zip(bc.iter()) {
+            if x != y {
+                diff += 1;
+                if diff > limit {
+                    return true;
+                }
+            }
+        }
+    }
+    let tail = paired * CHUNK;
+    for (&x, &y) in a[tail..].iter().zip(&b[tail..]) {
+        if x != y {
+            diff += 1;
+            if diff > limit {
+                return true;
+            }
+        }
+    }
+    diff.saturating_add(a.len().abs_diff(b.len())) > limit
+}
+
+fn encode_jpeg(image: &DynamicImage, size: [u32; 2], profile: JpegProfile) -> Result<String> {
+    let (max_edge, qualities, budget) = profile.limits();
+    let resized_owned;
+    let source: &DynamicImage = if size[0].max(size[1]) > max_edge {
+        resized_owned = image.resize(max_edge, max_edge, FilterType::Triangle);
+        &resized_owned
+    } else {
+        image
+    };
+    let rgb_owned;
+    let rgb: &image::RgbImage = match source {
+        DynamicImage::ImageRgb8(buf) => buf,
+        other => {
+            rgb_owned = other.to_rgb8();
+            &rgb_owned
+        }
+    };
+    let mut smallest = None;
+    for &quality in qualities {
+        let mut bytes = Vec::with_capacity(budget.min(262_144));
+        JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(rgb)?;
+        if bytes.len() <= budget {
+            return Ok(STANDARD.encode(bytes));
+        }
+        if bytes.len() <= 1_048_576 {
+            smallest = Some(bytes);
+        }
+    }
+    if let Some(bytes) = smallest {
+        return Ok(STANDARD.encode(bytes));
+    }
+    anyhow::bail!("当前画面超过模型输入限制，未上传")
+}
+
+#[inline]
+fn luma_approx(r: u8, g: u8, b: u8) -> u8 {
+    ((u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b)) / 10) as u8
+}
+
+/// Zero-allocation direct-stride detail check matching the original 192x108
+/// grid against the center-row reference sample `(0, 54 * height / 108)`.
+fn has_sufficient_detail(image: &DynamicImage, size: [u32; 2]) -> bool {
+    const GRID_X: usize = 192;
+    const GRID_Y: usize = 108;
+    const SAMPLES: usize = GRID_X * GRID_Y;
+    const MIN_DETAILS: usize = SAMPLES / 250 + 1;
+
+    let width = size[0] as usize;
+    let height = size[1] as usize;
+    let mid_y = 54 * height / GRID_Y;
+
+    let count_from_raw = |raw: &[u8], bpp: usize| -> bool {
+        let row_stride = width * bpp;
+        let mid_idx = mid_y * row_stride;
+        let mid = usize::from(luma_approx(
+            raw[mid_idx],
+            raw[mid_idx + 1],
+            raw[mid_idx + 2],
+        ));
+        let mut x_offsets = [0usize; GRID_X];
+        for (x, slot) in x_offsets.iter_mut().enumerate() {
+            *slot = (x * width / GRID_X) * bpp;
+        }
+        let mut details = 0usize;
+        for y in 0..GRID_Y {
+            let row = (y * height / GRID_Y) * row_stride;
+            for &x_off in &x_offsets {
+                let idx = row + x_off;
+                let v = luma_approx(raw[idx], raw[idx + 1], raw[idx + 2]) as usize;
+                if mid.abs_diff(v) > 12 {
+                    details += 1;
+                    if details >= MIN_DETAILS {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    match image {
+        DynamicImage::ImageRgb8(buf) => count_from_raw(buf.as_raw(), 3),
+        DynamicImage::ImageRgba8(buf) => count_from_raw(buf.as_raw(), 4),
+        other => {
+            let p_mid = other.get_pixel(0, mid_y as u32);
+            let mid = usize::from(luma_approx(p_mid[0], p_mid[1], p_mid[2]));
+            let mut details = 0usize;
+            for y in 0..GRID_Y as u32 {
+                let py = y * size[1] / GRID_Y as u32;
+                for x in 0..GRID_X as u32 {
+                    let p = other.get_pixel(x * size[0] / GRID_X as u32, py);
+                    let v = luma_approx(p[0], p[1], p[2]) as usize;
+                    if mid.abs_diff(v) > 12 {
+                        details += 1;
+                        if details >= MIN_DETAILS {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -190,21 +365,8 @@ fn decode(raw: &str, size: [u32; 2]) -> Result<DynamicImage> {
         "编码画面尺寸不匹配"
     );
     let image = image::load_from_memory_with_format(&png, ImageFormat::Png)?;
-    let mut fingerprint = Vec::with_capacity(192 * 108);
-    for y in 0..108 {
-        for x in 0..192 {
-            let p = image.get_pixel(x * size[0] / 192, y * size[1] / 108);
-            let v = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10) as u8;
-            fingerprint.push(v);
-        }
-    }
-    let mid = usize::from(fingerprint[fingerprint.len() / 2]);
-    let details = fingerprint
-        .iter()
-        .filter(|p| mid.abs_diff(**p as usize) > 12)
-        .count();
     ensure!(
-        details * 250 > fingerprint.len(),
+        has_sufficient_detail(&image, size),
         "窗口仍为空白或未就绪，未发送画面或操作"
     );
     Ok(image)
@@ -226,18 +388,121 @@ mod tests {
 
     #[test]
     fn even_a_single_pixel_change_invalidates_a_planned_input() {
-        let make = || Frame {
+        let first = Frame {
             id: "new".into(),
             title: "test".into(),
             size: [640, 360],
             rect: [0, 0, 640, 360],
-            image: DynamicImage::new_rgb8(640, 360),
+            image: Arc::new(DynamicImage::new_rgb8(640, 360)),
         };
-        let first = make();
-        let mut second = make();
-        assert!(first.same_surface(&second));
-        second.image.as_mut_rgb8().unwrap().get_pixel_mut(531, 273)[1] = 255;
+        let mut modified = DynamicImage::new_rgb8(640, 360);
+        modified.as_mut_rgb8().unwrap().get_pixel_mut(531, 273)[1] = 255;
+        let second = Frame {
+            id: "new".into(),
+            title: "test".into(),
+            size: [640, 360],
+            rect: [0, 0, 640, 360],
+            image: Arc::new(modified),
+        };
+        assert!(first.same_surface(&first));
         assert!(first.changed(&second));
         assert!(!first.same_surface(&second));
+    }
+
+    #[test]
+    fn adaptive_jpeg_profiles_shrink_high_res_uploads_for_weak_networks() {
+        // Synthesize a realistic high-detail 1920x1080 UI canvas (toolbars, grids, text-like edges).
+        let mut img = image::RgbImage::new(1920, 1080);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let panel = (x / 160 + y / 90) % 2 == 0;
+            let edge = x % 24 == 0 || y % 18 == 0;
+            let checker = ((x ^ y) & 7) == 0;
+            let r = if edge {
+                235
+            } else if panel {
+                38 + ((x * 3) % 40) as u8
+            } else {
+                64 + ((y * 5) % 50) as u8
+            };
+            let g = if checker { 190 } else { r.saturating_add(14) };
+            let b = if edge { 245 } else { 90 + ((x + y) % 60) as u8 };
+            *px = image::Rgb([r, g, b]);
+        }
+        let dyn_img = DynamicImage::ImageRgb8(img);
+        let frame = Frame {
+            id: "obs-1".into(),
+            title: "DCC Viewport".into(),
+            size: [1920, 1080],
+            rect: [0, 0, 1920, 1080],
+            image: Arc::new(dyn_img.clone()),
+        };
+        let mut legacy = Vec::new();
+        JpegEncoder::new_with_quality(&mut legacy, 86)
+            .encode_image(&dyn_img.to_rgb8())
+            .unwrap();
+        let legacy_b64 = STANDARD.encode(&legacy);
+        let std_b64 = frame.jpeg_with(JpegProfile::Standard).unwrap();
+        let weak_b64 = frame.jpeg_with(JpegProfile::WeakNetwork).unwrap();
+        eprintln!(
+            "1080p UI JPEG Base64: legacy={} KB, standard={} KB (-{:.1}%), weak={} KB (-{:.1}%)",
+            legacy_b64.len() / 1024,
+            std_b64.len() / 1024,
+            (1.0 - std_b64.len() as f64 / legacy_b64.len() as f64) * 100.0,
+            weak_b64.len() / 1024,
+            (1.0 - weak_b64.len() as f64 / legacy_b64.len() as f64) * 100.0,
+        );
+        assert!(std_b64.len() < legacy_b64.len());
+        assert!(weak_b64.len() < std_b64.len());
+        // Full-resolution coordinate size is never mutated by JPEG profile downsizing.
+        assert_eq!(frame.size, [1920, 1080]);
+    }
+
+    #[test]
+    fn chunked_4k_diff_and_direct_stride_detail_match_exact_boundaries() {
+        let len = 3840 * 2160 * 4; // 4K RGBA (~33.1 MB)
+        let a = vec![42u8; len];
+        let mut b = a.clone();
+        // Blinking caret near bottom-right: 64 bytes differ -> well below 2048 limit.
+        for slot in &mut b[len - 512..len - 448] {
+            *slot = 255;
+        }
+        let t0 = std::time::Instant::now();
+        let fast_small = diff_bytes_exceeds(&a, &b, 2048);
+        let fast_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        let naive_small = a
+            .iter()
+            .zip(b.iter())
+            .filter(|(x, y)| x != y)
+            .take(2049)
+            .count()
+            > 2048;
+        let naive_us = t1.elapsed().as_micros();
+        eprintln!(
+            "4K RGBA caret diff (33.1 MB): chunked={} us vs naive={} us",
+            fast_us, naive_us
+        );
+        assert!(!fast_small);
+        assert_eq!(fast_small, naive_small);
+
+        // Exact boundary: 2048 differing bytes is NOT exceeding; 2049 IS exceeding.
+        let mut edge = a.clone();
+        for i in 0..2048 {
+            edge[i * 100] ^= 0xff;
+        }
+        assert!(!diff_bytes_exceeds(&a, &edge, 2048));
+        edge[2048 * 100] ^= 0xff;
+        assert!(diff_bytes_exceeds(&a, &edge, 2048));
+
+        // Direct-stride detail check agrees on blank vs detailed 4K RGBA frames.
+        let blank = DynamicImage::new_rgba8(3840, 2160);
+        assert!(!has_sufficient_detail(&blank, [3840, 2160]));
+        let mut detailed = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([30, 30, 30, 255]));
+        for x in 0..3840 {
+            detailed.put_pixel(x, 0, image::Rgba([240, 240, 240, 255]));
+        }
+        let detailed_img = DynamicImage::ImageRgba8(detailed);
+        assert!(has_sufficient_detail(&detailed_img, [3840, 2160]));
     }
 }

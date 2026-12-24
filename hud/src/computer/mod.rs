@@ -6,7 +6,7 @@ pub(crate) mod exchange;
 mod field;
 mod focus;
 mod form;
-mod frame;
+pub(crate) mod frame;
 mod input;
 mod menu;
 mod numbers;
@@ -560,12 +560,13 @@ impl Turn<'_> {
                     .to_owned(),
                 )
             }
+            let visible_history = compact::bounded_history(&history, 14);
             let mut prompt = format!(
                 "{}\nTurn {i}. Application: {}. Complete user goal: {}. Prior inputs and observations: {}",
                 compact::STEPS,
                 serde_json::to_string(&lease.target.app_name)?,
                 serde_json::to_string(&self.goal)?,
-                serde_json::to_string(&history)?
+                serde_json::to_string(&visible_history)?
             );
             if *actions == 0 {
                 prompt.push_str("\nPrefix this line with @\"literal app name\" (or @\"\" if unspecified) from the user's goal. If it differs from this window, ask instead of acting.");
@@ -577,7 +578,7 @@ impl Turn<'_> {
             if let Some(stage) = &self.exchange {
                 stage.instruct(&mut prompt, &lease.target)?;
             }
-            let jpeg = frame.jpeg()?;
+            let jpeg = frame.jpeg_async(frame::JpegProfile::current()).await?;
             let probe = if self
                 .exchange
                 .as_ref()
@@ -784,7 +785,7 @@ impl Turn<'_> {
             let recorded = if matches!(next.step, Step::ExchangePath { .. }) {
                 "authorized file location".into()
             } else {
-                action.to_string()
+                compact::summarize_action(&action)
             };
             history.push(format!("Step {i}: {}. {}", next.purpose, recorded));
             previous = Some(fresh);

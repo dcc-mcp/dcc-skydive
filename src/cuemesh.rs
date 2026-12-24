@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 pub const SUPPORTED_PRODUCT: &str = "CueMesh";
 pub const MIN_COMPATIBLE_VERSION: &str = "0.14.0";
 pub const MAX_COMPATIBLE_MAJOR: u64 = 0;
+const TCP_KEEPALIVE: Duration = Duration::from_secs(20);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -150,10 +152,15 @@ impl Client {
             builder = builder.no_proxy();
         }
         // A total request timeout would tear down every live event stream
-        // even when audio is fine. Bound idle reads and connects separately.
+        // even when audio is fine. Bound idle reads and connects separately,
+        // and enable TCP keepalive + bounded pool idle timeout so flaky NATs
+        // or proxies do not leave half-open sockets stalled for 75 s.
         let http = builder
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(75))
+            .tcp_keepalive(Some(TCP_KEEPALIVE))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
             .redirect(redirect::Policy::none())
             .build()
             .map_err(|err| Error::Request {

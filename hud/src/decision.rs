@@ -472,6 +472,26 @@ async fn model(
     let output = ask(agent, &prompt, None, mode, emit).await?;
     decode(&output)
 }
+pub(crate) const MAX_TRANSIENT_POLL_RETRIES: u32 = 3;
+
+pub(crate) fn poll_delay(elapsed: Duration, consecutive_errors: u32) -> Duration {
+    if consecutive_errors > 0 {
+        let shift = (consecutive_errors - 1).min(2);
+        return Duration::from_millis(500 << shift);
+    }
+    if elapsed < Duration::from_secs(2) {
+        Duration::from_millis(120)
+    } else if elapsed < Duration::from_secs(10) {
+        Duration::from_millis(220)
+    } else {
+        Duration::from_millis(350)
+    }
+}
+
+pub(crate) fn is_transient_poll_error(err: &dcc_skydive::cuemesh::Error) -> bool {
+    matches!(err, dcc_skydive::cuemesh::Error::Request { .. })
+}
+
 pub(crate) async fn ask(
     agent: &Conversation,
     prompt: &str,
@@ -487,10 +507,12 @@ pub(crate) async fn ask(
     crate::timing::mark("session_ready");
     let context = if let Some(jpeg) = image {
         ensure!(!mode.has_changed().unwrap_or(true), "已停止");
+        let upload_started = Instant::now();
         let id = client
             .attach_view(&session, jpeg)
             .await
             .context("窗口画面未被当前会话接收，未执行操作")?;
+        crate::computer::frame::note_upload_duration(upload_started.elapsed());
         crate::timing::mark("frame_attached");
         Some(voice_context(&id))
     } else {
@@ -505,7 +527,9 @@ pub(crate) async fn ask(
     crate::timing::mark("run_accepted");
     ensure!(run["session_id"] == session, "会话不匹配");
     let started = Instant::now();
+    let mut consecutive_errors = 0u32;
     loop {
+        let wait = poll_delay(started.elapsed(), consecutive_errors);
         tokio::select! {
             biased;
             _=mode.changed()=>{
@@ -513,8 +537,23 @@ pub(crate) async fn ask(
                 emit(json!({"op":"backend","message":if receipt.is_ok(){"已收到计划取消请求回执"}else{"未收到取消回执，请核对会话"}}));
                 bail!("已停止")
             }
-            result=async{sleep(Duration::from_millis(260)).await;client.get::<Value>(&format!("/api/v1/runs/{id}")).await}=>{
-                let r=result?;
+            result=async{sleep(wait).await;client.get::<Value>(&format!("/api/v1/runs/{id}")).await}=>{
+                let r = match result {
+                    Ok(value) => {
+                        consecutive_errors = 0;
+                        value
+                    }
+                    Err(err)
+                        if is_transient_poll_error(&err)
+                            && consecutive_errors < MAX_TRANSIENT_POLL_RETRIES
+                            && started.elapsed() < Duration::from_secs(180) =>
+                    {
+                        consecutive_errors += 1;
+                        crate::timing::mark("poll_transient_retry");
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 ensure!(r["id"]==id&&r["session_id"]==session&&r["needs_reconciliation"]!=true,"任务回执不一致");
                 if r["status"]=="completed"{
                     crate::timing::mark("agent_plan_received");
@@ -726,6 +765,50 @@ mod tests {
         assert!(advice("已帮你把网格开启").is_err());
         assert!(advice("Done.").is_err());
         assert!(advice("请告诉我目标字体。").unwrap().starts_with("未操作"));
+    }
+
+    #[test]
+    fn poll_schedule_and_transient_retry_boundaries() {
+        assert_eq!(
+            poll_delay(Duration::from_millis(500), 0),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            poll_delay(Duration::from_secs(5), 0),
+            Duration::from_millis(220)
+        );
+        assert_eq!(
+            poll_delay(Duration::from_secs(15), 0),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            poll_delay(Duration::from_secs(1), 1),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            poll_delay(Duration::from_secs(1), 2),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            poll_delay(Duration::from_secs(1), 3),
+            Duration::from_millis(2000)
+        );
+        assert!(is_transient_poll_error(
+            &dcc_skydive::cuemesh::Error::Request {
+                method: "GET",
+                path: "/api/v1/runs/1".into(),
+                detail: "connection reset".into(),
+            }
+        ));
+        assert!(!is_transient_poll_error(
+            &dcc_skydive::cuemesh::Error::Unauthorized
+        ));
+        assert!(!is_transient_poll_error(
+            &dcc_skydive::cuemesh::Error::InvalidResponse {
+                path: "/api/v1/runs/1".into(),
+                detail: "bad json".into(),
+            }
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
