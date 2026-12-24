@@ -38,6 +38,8 @@ export interface LocalSpeechHooks {
   now?: () => number;
   setIntervalFn?: (cb: () => void, ms: number) => number;
   clearIntervalFn?: (id: number) => void;
+  setTimeoutFn?: (cb: () => void, ms: number) => number;
+  clearTimeoutFn?: (id: number) => void;
 }
 
 export interface SpeakOptions {
@@ -45,13 +47,15 @@ export interface SpeakOptions {
   priority?: 'low' | 'normal' | 'high';
   /** Minimum ms between low/normal progress updates so the assistant never chatters. */
   minGapMs?: number;
+  /** Force interrupting an in-flight utterance even for non-high priority. */
+  interrupt?: boolean;
 }
 
-const MAX_SPOKEN_CHARS = 74;
+const MAX_SPOKEN_CHARS = 76;
 
 /**
  * Condense HUD status/result/error text into crisp, natural phone-call speech.
- * Strips JSON blobs, Windows/Unix paths, URLs, PIDs, and trailing counters.
+ * Strips JSON blobs, Windows/Unix paths, URLs, PIDs, markdown, and noisy labels.
  */
 export function summarizeForSpeech(raw: string): string {
   if (!raw) return '';
@@ -72,12 +76,15 @@ export function summarizeForSpeech(raw: string): string {
     }
   }
   text = text
-    .replace(/^(模型回复|未操作|画面复核|当前画面|正在执行|回复失败)\s*·\s*/u, '')
+    .replace(/^(模型回复|未操作|画面复核|当前画面|正在执行|回复失败|已完成|已暂停|需核对)\s*·\s*/u, '')
     .replace(/\s*·\s*\d+\s*次操作$/u, '')
     .replace(/\s*·\s*PID\s*\d+(\s*\/\s*HWND\s*\d+)?/gi, '')
+    .replace(/[（(][^）)]*exit code[^）)]*[）)]/gi, '')
     .replace(/https?:\/\/\S+/gi, '')
     .replace(/[A-Za-z]:\\[^\s，。,；;)]+/g, '')
     .replace(/\/(?:Users|home|var|tmp|opt)\/[^\s，。,；;)]+/g, '')
+    .replace(/[`*_#]+/g, '')
+    .replace(/\s*·\s*/g, '，')
     .replace(/\s+/g, ' ')
     .trim();
   if (!text) return '';
@@ -139,6 +146,8 @@ export class LocalVoiceSpeaker {
   private now: () => number;
   private setIntervalFn: (cb: () => void, ms: number) => number;
   private clearIntervalFn: (id: number) => void;
+  private setTimeoutFn: (cb: () => void, ms: number) => number;
+  private clearTimeoutFn: (id: number) => void;
 
   private muted = false;
   private speaking = false;
@@ -147,6 +156,7 @@ export class LocalVoiceSpeaker {
   private lastSpokenAt = -Infinity;
   private generation = 0;
   private pulseTimer: number | null = null;
+  private pendingAckTimer: number | null = null;
   private pulsePhase = 0;
 
   constructor(hooks: LocalSpeechHooks = {}) {
@@ -168,6 +178,14 @@ export class LocalVoiceSpeaker {
       hooks.clearIntervalFn ??
       ((id) => {
         if (typeof window !== 'undefined') window.clearInterval(id);
+      });
+    this.setTimeoutFn =
+      hooks.setTimeoutFn ??
+      ((cb, ms) => (typeof window !== 'undefined' ? window.setTimeout(cb, ms) : 0));
+    this.clearTimeoutFn =
+      hooks.clearTimeoutFn ??
+      ((id) => {
+        if (typeof window !== 'undefined') window.clearTimeout(id);
       });
   }
 
@@ -200,7 +218,33 @@ export class LocalVoiceSpeaker {
     this.onStateChange?.(active);
   }
 
+  cancelPendingAck(): void {
+    if (this.pendingAckTimer !== null) {
+      this.clearTimeoutFn(this.pendingAckTimer);
+      this.pendingAckTimer = null;
+    }
+  }
+
+  /**
+   * Queue a brief conversational acknowledgement after a short grace window
+   * (~220 ms). If the real answer, direct action, or window lock arrives within
+   * that window, `cancelPendingAck()` suppresses the filler completely.
+   */
+  scheduleAck(raw: string, delayMs = 220, opts: SpeakOptions = {}): void {
+    this.cancelPendingAck();
+    if (this.muted || !this.synth || !raw) return;
+    if (delayMs <= 0) {
+      this.speak(raw, { priority: 'normal', ...opts });
+      return;
+    }
+    this.pendingAckTimer = this.setTimeoutFn(() => {
+      this.pendingAckTimer = null;
+      this.speak(raw, { priority: 'normal', ...opts });
+    }, delayMs);
+  }
+
   stop(): void {
+    this.cancelPendingAck();
     this.generation += 1;
     try {
       this.synth?.cancel();
@@ -217,30 +261,39 @@ export class LocalVoiceSpeaker {
     const priority = opts.priority ?? 'normal';
     const ts = this.now();
 
-    // Deduplicate identical phrase within 2.5 s
-    if (text === this.lastText && ts - this.lastSpokenAt < 2500) return false;
+    // Any real speech supersedes a pending delayed thinking filler.
+    this.cancelPendingAck();
 
+    // Deduplicate identical phrase within 3.2 s
+    if (text === this.lastText && ts - this.lastSpokenAt < 3200) return false;
+
+    // Never chop off an in-flight sentence for routine progress updates;
+    // only high-priority replies/results/errors or explicit interrupts preempt.
     if (priority === 'low') {
-      const minGap = opts.minGapMs ?? 3200;
+      const minGap = opts.minGapMs ?? 3600;
       if (this.speaking || ts - this.lastLowAt < minGap) return false;
       this.lastLowAt = ts;
-    } else if (priority === 'normal' && opts.minGapMs && ts - this.lastSpokenAt < opts.minGapMs) {
-      return false;
+    } else if (priority === 'normal') {
+      if (this.speaking && !opts.interrupt) return false;
+      if (opts.minGapMs && ts - this.lastSpokenAt < opts.minGapMs) return false;
     }
 
     const gen = ++this.generation;
-    try {
-      this.synth.cancel();
-    } catch {
-      // Ignore cancel errors.
+    if (this.speaking || priority === 'high' || opts.interrupt) {
+      try {
+        this.synth.cancel();
+      } catch {
+        // Ignore cancel errors.
+      }
     }
     const utter = this.createUtterance(text);
     const voices = this.synth.getVoices?.() ?? [];
     const voice = pickVoice(voices, text);
+    const english = isMostlyEnglish(text);
     utter.voice = voice;
-    utter.lang = voice?.lang || (isMostlyEnglish(text) ? 'en-US' : 'zh-CN');
-    utter.rate = 1.06;
-    utter.pitch = 1.0;
+    utter.lang = voice?.lang || (english ? 'en-US' : 'zh-CN');
+    utter.rate = english ? 1.05 : 1.02;
+    utter.pitch = english ? 1.0 : 1.02;
     utter.volume = 0.95;
 
     utter.onstart = () => {

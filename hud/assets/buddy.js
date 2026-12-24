@@ -28,7 +28,7 @@ const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fiel
 
 let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=false, exchange=''
 let busy=false, pending=false, online=false, localOnly=false, speaking=false, localSpeaking=false
-let activeMood='', activeStep='', moodTimer=null
+let activeMood='', activeStep='', moodTimer=null, lastUserText=''
 let draft=null, localHint=false, reviewId=0
 const heliumAgent='dcc-buddy-helium'
 const speechName={local:'本机',codex:'Codex',helium:'原声'}
@@ -46,9 +46,15 @@ const sound=name=>{if(prefs.sounds)window.playBuddySound(name)}
 const startRing=()=>{if(prefs.sounds&&!silent&&window.startBuddyRing)window.startBuddyRing()}
 const stopRing=()=>{if(window.stopBuddyRing)window.stopBuddyRing()}
 const stopLocalSpeech=()=>{if(window.stopBuddySpeech)window.stopBuddySpeech()}
+const cancelPendingAck=()=>{if(window.cancelBuddyAck)window.cancelBuddyAck()}
 function say(text,opts={}){
  if(!text||silent||!prefs.sounds||kind==='rtc'||kind==='file'||kind==='sample')return
  if(window.speakBuddy)window.speakBuddy(text,opts)
+}
+function sayDelayedAck(text,delayMs=240,opts={}){
+ if(!text||silent||!prefs.sounds||kind==='rtc'||kind==='file'||kind==='sample')return
+ if(window.scheduleBuddyAck)window.scheduleBuddyAck(text,delayMs,opts)
+ else say(text,opts)
 }
 function setMood(mood,text='',clearAfterMs=0){
  clearTimeout(moodTimer)
@@ -249,7 +255,7 @@ function updateBuddyVisual(){
  let pillText=activeStep
  if(!pillText){
    if(effectiveMood==='act')pillText='正在操控 '+target.split(' · ')[0]
-   else if(effectiveMood==='think')pillText=pending||draft?'等待你确认操作':'我收到了，正在分析中'
+   else if(effectiveMood==='think')pillText=pending||draft?'等待你确认操作':'正在处理…'
    else if(effectiveMood==='speak')pillText='小模正在回复'
  }
  const showPill=!!pillText
@@ -554,26 +560,27 @@ window.receive=e=>{
    }
    case 'armed':armed=e.value;break
    case 'direct':
-     armed=false;busy=true
+     armed=false;busy=true;cancelPendingAck()
      setMood('act','正在执行 · '+(msg.split(' · 请在')[0]||''))
-     say('正在执行中。',{priority:'low',minGapMs:3000})
      log('正在执行 · '+(msg.split(' · 请在')[0]||''),'note',false);break
    case 'live_plan':responsePending=false;messagePart=null;break
    case 'binding':busy=true;target=e.name+' · '+e.pid;setMood('act','正在连接 '+e.name);break
-   case 'computer_bound':
-     busy=true;target=e.name+' · '+e.pid
+   case 'computer_bound':{
+     busy=true;target=e.name+' · '+e.pid;cancelPendingAck()
      $('route').textContent=e.binding;$('route').title=e.binding
-     setMood('act','已锁定 '+e.name+'，操控中')
-     say('已锁定'+e.name+'，正在执行中。',{priority:'normal',minGapMs:2500})
+     const bound=window.buddySpeechStyle?window.buddySpeechStyle.bound(e.name):{spoken:'',pill:'操控 '+e.name+' 中'}
+     setMood('act',bound.pill)
+     if(bound.spoken)say(bound.spoken,{priority:'normal',minGapMs:2800})
      log('仅操作 '+target,'note',false)
      break
+   }
    case 'preview_binding':
      $('route').textContent=e.binding;$('route').title=e.binding
      break
    case 'focus_review':
-     approval(msg,e.id)
+     approval(msg,e.id);cancelPendingAck()
      setMood('error','等待焦点核对')
-     say('目标窗口焦点发生变化，请核对后继续。',{priority:'high'})
+     say(window.buddySpeechStyle?window.buddySpeechStyle.focusReview():'窗口切走了，点下确认我就接着做。',{priority:'high'})
      log(msg,'warn')
      break
    case 'focus_review_ended':
@@ -581,7 +588,7 @@ window.receive=e=>{
      break
    case 'computer_status':
      setMood('act',msg)
-     if(msg&&!msg.startsWith('正在查看窗口'))say(msg,{priority:'low',minGapMs:4200})
+     if(msg&&window.buddySpeechStyle?.shouldSpeakComputerStatus(msg))say(msg,{priority:'low',minGapMs:4500})
      if(page==='chat')log(msg,'note',false)
      else notice(msg,'',3600)
      break
@@ -600,11 +607,11 @@ window.receive=e=>{
        else sound(e.rtc?'call-connect':'mic-on')
      }
      if(!e.sample&&!e.fixture){
-       const greeting=e.rtc?'已接通，你好！请直接说出你想做的事。':'语音已开启，我在听，请直接说。'
-       setMood('listen',e.rtc?'已接通，请直接说':'我在听，请直接说',3200)
-       if(!e.rtc)say('我在听，请直接说。',{priority:'normal'})
-       notice(greeting,'good',4200)
-       log(greeting,'note',false)
+       const greet=window.buddySpeechStyle?window.buddySpeechStyle.greeting(!!e.rtc):{spoken:e.rtc?'':'我在，直接说就行。',notice:e.rtc?'已接通，直接说就行。':'我在，直接说就行。',pill:'在听呢，请说'}
+       setMood('listen',greet.pill,3200)
+       if(greet.spoken)say(greet.spoken,{priority:'normal'})
+       notice(greet.notice,'good',4200)
+       log(greet.notice,'note',false)
      }
      break
    case 'sample_output':sampleOutput=true;resetOrb();break
@@ -625,10 +632,11 @@ window.receive=e=>{
      break
    case 'user':
      stopLocalSpeech()
+     lastUserText=e.text||''
      transcript?.remove();transcript=null
      following=true;log(e.text,'mine',false);notice()
      break
-   case 'request_consent':busy=false;setMood('think','等待你授权操作');say('收到指令，请确认是否继续。',{priority:'normal',minGapMs:2500});consent(e);break
+   case 'request_consent':busy=false;cancelPendingAck();setMood('think','等待你确认操作');say(window.buddySpeechStyle?window.buddySpeechStyle.consent(false):'这一步需要你确认一下。',{priority:'normal',minGapMs:2500});consent(e);break
    case 'draft_cleared':setMood('','');consent();break
    case 'local_limit':
      armed=false
@@ -643,11 +651,13 @@ window.receive=e=>{
      setMood('done',shortStep(msg,26),4000)
      say(msg,{priority:'high'})
      log('模型回复 · '+msg);break
-   case 'working':
+   case 'working':{
      busy=true;approval();$('clear').hidden=true;notice()
-     setMood('think','我收到了，正在分析中')
-     say('我收到了，正在分析中，请稍等。',{priority:'normal',minGapMs:2500})
+     const ack=window.buddySpeechStyle?window.buddySpeechStyle.ack(lastUserText):{spoken:'好，马上处理。',pill:'正在处理…'}
+     setMood('think',ack.pill)
+     sayDelayedAck(ack.spoken,240,{minGapMs:2600})
      break
+   }
    case 'status':if(page!=='chat'||!busy)notice(msg);else log(msg,'note',false);break
    case 'quiet':responsePending=false;stopLocalSpeech();resetOrb();notice(msg);break
    case 'result':
@@ -656,9 +666,11 @@ window.receive=e=>{
      busy=false;approval(e.pending?msg:'',e.review_id)
      $('clear').hidden=!e.overlay
      if(e.pending){
+       cancelPendingAck()
        setMood('think','等待你确认操作')
-       say('已准备好操作计划，请确认后继续。',{priority:'high'})
+       say(window.buddySpeechStyle?window.buddySpeechStyle.consent(true):'准备好了，确认一下我就继续。',{priority:'high'})
      }else{
+        cancelPendingAck()
         setMood(e.warning?'error':'done',(e.warning?'需核对 · ':'已完成 · ')+shortStep(msg,22),4600)
         say(msg,{priority:'high'})
         log(e.visual?msg+' · '+e.actions+' 次操作':msg,e.warning?'warn':e.verified?'good':'')
@@ -694,8 +706,9 @@ window.receive=e=>{
      target='';busy=responsePending=false;approval();$('route').textContent='';$('clear').hidden=true
      transcript?.remove();transcript=null
      {const status=(e.paused?'已暂停后续操作':'已停止后续操作')+(e.uncertain?'，已发出的操作待核实':'')
+      const spokenStop=window.buddySpeechStyle?window.buddySpeechStyle.stopped(!!e.paused,!!e.uncertain):status
       setMood(e.uncertain?'error':'done',status,3000)
-      say(status,{priority:'high'})
+      say(spokenStop,{priority:'high'})
       if(e.uncertain)log(status,'warn')
       notice(status,e.uncertain?'warn':'',e.uncertain?6200:2400)}
      break

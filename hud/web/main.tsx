@@ -3,6 +3,7 @@ import { AgentModelSelector } from './AgentModelSelector'
 import { playUiSound } from './desktop/uiSounds'
 import { playConnectedChime, startDialTone, stopDialTone } from './dialTone'
 import { LocalVoiceSpeaker } from './localSpeech'
+import { SpeechStyle } from './speechStyle'
 import { handleVoicePeer } from './voicePeer'
 
 window.playBuddySound = playUiSound
@@ -19,9 +20,13 @@ const localSpeaker = new LocalVoiceSpeaker({
     window.onBuddySpeechLevel?.(value)
   },
 })
+const speechStyle = new SpeechStyle()
 window.speakBuddy = (text, opts) => localSpeaker.speak(text, opts)
+window.scheduleBuddyAck = (text, delayMs, opts) => localSpeaker.scheduleAck(text, delayMs, opts)
+window.cancelBuddyAck = () => localSpeaker.cancelPendingAck()
 window.stopBuddySpeech = () => localSpeaker.stop()
 window.setBuddySpeechMuted = (muted) => localSpeaker.setMuted(muted)
+window.buddySpeechStyle = speechStyle
 
 const root = createRoot(document.getElementById("models")!)
 window.renderModels = (catalog, onChange) => {
