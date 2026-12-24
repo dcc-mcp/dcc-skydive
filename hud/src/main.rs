@@ -1378,10 +1378,12 @@ impl App {
                         self.work_area = Some(live_area);
                     }
                     if active {
-                        if self.hud_active && !self.guide_yielded {
-                            platform::overlay(&self.guide, None);
-                            self.guide_yielded = true;
-                        }
+                        // Always hide the click-through guide overlay during physical
+                        // input yield — even during post-turn fade-out when `hud_active`
+                        // is already false — so dcc-cua's occlusion fence never sees
+                        // `DCC Buddy · 指引` above the target window.
+                        platform::overlay(&self.guide, None);
+                        self.guide_yielded = true;
                     } else if self.guide_yielded {
                         self.guide_yielded = false;
                         if self.hud_active

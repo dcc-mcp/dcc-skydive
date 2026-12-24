@@ -380,7 +380,7 @@ impl<'a> InputWindow<'a> {
         emit(json!({"op":"computer_yield","active":true,"seq":seq,"rect":target_rect}));
         updates.wait_yield_ack(seq).await;
         #[cfg(windows)]
-        sleep(Duration::from_millis(24)).await;
+        sleep(Duration::from_millis(45)).await;
         Self(emit)
     }
 }
@@ -390,20 +390,44 @@ impl Drop for InputWindow<'_> {
     }
 }
 
-/// If DCC Buddy's own floating HUD accidentally holds OS keyboard focus (for
-/// example right after clicking the voice or mute button), return focus to the
-/// authorized target window. Never steals focus from another external app.
-async fn reclaim_self_focus(lease: &mut Lease, mode: &watch::Receiver<Mode>) -> Result<()> {
-    if !crate::platform::foreground_is_self() {
+/// Return OS focus to the authorized target window whenever DCC Buddy's own
+/// floating HUD (including its WebView2 surface) or Windows Shell/Taskbar holds
+/// focus, OR before any physical input has been sent in this turn (`pre_input`).
+/// Once physical input has begun, never steals focus away from another real
+/// user application.
+async fn reclaim_self_focus(
+    lease: &mut Lease,
+    mode: &watch::Receiver<Mode>,
+    pre_input: bool,
+) -> Result<()> {
+    let reason = if crate::platform::foreground_is_self() {
+        Some("self")
+    } else if crate::platform::foreground_is_shell() {
+        Some("shell")
+    } else if pre_input {
+        match lease.call("get_window_state", json!({})).await {
+            Ok(st)
+                if st["state"]["exists"] == true
+                    && st["state"]["minimized"] != true
+                    && st["state"]["foreground"] != true =>
+            {
+                Some("pre_input")
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let Some(reason) = reason else {
         return Ok(());
-    }
+    };
     running(mode)?;
     let _ = lease
         .call("change_window_state", json!({"operation":"activate"}))
         .await;
-    sleep(Duration::from_millis(120)).await;
+    sleep(Duration::from_millis(140)).await;
     crate::timing::mark("self_focus_returned");
-    crate::diag::record("focus.self_returned", json!({}));
+    crate::diag::record("focus.self_returned", json!({"reason": reason}));
     Ok(())
 }
 
@@ -894,7 +918,7 @@ impl Turn<'_> {
                     None
                 };
                 if after_input.is_none() {
-                    reclaim_self_focus(lease, self.mode).await?;
+                    reclaim_self_focus(lease, self.mode, !self.input_attempted).await?;
                 }
                 match after_input.take() {
                     Some(frame) => frame,
@@ -1236,7 +1260,7 @@ impl Turn<'_> {
                 // dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
                 let clear =
                     InputWindow::acquire(self.emit, &self.updates, Some(cur_frame.rect)).await;
-                reclaim_self_focus(lease, self.mode).await?;
+                reclaim_self_focus(lease, self.mode, !self.input_attempted).await?;
                 let fresh = cur_frame.refresh(lease).await?;
                 running(self.mode)?;
                 let changed_goal = self.updates.merge(&mut self.goal);

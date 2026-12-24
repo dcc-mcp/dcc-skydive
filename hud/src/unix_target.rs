@@ -44,6 +44,9 @@ pub fn retire_previous_standalone(_title: &str) -> Vec<u32> {
 pub fn foreground_is_self() -> bool {
     false
 }
+pub fn foreground_is_shell() -> bool {
+    false
+}
 pub fn yield_pointer(window: &Window, active: bool) {
     window.set_always_on_top(!active);
 }

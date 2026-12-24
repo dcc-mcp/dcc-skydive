@@ -607,6 +607,14 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
         if (v["code"] == "fresh_observation_required" && reason.contains("target_not_foreground"))
             || (v["code"] == "target_unavailable" && reason.contains("TargetNotForeground"))
         {
+            crate::diag::record(
+                "cua.focus_left",
+                json!({
+                    "code": v["code"],
+                    "reason": crate::diag::preview(reason, 180),
+                    "details": v["details"],
+                }),
+            );
             crate::timing::mark(
                 if v.pointer("/details/input_sent").and_then(Value::as_str) == Some("not_sent") {
                     "focus_left_before_input"
@@ -626,6 +634,14 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
             bail!("暂时无法核实桌面控制权限，已暂停。请核对目标窗口的实际结果。")
         }
         if reason.contains("TargetOccluded") {
+            crate::diag::record(
+                "cua.target_occluded",
+                json!({
+                    "code": v["code"],
+                    "reason": crate::diag::preview(reason, 180),
+                    "details": v["details"],
+                }),
+            );
             crate::timing::mark("target_occluded");
             let details = v.pointer("/details").unwrap_or(&v);
             let hint = match details

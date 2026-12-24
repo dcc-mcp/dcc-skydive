@@ -16,11 +16,11 @@ use windows_sys::Win32::{
         QueryFullProcessImageNameW, WaitForSingleObject,
     },
     UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
-        PostMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TRANSPARENT,
+        EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
+        GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextW,
+        GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW, SW_HIDE,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     },
 };
 
@@ -172,19 +172,72 @@ pub fn cursor_position() -> Option<(i32, i32)> {
     unsafe { (GetCursorPos(&mut pt) != 0).then_some((pt.x, pt.y)) }
 }
 
-/// Returns true only when this process's own window currently holds OS focus.
-/// Never triggers when the user switches to another external application.
+fn hwnd_pid(hwnd: HWND) -> u32 {
+    if hwnd.is_null() {
+        return 0;
+    }
+    let mut pid = 0u32;
+    // SAFETY: Win32 read-only PID query on a live HWND.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    pid
+}
+
+fn process_is_webview2_child_of_self(hwnd: HWND) -> bool {
+    let self_pid = std::process::id();
+    // SAFETY: Win32 read-only ancestor/owner traversal on a live HWND.
+    unsafe {
+        for candidate in [
+            hwnd,
+            GetAncestor(hwnd, GA_ROOT),
+            GetAncestor(hwnd, GA_ROOTOWNER),
+            GetWindow(hwnd, GW_OWNER),
+        ] {
+            if hwnd_pid(candidate) == self_pid {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when this process's own window — including an embedded WebView2
+/// (`msedgewebview2.exe`) surface owned by our floating HUD — currently holds OS
+/// focus. Never triggers when the user switches to another external application.
 pub fn foreground_is_self() -> bool {
     // SAFETY: Win32 read-only foreground query on current desktop.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        pid != 0 && pid == std::process::id()
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return false;
     }
+    process_is_webview2_child_of_self(hwnd)
+}
+
+/// Returns true when Windows Desktop / Taskbar / Shell holds transient focus
+/// (for instance right after clicking a tray/voice launcher or dismissing a
+/// startup splash). Reclaiming the authorized target window from Shell never
+/// steals focus from another user application.
+pub fn foreground_is_shell() -> bool {
+    // SAFETY: Win32 read-only foreground and class name query.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return true;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        class.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "NotifyIconOverflowWindow"
+    )
 }
 
 /// Keep capture and hotkeys alive while giving the authorized app a clear
@@ -266,6 +319,17 @@ pub fn overlay(win: &Window, rect: Option<[i32; 4]>) {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         } else {
+            // Strip TOPMOST and hide in one step so DWM immediately removes the
+            // click-through overlay from dcc-cua's occlusion fence.
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW,
+            );
             ShowWindow(hwnd, SW_HIDE);
         }
     }
