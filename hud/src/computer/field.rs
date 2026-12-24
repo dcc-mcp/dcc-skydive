@@ -25,6 +25,13 @@ pub(super) enum ResultState {
 }
 
 impl Edit {
+    pub(super) fn new(label: String, before: String, value: String) -> Self {
+        Self {
+            label,
+            before,
+            value,
+        }
+    }
     fn action(&self, goal: &str) -> Result<Action> {
         ensure!(
             self.label.chars().count() <= 96

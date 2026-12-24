@@ -109,6 +109,19 @@ pub(super) fn literal_allowed(text: &str, goal: &str) -> bool {
 }
 
 impl Next {
+    pub(super) fn new(
+        requested_app: Option<String>,
+        purpose: String,
+        risk: Risk,
+        step: Step,
+    ) -> Self {
+        Self {
+            requested_app,
+            purpose,
+            risk,
+            step,
+        }
+    }
     pub fn routine(&self) -> bool {
         matches!(self.risk, Risk::Routine)
             && !self.purpose.trim().is_empty()

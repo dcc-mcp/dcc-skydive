@@ -125,6 +125,20 @@ fn center(bounds: &Value, rect: [i32; 4]) -> Result<[u32; 2]> {
 }
 
 impl Fields {
+    pub(super) fn from_items(items: Vec<(String, f64, f64)>) -> Result<Self> {
+        let fields = Self {
+            fields: items
+                .into_iter()
+                .map(|(label, before, value)| Number {
+                    label,
+                    before,
+                    value,
+                })
+                .collect(),
+        };
+        fields.validate()?;
+        Ok(fields)
+    }
     fn validate(&self) -> Result<()> {
         ensure!(
             (2..=4).contains(&self.fields.len()),
