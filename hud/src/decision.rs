@@ -67,6 +67,10 @@ pub enum Decision {
     Reply(String),
     Ignored,
     Hangup,
+    Schedule {
+        decision: Box<crate::duplex::TurnDecision>,
+        raw: String,
+    },
     NeedsModel(String, Routing),
     Computer(crate::computer::Outcome),
 }
@@ -808,14 +812,14 @@ async fn submit_run(
 }
 
 #[derive(Default)]
-struct SseBuffer {
+pub(crate) struct SseBuffer {
     pending: Vec<u8>,
     event: String,
     data: String,
 }
 
 impl SseBuffer {
-    fn push(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
         self.pending.extend_from_slice(bytes);
         let mut out = Vec::new();
         while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {

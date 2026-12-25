@@ -385,6 +385,159 @@ impl App {
     fn warn(&self, message: &str) {
         self.show(json!({"op":"warning","message":message}));
     }
+    fn handle_schedule_intent(&mut self, cls: duplex::TurnDecision, raw: &str) {
+        if self.consent.locked() {
+            self.warn(&tr!("app.schedule.offline"));
+            return;
+        }
+        let intent = cls.schedule.unwrap_or_default();
+        match intent.op.as_str() {
+            "list" => {
+                let pending: Vec<&dcc_skydive::cuemesh::ScheduleItem> = self
+                    .schedules
+                    .iter()
+                    .filter(|s| s.enabled && s.status == "pending")
+                    .collect();
+                let msg = if pending.is_empty() {
+                    tr!("app.schedule.list_empty")
+                } else {
+                    let items = pending
+                        .iter()
+                        .take(4)
+                        .map(|s| s.title.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    tr!(
+                        "app.schedule.list_header",
+                        count = pending.len(),
+                        items = items
+                    )
+                };
+                self.show(json!({"op":"assistant","message":msg}));
+            }
+            "cancel" => {
+                let needle = intent.cancel_query.trim().to_ascii_lowercase();
+                let target = self
+                    .schedules
+                    .iter()
+                    .find(|s| {
+                        s.enabled
+                            && s.status == "pending"
+                            && !needle.is_empty()
+                            && (s.title.to_ascii_lowercase().contains(&needle)
+                                || s.prompt.to_ascii_lowercase().contains(&needle))
+                    })
+                    .or_else(|| {
+                        self.schedules
+                            .iter()
+                            .find(|s| s.enabled && s.status == "pending")
+                    })
+                    .cloned();
+                if let Some(item) = target {
+                    let host = self.agent.host.clone();
+                    let emit = self.callback(Lane::Schedule);
+                    let confirm_msg = tr!("app.schedule.cancelled", title = item.title);
+                    tokio::spawn(async move {
+                        let result = async {
+                            let client = host.connect().await?;
+                            client.delete_schedule(&item.id).await?;
+                            let items = client.list_schedules().await.ok();
+                            Ok::<_, anyhow::Error>(items)
+                        }
+                        .await;
+                        match result {
+                            Ok(Some(items)) => {
+                                emit(json!({"op":"schedule_snapshot","items":items}));
+                                emit(json!({"op":"assistant","message":confirm_msg}));
+                            }
+                            Ok(None) => {
+                                emit(json!({"op":"schedule_cancelled","id":item.id}));
+                                emit(json!({"op":"assistant","message":confirm_msg}));
+                            }
+                            Err(err) => emit(json!({
+                                "op": "warning",
+                                "message": tr!("app.schedule.cancel_failed", error = format!("{err:#}")),
+                            })),
+                        }
+                    });
+                } else {
+                    self.show(json!({"op":"assistant","message":tr!("app.schedule.not_found")}));
+                }
+            }
+            _ => {
+                let prompt = if intent.prompt.trim().is_empty() {
+                    if cls.goal.trim().is_empty() {
+                        raw.to_owned()
+                    } else {
+                        cls.goal
+                    }
+                } else {
+                    intent.prompt
+                };
+                let kind = if intent.kind == "execute" {
+                    "execute".to_string()
+                } else {
+                    "remind".to_string()
+                };
+                let title =
+                    (!intent.title.trim().is_empty()).then(|| intent.title.trim().to_string());
+                let target_app = (!intent.target_app.trim().is_empty())
+                    .then(|| intent.target_app.trim().to_string())
+                    .or_else(|| (!cls.app.is_empty()).then_some(cls.app));
+                let req = dcc_skydive::cuemesh::CreateScheduleRequest {
+                    title: title.clone(),
+                    kind: Some(kind.clone()),
+                    prompt: prompt.clone(),
+                    target_app,
+                    requires_confirm: intent.requires_confirm.or(Some(kind == "execute")),
+                    delay_seconds: intent.delay_seconds,
+                    run_at: None,
+                    cron: intent.cron.filter(|s| !s.trim().is_empty()),
+                    one_shot: None,
+                };
+                let host = self.agent.host.clone();
+                let emit = self.callback(Lane::Schedule);
+                let display_title =
+                    title.unwrap_or_else(|| prompt.chars().take(28).collect::<String>());
+                let delay = intent.delay_seconds;
+                let confirm_msg = match delay {
+                    Some(sec) if sec >= 60 && sec % 60 == 0 => {
+                        tr!(
+                            "app.schedule.created_in",
+                            minutes = sec / 60,
+                            title = display_title
+                        )
+                    }
+                    Some(sec) => {
+                        tr!(
+                            "app.schedule.created_sec",
+                            seconds = sec,
+                            title = display_title
+                        )
+                    }
+                    None => tr!("app.schedule.created", title = display_title),
+                };
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = host.connect().await?;
+                        let created = client.create_schedule(&req).await?;
+                        Ok::<_, anyhow::Error>(created)
+                    }
+                    .await;
+                    match result {
+                        Ok(created) => {
+                            emit(json!({"op":"schedule_created","schedule":created}));
+                            emit(json!({"op":"assistant","message":confirm_msg}));
+                        }
+                        Err(err) => emit(json!({
+                            "op": "warning",
+                            "message": tr!("app.schedule.create_failed", error = format!("{err:#}")),
+                        })),
+                    }
+                });
+            }
+        }
+    }
     fn enter_exec_island(&mut self) {
         if self.exec_docked {
             return;
@@ -438,49 +591,15 @@ impl App {
                         continue;
                     }
                 };
-                let mut buf = String::new();
-                let mut event_name = String::new();
-                let mut data_lines: Vec<String> = Vec::new();
+                let mut sse = decision::SseBuffer::default();
                 loop {
                     let chunk = match resp.chunk().await {
                         Ok(Some(bytes)) => bytes,
                         Ok(None) | Err(_) => break,
                     };
-                    buf.push_str(&String::from_utf8_lossy(&chunk));
-                    while let Some(pos) = buf.find('\n') {
-                        let line = buf[..pos].trim_end_matches('\r').to_owned();
-                        buf.drain(..=pos);
-                        if line.is_empty() {
-                            if !data_lines.is_empty() {
-                                let raw = data_lines.join("\n");
-                                if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
-                                    match event_name.as_str() {
-                                        "schedule.snapshot" => emit(json!({
-                                            "op": "schedule_snapshot",
-                                            "items": payload["schedules"].clone(),
-                                        })),
-                                        "schedule.created" => emit(json!({
-                                            "op": "schedule_created",
-                                            "schedule": payload["schedule"].clone(),
-                                        })),
-                                        "schedule.cancelled" => emit(json!({
-                                            "op": "schedule_cancelled",
-                                            "id": payload["id"].clone(),
-                                        })),
-                                        "schedule.fired" => emit(json!({
-                                            "op": "schedule_fired",
-                                            "schedule": payload["schedule"].clone(),
-                                        })),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            event_name.clear();
-                            data_lines.clear();
-                        } else if let Some(rest) = line.strip_prefix("event:") {
-                            event_name = rest.trim().to_owned();
-                        } else if let Some(rest) = line.strip_prefix("data:") {
-                            data_lines.push(rest.trim_start().to_owned());
+                    for (event_name, raw) in sse.push(&chunk) {
+                        if let Some(msg) = parse_schedule_sse_event(&event_name, &raw) {
+                            emit(msg);
                         }
                     }
                 }
@@ -1165,15 +1284,7 @@ impl App {
             from_file: false,
             replacement: false,
         };
-        let goal = match queued.app {
-            Some(app) => decision::Goal::Routed {
-                app,
-                launch: queued.launch,
-                text: queued.goal,
-                observe_only: queued.observe_only,
-            },
-            None => decision::Goal::Text(queued.goal),
-        };
+        let goal = queued_task_goal(queued);
         if self.prefs.direct && (self.prefs.computer || self.prefs.share_text) {
             self.plan_with_permission(goal, routing, self.prefs.computer);
         } else {
@@ -1428,6 +1539,13 @@ impl App {
                     Ok(decision::Decision::Hangup) => {
                         self.clear();
                         self.command(Command::Hangup)?;
+                    }
+                    Ok(decision::Decision::Schedule { decision, raw }) => {
+                        self.clear();
+                        if !self.hidden_for_input {
+                            platform::ensure_topmost(&self.panel);
+                        }
+                        self.handle_schedule_intent(*decision, &raw);
                     }
                     Ok(decision::Decision::Reply(message)) => {
                         self.clear();
@@ -1765,11 +1883,24 @@ impl App {
                     let host = self.agent.host.clone();
                     let emit = self.callback(Lane::Schedule);
                     tokio::spawn(async move {
-                        if let Ok(client) = host.connect().await
-                            && client.delete_schedule(&id).await.is_ok()
-                            && let Ok(items) = client.list_schedules().await
-                        {
-                            emit(json!({"op":"schedule_snapshot","items":items}));
+                        let result = async {
+                            let client = host.connect().await?;
+                            client.delete_schedule(&id).await?;
+                            let items = client.list_schedules().await.ok();
+                            Ok::<_, anyhow::Error>(items)
+                        }
+                        .await;
+                        match result {
+                            Ok(Some(items)) => {
+                                emit(json!({"op":"schedule_snapshot","items":items}));
+                            }
+                            Ok(None) => {
+                                emit(json!({"op":"schedule_cancelled","id":id}));
+                            }
+                            Err(err) => emit(json!({
+                                "op": "warning",
+                                "message": tr!("app.schedule.cancel_failed", error = format!("{err:#}")),
+                            })),
                         }
                     });
                 }
@@ -1781,10 +1912,18 @@ impl App {
                     let host = self.agent.host.clone();
                     let emit = self.callback(Lane::Schedule);
                     tokio::spawn(async move {
-                        if let Ok(client) = host.connect().await {
-                            let _ = client.fire_schedule(&id).await;
+                        let result = async {
+                            let client = host.connect().await?;
+                            client.fire_schedule(&id).await?;
+                            Ok::<_, anyhow::Error>(())
                         }
-                        let _ = emit;
+                        .await;
+                        if let Err(err) = result {
+                            emit(json!({
+                                "op": "warning",
+                                "message": tr!("app.schedule.fire_failed", error = format!("{err:#}")),
+                            }));
+                        }
                     });
                 }
             }
@@ -2670,137 +2809,7 @@ impl App {
                         self.drain_task_queue();
                     }
                     duplex::DuplexKind::Schedule => {
-                        if self.consent.locked() {
-                            self.warn(&tr!("app.schedule.offline"));
-                            return Ok(());
-                        }
-                        let intent = cls.schedule.unwrap_or_default();
-                        match intent.op.as_str() {
-                            "list" => {
-                                let pending: Vec<&dcc_skydive::cuemesh::ScheduleItem> = self
-                                    .schedules
-                                    .iter()
-                                    .filter(|s| s.enabled && s.status == "pending")
-                                    .collect();
-                                let msg = if pending.is_empty() {
-                                    tr!("app.schedule.list_empty")
-                                } else {
-                                    let items = pending
-                                        .iter()
-                                        .take(4)
-                                        .map(|s| s.title.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(" / ");
-                                    tr!(
-                                        "app.schedule.list_header",
-                                        count = pending.len(),
-                                        items = items
-                                    )
-                                };
-                                self.show(json!({"op":"assistant","message":msg}));
-                            }
-                            "cancel" => {
-                                let needle = intent.cancel_query.trim().to_ascii_lowercase();
-                                let target = self
-                                    .schedules
-                                    .iter()
-                                    .find(|s| {
-                                        s.enabled
-                                            && s.status == "pending"
-                                            && !needle.is_empty()
-                                            && (s.title.to_ascii_lowercase().contains(&needle)
-                                                || s.prompt.to_ascii_lowercase().contains(&needle))
-                                    })
-                                    .or_else(|| {
-                                        self.schedules
-                                            .iter()
-                                            .find(|s| s.enabled && s.status == "pending")
-                                    })
-                                    .cloned();
-                                if let Some(item) = target {
-                                    let host = self.agent.host.clone();
-                                    let emit = self.callback(Lane::Schedule);
-                                    let msg = tr!("app.schedule.cancelled", title = item.title);
-                                    self.show(json!({"op":"assistant","message":msg}));
-                                    tokio::spawn(async move {
-                                        if let Ok(client) = host.connect().await {
-                                            let _ = client.delete_schedule(&item.id).await;
-                                            if let Ok(items) = client.list_schedules().await {
-                                                emit(
-                                                    json!({"op":"schedule_snapshot","items":items}),
-                                                );
-                                            }
-                                        }
-                                    });
-                                } else {
-                                    self.show(json!({"op":"assistant","message":tr!("app.schedule.not_found")}));
-                                }
-                            }
-                            _ => {
-                                let prompt = if intent.prompt.trim().is_empty() {
-                                    if cls.goal.trim().is_empty() {
-                                        value["raw"].as_str().unwrap_or_default().to_owned()
-                                    } else {
-                                        cls.goal
-                                    }
-                                } else {
-                                    intent.prompt
-                                };
-                                let kind = if intent.kind == "execute" {
-                                    "execute".to_string()
-                                } else {
-                                    "remind".to_string()
-                                };
-                                let title = (!intent.title.trim().is_empty())
-                                    .then(|| intent.title.trim().to_string());
-                                let target_app = (!intent.target_app.trim().is_empty())
-                                    .then(|| intent.target_app.trim().to_string())
-                                    .or_else(|| (!cls.app.is_empty()).then_some(cls.app));
-                                let req = dcc_skydive::cuemesh::CreateScheduleRequest {
-                                    title: title.clone(),
-                                    kind: Some(kind.clone()),
-                                    prompt: prompt.clone(),
-                                    target_app,
-                                    requires_confirm: intent
-                                        .requires_confirm
-                                        .or(Some(kind == "execute")),
-                                    delay_seconds: intent.delay_seconds,
-                                    run_at: None,
-                                    cron: intent.cron.filter(|s| !s.trim().is_empty()),
-                                    one_shot: None,
-                                };
-                                let host = self.agent.host.clone();
-                                let emit = self.callback(Lane::Schedule);
-                                let display_title = title
-                                    .unwrap_or_else(|| prompt.chars().take(28).collect::<String>());
-                                let delay = intent.delay_seconds;
-                                let confirm_msg = match delay {
-                                    Some(sec) if sec >= 60 && sec % 60 == 0 => {
-                                        tr!(
-                                            "app.schedule.created_in",
-                                            minutes = sec / 60,
-                                            title = display_title
-                                        )
-                                    }
-                                    Some(sec) => {
-                                        tr!(
-                                            "app.schedule.created_sec",
-                                            seconds = sec,
-                                            title = display_title
-                                        )
-                                    }
-                                    None => tr!("app.schedule.created", title = display_title),
-                                };
-                                self.show(json!({"op":"assistant","message":confirm_msg}));
-                                tokio::spawn(async move {
-                                    if let Ok(client) = host.connect().await
-                                        && let Ok(created) = client.create_schedule(&req).await
-                                    {
-                                        emit(json!({"op":"schedule_created","schedule":created}));
-                                    }
-                                });
-                            }
-                        }
+                        self.handle_schedule_intent(cls, &raw);
                     }
                     duplex::DuplexKind::SwitchTask => {
                         let new_goal = if cls.goal.is_empty() {
@@ -2820,7 +2829,12 @@ impl App {
                                     replacement: false,
                                 };
                                 self.plan_with_permission(
-                                    decision::Goal::Text(new_goal),
+                                    switch_task_goal(
+                                        new_goal,
+                                        cls.app,
+                                        cls.launch,
+                                        cls.observe_only,
+                                    ),
                                     routing,
                                     self.prefs.computer,
                                 );
@@ -2946,6 +2960,60 @@ impl App {
         }
         self.show(value);
         Ok(())
+    }
+}
+
+fn parse_schedule_sse_event(event_name: &str, raw: &str) -> Option<Value> {
+    let payload = serde_json::from_str::<Value>(raw).ok()?;
+    match event_name {
+        "schedule.snapshot" => Some(json!({
+            "op": "schedule_snapshot",
+            "items": payload["schedules"].clone(),
+        })),
+        "schedule.created" => Some(json!({
+            "op": "schedule_created",
+            "schedule": payload["schedule"].clone(),
+        })),
+        "schedule.cancelled" => Some(json!({
+            "op": "schedule_cancelled",
+            "id": payload["id"].clone(),
+        })),
+        "schedule.fired" => Some(json!({
+            "op": "schedule_fired",
+            "schedule": payload["schedule"].clone(),
+        })),
+        _ => None,
+    }
+}
+
+fn queued_task_goal(queued: task_queue::QueuedTask) -> decision::Goal {
+    match queued.app {
+        Some(app) => decision::Goal::Routed {
+            app,
+            launch: queued.launch,
+            text: queued.goal,
+            observe_only: queued.observe_only,
+        },
+        None if queued.observe_only => decision::Goal::Routed {
+            app: String::new(),
+            launch: queued.launch,
+            text: queued.goal,
+            observe_only: true,
+        },
+        None => decision::Goal::Text(queued.goal),
+    }
+}
+
+fn switch_task_goal(goal: String, app: String, launch: bool, observe_only: bool) -> decision::Goal {
+    if !app.is_empty() || observe_only {
+        decision::Goal::Routed {
+            app,
+            launch,
+            text: goal,
+            observe_only,
+        }
+    } else {
+        decision::Goal::Text(goal)
     }
 }
 
@@ -3470,5 +3538,70 @@ mod tests {
         assert!(!with_computer.call_control);
         assert!(with_computer.computer);
         assert!(with_computer.validate().is_ok());
+    }
+
+    #[test]
+    fn queued_and_switch_task_preserve_observe_only_without_app() {
+        match queued_task_goal(task_queue::QueuedTask {
+            goal: "coach me".into(),
+            app: None,
+            launch: false,
+            observe_only: true,
+        }) {
+            decision::Goal::Routed {
+                app,
+                launch,
+                text,
+                observe_only,
+            } => {
+                assert!(app.is_empty());
+                assert!(!launch);
+                assert_eq!(text, "coach me");
+                assert!(observe_only);
+            }
+            _ => panic!("expected Goal::Routed for observe_only without app"),
+        }
+
+        match queued_task_goal(task_queue::QueuedTask {
+            goal: "click ok".into(),
+            app: None,
+            launch: false,
+            observe_only: false,
+        }) {
+            decision::Goal::Text(text) => assert_eq!(text, "click ok"),
+            _ => panic!("expected Goal::Text for normal foreground task"),
+        }
+
+        match switch_task_goal("watch board".into(), String::new(), false, true) {
+            decision::Goal::Routed {
+                app,
+                text,
+                observe_only,
+                ..
+            } => {
+                assert!(app.is_empty());
+                assert_eq!(text, "watch board");
+                assert!(observe_only);
+            }
+            _ => panic!("expected Goal::Routed for observe_only switch_task"),
+        }
+    }
+
+    #[test]
+    fn schedule_sse_buffer_reassembles_split_utf8_chinese_title() {
+        let payload = "event: schedule.created\ndata: {\"schedule\":{\"id\":\"s1\",\"title\":\"喝水提醒\"}}\n\n";
+        let bytes = payload.as_bytes();
+        let needle = "喝".as_bytes();
+        let pos = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        let mut sse = decision::SseBuffer::default();
+        assert!(sse.push(&bytes[..pos + 1]).is_empty());
+        let events = sse.push(&bytes[pos + 1..]);
+        assert_eq!(events.len(), 1);
+        let msg = parse_schedule_sse_event(&events[0].0, &events[0].1).unwrap();
+        assert_eq!(msg["op"], "schedule_created");
+        assert_eq!(msg["schedule"]["title"], "喝水提醒");
     }
 }

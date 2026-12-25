@@ -1152,6 +1152,68 @@ enum SelectRoute {
     Reply(String),
     Ignored,
     Hangup,
+    Schedule {
+        decision: Box<crate::duplex::TurnDecision>,
+        raw: String,
+    },
+}
+
+enum ClassifiedRoute {
+    Immediate(SelectRoute),
+    Target {
+        goal: String,
+        app: String,
+        launch: bool,
+        observe_only: bool,
+        extra_tasks: Vec<String>,
+    },
+    Stop,
+    Undo,
+}
+
+fn classify_select_route(
+    classified: crate::duplex::TurnDecision,
+    raw: String,
+    fallback_reply: Option<String>,
+) -> ClassifiedRoute {
+    match classified.kind {
+        crate::duplex::DuplexKind::Ignore => ClassifiedRoute::Immediate(SelectRoute::Ignored),
+        crate::duplex::DuplexKind::Hangup => ClassifiedRoute::Immediate(SelectRoute::Hangup),
+        crate::duplex::DuplexKind::Stop => ClassifiedRoute::Stop,
+        crate::duplex::DuplexKind::Undo => ClassifiedRoute::Undo,
+        crate::duplex::DuplexKind::Schedule => ClassifiedRoute::Immediate(SelectRoute::Schedule {
+            decision: Box::new(classified),
+            raw,
+        }),
+        crate::duplex::DuplexKind::Reply => {
+            let msg = fallback_reply
+                .filter(|s| !s.is_empty() && !s.starts_with('{'))
+                .or_else(|| (!classified.reply.is_empty()).then_some(classified.reply))
+                .or_else(|| (!classified.goal.is_empty()).then_some(classified.goal))
+                .unwrap_or_else(|| tr!("computer.duplex_reply_default"));
+            ClassifiedRoute::Immediate(SelectRoute::Reply(msg))
+        }
+        crate::duplex::DuplexKind::Execute
+        | crate::duplex::DuplexKind::Amend
+        | crate::duplex::DuplexKind::Enqueue
+        | crate::duplex::DuplexKind::SwitchTask => {
+            let mut extra = classified.tasks;
+            let first = if !extra.is_empty() {
+                extra.remove(0)
+            } else if !classified.goal.is_empty() {
+                classified.goal
+            } else {
+                raw
+            };
+            ClassifiedRoute::Target {
+                goal: first,
+                app: classified.app,
+                launch: classified.launch,
+                observe_only: classified.observe_only,
+                extra_tasks: extra,
+            }
+        }
+    }
 }
 
 impl Turn<'_> {
@@ -1314,47 +1376,38 @@ impl Turn<'_> {
                             self.agent, &text, &existing, None, self.mode, self.emit,
                         )
                         .await?;
-                        match classified.kind {
-                            crate::duplex::DuplexKind::Hangup => return Ok(SelectRoute::Hangup),
-                            crate::duplex::DuplexKind::Ignore
-                            | crate::duplex::DuplexKind::Reply
-                            | crate::duplex::DuplexKind::Stop
-                            | crate::duplex::DuplexKind::Schedule => {
-                                let msg = if !cleaned.is_empty() && !cleaned.starts_with('{') {
-                                    cleaned
-                                } else if !classified.reply.is_empty() {
-                                    classified.reply
-                                } else {
-                                    tr!("computer.duplex_reply_default")
-                                };
+                        match classify_select_route(classified, text, Some(cleaned)) {
+                            ClassifiedRoute::Immediate(SelectRoute::Ignored) => {
+                                return Ok(SelectRoute::Reply(tr!(
+                                    "computer.duplex_reply_default"
+                                )));
+                            }
+                            ClassifiedRoute::Immediate(route) => return Ok(route),
+                            ClassifiedRoute::Stop => {
+                                let msg = tr!("computer.duplex_reply_default");
                                 return Ok(SelectRoute::Reply(msg));
                             }
-                            crate::duplex::DuplexKind::Undo => {
+                            ClassifiedRoute::Undo => {
                                 bail!("{}", tr!("computer.duplex_undo_hint"))
                             }
-                            crate::duplex::DuplexKind::Execute
-                            | crate::duplex::DuplexKind::Amend
-                            | crate::duplex::DuplexKind::Enqueue
-                            | crate::duplex::DuplexKind::SwitchTask => {
-                                let mut extra = classified.tasks;
-                                let first = if !extra.is_empty() {
-                                    let head = extra.remove(0);
-                                    if !extra.is_empty() {
-                                        (self.emit)(json!({"op":"enqueue_tasks","tasks":extra}));
-                                    }
-                                    head
-                                } else if !classified.goal.is_empty() {
-                                    classified.goal
-                                } else {
-                                    text
-                                };
+                            ClassifiedRoute::Target {
+                                goal: first,
+                                app,
+                                launch,
+                                observe_only,
+                                extra_tasks,
+                            } => {
+                                if !extra_tasks.is_empty() {
+                                    (self.emit)(json!({"op":"enqueue_tasks","tasks":extra_tasks}));
+                                }
                                 self.goal = first.clone();
+                                self.observe_only = observe_only;
                                 windows_prefetched = Some(existing);
                                 Destination {
                                     controls: Vec::new(),
                                     edit: None,
-                                    app: classified.app,
-                                    launch: classified.launch,
+                                    app,
+                                    launch,
                                     goal: first,
                                     ask: String::new(),
                                     mode: String::new(),
@@ -1389,50 +1442,32 @@ impl Turn<'_> {
                         self.agent, &text, &existing, None, self.mode, self.emit,
                     )
                     .await?;
-                    match classified.kind {
-                        crate::duplex::DuplexKind::Ignore => return Ok(SelectRoute::Ignored),
-                        crate::duplex::DuplexKind::Hangup => return Ok(SelectRoute::Hangup),
-                        crate::duplex::DuplexKind::Stop => {
+                    match classify_select_route(classified, text, None) {
+                        ClassifiedRoute::Immediate(route) => return Ok(route),
+                        ClassifiedRoute::Stop => {
                             bail!("{}", tr!("computer.duplex_stop"))
                         }
-                        crate::duplex::DuplexKind::Reply | crate::duplex::DuplexKind::Schedule => {
-                            let msg = if classified.reply.is_empty() {
-                                classified.goal
-                            } else {
-                                classified.reply
-                            };
-                            return Ok(SelectRoute::Reply(if msg.is_empty() {
-                                tr!("computer.duplex_reply_default")
-                            } else {
-                                msg
-                            }));
-                        }
-                        crate::duplex::DuplexKind::Undo => {
+                        ClassifiedRoute::Undo => {
                             bail!("{}", tr!("computer.duplex_undo_hint"))
                         }
-                        crate::duplex::DuplexKind::Execute
-                        | crate::duplex::DuplexKind::Amend
-                        | crate::duplex::DuplexKind::Enqueue
-                        | crate::duplex::DuplexKind::SwitchTask => {
-                            let mut extra = classified.tasks;
-                            let first = if !extra.is_empty() {
-                                let head = extra.remove(0);
-                                if !extra.is_empty() {
-                                    (self.emit)(json!({"op":"enqueue_tasks","tasks":extra}));
-                                }
-                                head
-                            } else if !classified.goal.is_empty() {
-                                classified.goal
-                            } else {
-                                text
-                            };
+                        ClassifiedRoute::Target {
+                            goal: first,
+                            app,
+                            launch,
+                            observe_only,
+                            extra_tasks,
+                        } => {
+                            if !extra_tasks.is_empty() {
+                                (self.emit)(json!({"op":"enqueue_tasks","tasks":extra_tasks}));
+                            }
                             self.goal = first.clone();
+                            self.observe_only = observe_only;
                             windows_prefetched = Some(existing);
                             Destination {
                                 controls: Vec::new(),
                                 edit: None,
-                                app: classified.app,
-                                launch: classified.launch,
+                                app,
+                                launch,
                                 goal: first,
                                 ask: String::new(),
                                 mode: String::new(),
@@ -2438,6 +2473,9 @@ pub async fn run_decision(
             SelectRoute::Ignored => return Ok(decision::Decision::Ignored),
             SelectRoute::Hangup => return Ok(decision::Decision::Hangup),
             SelectRoute::Reply(reply) => return Ok(decision::Decision::Reply(reply)),
+            SelectRoute::Schedule { decision, raw } => {
+                return Ok(decision::Decision::Schedule { decision, raw });
+            }
             SelectRoute::Target(t, s) => (t, s),
         };
         let mut actions = 0;
@@ -2919,5 +2957,44 @@ mod tests {
             }
         ));
         assert!(!observe_only_blocks_step(true, &Step::ClearRoi));
+    }
+
+    #[test]
+    fn classify_select_route_preserves_schedule_and_observe_only() {
+        let sched = crate::duplex::TurnDecision {
+            kind: crate::duplex::DuplexKind::Schedule,
+            schedule: Some(crate::duplex::ScheduleIntent {
+                op: "create".into(),
+                kind: "remind".into(),
+                delay_seconds: Some(600),
+                title: "Drink water".into(),
+                prompt: "Drink water".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match classify_select_route(sched, "remind me in 10 minutes".into(), None) {
+            ClassifiedRoute::Immediate(SelectRoute::Schedule { decision, raw }) => {
+                assert_eq!(raw, "remind me in 10 minutes");
+                assert_eq!(decision.schedule.unwrap().delay_seconds, Some(600));
+            }
+            _ => panic!("expected SelectRoute::Schedule"),
+        }
+
+        let coach = crate::duplex::TurnDecision {
+            kind: crate::duplex::DuplexKind::Execute,
+            observe_only: true,
+            goal: "advise only".into(),
+            ..Default::default()
+        };
+        match classify_select_route(coach, "coach me".into(), None) {
+            ClassifiedRoute::Target {
+                goal, observe_only, ..
+            } => {
+                assert_eq!(goal, "advise only");
+                assert!(observe_only);
+            }
+            _ => panic!("expected ClassifiedRoute::Target"),
+        }
     }
 }

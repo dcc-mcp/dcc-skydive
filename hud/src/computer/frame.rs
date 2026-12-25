@@ -274,25 +274,15 @@ impl Frame {
     /// Short animation-settle loop for locked ROI fast-loops (40 ms polls up
     /// to 260 ms) so slide/merge transitions settle before capturing.
     pub(super) async fn settled_fast(lease: &mut Lease, before: Option<&Self>) -> Result<Self> {
+        let _ = before;
         let started = std::time::Instant::now();
         let mut prior = Self::read(lease).await?;
         while started.elapsed() < Duration::from_millis(260) {
-            if before.is_some_and(|old| !old.same_surface(&prior))
-                && !diff_bytes_exceeds(
-                    before.expect("checked").image.as_bytes(),
-                    prior.image.as_bytes(),
-                    1024,
-                )
-            {
-                return Ok(prior);
-            }
             tokio::time::sleep(Duration::from_millis(40)).await;
             let next = Self::read(lease).await?;
-            let changed_significantly = prior.size != next.size
-                || prior.image.color() != next.image.color()
-                || diff_bytes_exceeds(prior.image.as_bytes(), next.image.as_bytes(), 1024);
+            let changed = adjacent_frame_changed(&prior, &next, 1024);
             prior = next;
-            if !changed_significantly {
+            if !changed {
                 return Ok(prior);
             }
         }
@@ -332,6 +322,12 @@ impl Frame {
 /// Exact byte-difference check with 4 KiB block skipping so `memcmp`/SIMD skips
 /// unchanged spans of 4K (33 MB) frames in sub-millisecond time while yielding
 /// the identical count boundary as byte-by-byte comparison.
+fn adjacent_frame_changed(prior: &Frame, next: &Frame, threshold: usize) -> bool {
+    prior.size != next.size
+        || prior.image.color() != next.image.color()
+        || diff_bytes_exceeds(prior.image.as_bytes(), next.image.as_bytes(), threshold)
+}
+
 fn diff_bytes_exceeds(a: &[u8], b: &[u8], limit: usize) -> bool {
     const CHUNK: usize = 4096;
     let mut diff = 0usize;
@@ -654,5 +650,35 @@ mod tests {
         assert_eq!(roi.map_point([0, 0]), [200, 150]);
         assert_eq!(roi.map_point([500, 500]), [500, 500]);
         assert_eq!(roi.map_point([999, 999]), [799, 849]);
+    }
+
+    #[test]
+    fn adjacent_frame_changed_handles_caret_jitter_and_real_motion() {
+        let make = |byte: u8| Frame {
+            id: "obs-1".into(),
+            title: "Test".into(),
+            size: [64, 64],
+            rect: [0, 0, 64, 64],
+            image: Arc::new(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                64,
+                64,
+                image::Rgba([byte, byte, byte, 255]),
+            ))),
+        };
+        let a = make(10);
+        let mut jitter_img = image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 10, 10, 255]));
+        for x in 0..8 {
+            jitter_img.put_pixel(x, 0, image::Rgba([200, 200, 200, 255]));
+        }
+        let jitter = Frame {
+            id: "obs-2".into(),
+            title: "Test".into(),
+            size: [64, 64],
+            rect: [0, 0, 64, 64],
+            image: Arc::new(DynamicImage::ImageRgba8(jitter_img)),
+        };
+        assert!(!adjacent_frame_changed(&a, &jitter, 1024));
+        let b = make(90);
+        assert!(adjacent_frame_changed(&a, &b, 1024));
     }
 }
