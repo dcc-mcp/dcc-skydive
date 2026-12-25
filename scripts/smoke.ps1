@@ -37,7 +37,7 @@ try {
     $archives=@(Get-ChildItem "$root/*.zip")
     $installers=@(Get-ChildItem "$root/*.msi")
     if ($archives.Count -ne 1 -or $installers.Count -ne 1) {throw 'Expected exactly one ZIP and MSI'}
-    if ($archives[0].BaseName -ne $installers[0].BaseName -or $archives[0].BaseName -notmatch '^dcc-buddy-voice-(\d+\.\d+\.\d+)-windows-x64$') {
+    if ($archives[0].BaseName -ne $installers[0].BaseName -or $archives[0].BaseName -notmatch '^dcc-skydive-(\d+\.\d+\.\d+)-windows-x64$') {
         throw 'Installer and ZIP version labels must agree'
     }
     $version=$Matches[1]
@@ -61,7 +61,7 @@ try {
     }
     foreach ($bin in @($installed,$portable)) {
         $audio=(Resolve-Path "$Fixtures/stop.wav").Path
-        $test=Start-Process "$bin/dcc-buddy-voice.exe" -ArgumentList @('--self-test',('"' + $audio + '"'),'stop') -WindowStyle Hidden -PassThru
+        $test=Start-Process "$bin/dcc-skydive.exe" -ArgumentList @('--self-test',('"' + $audio + '"'),'stop') -WindowStyle Hidden -PassThru
         if (!$test.WaitForExit(60000)){
             $test.Kill($true)
             $test.WaitForExit()

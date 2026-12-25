@@ -1,0 +1,87 @@
+{
+  "speech.ack.action": [
+    "On it.",
+    "Sure, starting now.",
+    "Right away.",
+    "Got it, handling that now."
+  ],
+  "speech.ack.app_action": [
+    "On it in {app}.",
+    "Sure, switching to {app} to handle that.",
+    "Got it, taking care of {app} first."
+  ],
+  "speech.ack.en_action": [
+    "On it.",
+    "Sure, right away.",
+    "Working on it."
+  ],
+  "speech.ack.en_open": [
+    "Opening {app}.",
+    "Sure, opening {app}."
+  ],
+  "speech.ack.en_question": [
+    "Let me check.",
+    "One moment, checking."
+  ],
+  "speech.ack.generic": [
+    "Sure, let me take a look.",
+    "On it.",
+    "Okay, checking on that."
+  ],
+  "speech.ack.open": [
+    "Opening {app}.",
+    "Sure, opening {app} right away.",
+    "Okay, switching to {app}."
+  ],
+  "speech.ack.question": [
+    "Let me check and tell you shortly.",
+    "Sure, I'll look that up.",
+    "Let me think for a moment."
+  ],
+  "speech.app.browser": "Browser",
+  "speech.app.calculator": "Calculator",
+  "speech.app.notepad": "Notepad",
+  "speech.app.paint": "Paint",
+  "speech.bound": [
+    "Switched to {app}. Starting now.",
+    "Inside {app} now, getting to work.",
+    "{app} is ready, starting now."
+  ],
+  "speech.consent.plan": [
+    "Ready. Confirm and I'll continue.",
+    "Plan is ready. Click confirm and I'll start."
+  ],
+  "speech.consent.request": [
+    "I need your confirmation for this step.",
+    "Please approve this step so I can continue."
+  ],
+  "speech.focus_review": [
+    "The window changed focus. Confirm and I'll pick up where I left off.",
+    "The target window changed. Review and I'll continue."
+  ],
+  "speech.greet.local": [
+    "I'm here, go ahead.",
+    "Listening, go ahead.",
+    "Hi, just tell me what you'd like to do."
+  ],
+  "speech.greet.rtc_notice": "Connected. Go ahead and speak.",
+  "speech.pill.acting": "Acting",
+  "speech.pill.acting_app": "Controlling {app}",
+  "speech.pill.connected": "Connected, go ahead",
+  "speech.pill.listening": "Listening, go ahead",
+  "speech.pill.opening": "Opening {app}…",
+  "speech.pill.searching": "Searching…",
+  "speech.pill.thinking": "Thinking…",
+  "speech.pill.understanding": "Understanding…",
+  "speech.pill.working": "Working…",
+  "speech.pill.working_app": "Working on {app}…",
+  "speech.stopped.paused": [
+    "Okay, paused for now.",
+    "Alright, pausing here."
+  ],
+  "speech.stopped.stopped": [
+    "Okay, stopped.",
+    "Alright, stopped."
+  ],
+  "speech.stopped.uncertain": "Stopped. Please double-check the step that was already sent."
+}

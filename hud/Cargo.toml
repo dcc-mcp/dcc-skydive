@@ -6,6 +6,10 @@ license = "MIT"
 publish = false
 description = "DCC Buddy desktop voice control"
 
+[[bin]]
+name = "dcc-skydive"
+path = "src/main.rs"
+
 [dependencies]
 dcc-skydive = { path = ".." }
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +37,7 @@ winresource = "0.1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",

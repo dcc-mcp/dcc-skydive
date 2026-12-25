@@ -46,6 +46,7 @@ fn send_frame(emit: &Emit, id: u64, pcm: &[f32]) {
 }
 
 fn diagnostic(event: &str) -> Result<()> {
+    crate::diag::record("rtc.state", json!({"state": event}));
     match event {
         "track" => timing::mark("rtc_remote_track"),
         "output" => timing::mark("rtc_decoded_output"),
@@ -62,12 +63,12 @@ fn diagnostic(event: &str) -> Result<()> {
         "cancel_sent" => timing::mark("rtc_cancel_sent"),
         "cancel_unsent" => timing::mark("rtc_cancel_unsent"),
         "renderer_blocked" => timing::mark("rtc_playback_blocked"),
-        "invalid_answer" => bail!("Desktop WebRTC 无法应用通话应答，请核对 CueMesh 与 Codex 版本"),
-        "unsupported" => bail!("内置 WebView 不支持此 WebRTC 通话。可在设置切换 Rust 通话引擎"),
-        "disconnected" => bail!("Desktop WebRTC 音频连接已断开，可切回本机识别"),
-        "backlog" => bail!("通话发送队列积压，已停止，避免发出不完整指令"),
-        "autoplay" => bail!("系统未允许通话音频播放，请点击语音按钮重试"),
-        "provider_error" => bail!("Codex 返回了通话错误，已断开。请核对原会话"),
+        "invalid_answer" => bail!("{}", tr!("voice.desktop.invalid_answer")),
+        "unsupported" => bail!("{}", tr!("voice.desktop.unsupported")),
+        "disconnected" => bail!("{}", tr!("voice.desktop.disconnected")),
+        "backlog" => bail!("{}", tr!("voice.desktop.backlog")),
+        "autoplay" => bail!("{}", tr!("voice.desktop.autoplay")),
+        "provider_error" => bail!("{}", tr!("voice.desktop.provider_error")),
         _ => (),
     }
     Ok(())
@@ -96,8 +97,8 @@ impl Dial {
         let local_offer = async {
             let offer = timeout(Duration::from_secs(10), events.recv())
                 .await
-                .context("等待 Desktop WebRTC 初始化超时")?
-                .context("通话窗口已关闭")?;
+                .context(tr!("voice.desktop.init_timeout"))?
+                .context(tr!("voice.desktop.window_closed"))?;
             diagnostic(&offer.state)?;
             let sdp = offer
                 .sdp
@@ -108,7 +109,7 @@ impl Dial {
                         && s.contains("m=application")
                         && !s.contains("m=video")
                 })
-                .context("缺少 Desktop 音频或事件通道")?;
+                .context(tr!("voice.desktop.channel_missing"))?;
             timing::mark("desktop_offer");
             Ok::<_, anyhow::Error>(sdp)
         };
@@ -135,15 +136,21 @@ impl Dial {
                 }
             })
             .await?;
-        let call = checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
-        let media=async{
-            self.agent.verify_answer(&answer,&session,&target,call)?;
-            if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
-            let mut muted=matches!(*mode.borrow(),Mode::Mute);
-            let deadline=tokio::time::sleep(Duration::from_secs(28));
+        let call = checked_id(
+            answer["callId"]
+                .as_str()
+                .context(tr!("voice.call.call_id_missing"))?,
+        )?;
+        let media = async {
+            self.agent.verify_answer(&answer, &session, &target, call)?;
+            if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
+                return Ok(());
+            }
+            let mut muted = matches!(*mode.borrow(), Mode::Mute);
+            let deadline = tokio::time::sleep(Duration::from_secs(28));
             tokio::pin!(deadline);
-            loop{
-                tokio::select!{
+            loop {
+                tokio::select! {
                     biased;
                     change=mode.changed()=>{
                         if change.is_err(){return Ok(())}
@@ -152,9 +159,9 @@ impl Dial {
                             Mode::Mute=>muted=true,Mode::Listen=>muted=false,_=>()
                         }
                     }
-                    _=&mut deadline=>bail!("Codex 已应答，Desktop WebRTC 媒体或事件通道未连通。请检查网络，或使用本机转写"),
+                    _=&mut deadline=>bail!("{}",tr!("voice.desktop.connect_timeout")),
                     event=self.events.recv()=>{
-                        let event=event.context("通话窗口已关闭")?;
+                        let event=event.context(tr!("voice.desktop.window_closed"))?;
                         diagnostic(&event.state)?;
                         if event.state=="connected"{break}
                     }
@@ -165,17 +172,25 @@ impl Dial {
             while let Ok(event) = self.events.try_recv() {
                 diagnostic(&event.state)?;
             }
-            ensure!(!self.events.is_closed(),"通话窗口已关闭");
-            if mode.has_changed().is_err() || matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
+            ensure!(
+                !self.events.is_closed(),
+                "{}",
+                tr!("voice.desktop.window_closed")
+            );
+            if mode.has_changed().is_err() || matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
+                return Ok(());
+            }
             emit(json!({"op":"rtc_admit","id":self.id}));
             timing::mark("desktop_connected");
-            self.stream(&client,call,&session,muted,mode,emit).await
-        }.await;
+            self.stream(&client, call, &session, muted, mode, emit)
+                .await
+        }
+        .await;
         // Teardown the local media sinks before waiting on a network receipt.
         emit(json!({"op":"rtc_close","id":self.id}));
         let hung = live_call::finish(&client, call, emit, mode).await;
         emit(
-            json!({"op":"backend","message":if hung.is_ok(){"通话已结束，会话保留"}else{"未收到挂断回执，请在原会话核对"}}),
+            json!({"op":"backend","message":if hung.is_ok(){tr!("voice.call.ended")}else{tr!("voice.call.hangup_unconfirmed")}}),
         );
         media
     }
@@ -189,12 +204,20 @@ impl Dial {
         emit: &Emit,
     ) -> Result<()> {
         let sample = if let Some(path) = &self.sample {
-            ensure!(std::fs::metadata(path)?.len() < 2_000_000, "测试录音过大");
-            let wav = sherpa_onnx::Wave::read(path.to_str().context("测试路径无效")?)
-                .context("测试录音不可用")?;
+            ensure!(
+                std::fs::metadata(path)?.len() < 2_000_000,
+                "{}",
+                tr!("voice.desktop.fixture_too_large")
+            );
+            let wav = sherpa_onnx::Wave::read(
+                path.to_str()
+                    .context(tr!("voice.desktop.fixture_path_invalid"))?,
+            )
+            .context(tr!("voice.desktop.fixture_unavailable"))?;
             ensure!(
                 wav.sample_rate() == RATE as i32 && wav.samples().len() < RATE as usize * 16,
-                "请用短于 16 秒的 48 kHz 合成录音"
+                "{}",
+                tr!("voice.desktop.fixture_format")
             );
             let mut frames = vec![0.; RATE as usize / 2];
             frames.extend_from_slice(wav.samples());
@@ -248,6 +271,17 @@ impl Dial {
         let mut mic_started = false;
         let mut output = false;
         let mut transcribed = false;
+        // Hold live microphone transmission silent briefly right after connect so
+        // the local connected chime and room decay never enter Realtime VAD as Turn 1.
+        // Synthetic test fixtures keep zero blanking so benchmark timing is unchanged.
+        const CHIME_BLANK_FRAMES: usize = 24; // 480 ms @ 20 ms/frame
+        let silence = [0f32; FRAME];
+        let mut health_at = Instant::now();
+        let mut health_frames = 0u64;
+        let mut health_rms_sum = 0.0f64;
+        let mut health_peak = 0.0f32;
+        let mut health_clipped = 0u64;
+        let mut health_silent = 0u64;
         emit(json!({"op":"mute","muted":muted}));
         emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
         loop {
@@ -267,7 +301,7 @@ impl Dial {
                         Mode::Quiet|Mode::Interrupt=>{
                             if action==Mode::Interrupt { captions.reset(); }
                             emit(json!({"op":"rtc_quiet","id":self.id,"interrupt":action==Mode::Interrupt}));
-                            emit(json!({"op":"quiet","message":if action==Mode::Quiet{"已停止播放"}else{"已停播，正在取消任务"}}));
+                            emit(json!({"op":"quiet","message":if action==Mode::Quiet{tr!("voice.desktop.quiet_only")}else{tr!("voice.desktop.quiet_and_cancel")}}));
                             if action==Mode::Interrupt{
                                 let (c,id,notify)=(client.clone(),call.to_owned(),emit.clone());
                                 tokio::spawn(async move{live_call::interrupt(&c,&id,&notify).await;});
@@ -278,19 +312,19 @@ impl Dial {
                 },
                 completed=&mut events=>return completed,
                 event=self.events.recv()=>{
-                    let event=event.context("Desktop 音频通道已关闭")?;
+                    let event=event.context(tr!("voice.desktop.audio_channel_closed"))?;
                     diagnostic(&event.state)?;
                     output|=event.state=="output";
                     transcribed|=event.state=="transcribed";
                 }
                 pcm=async{
                     if let Some(m)=&mut mic{
-                        let pcm=timeout(Duration::from_secs(3),m.frames.recv()).await.context("设备未提供音频")?.context("麦克风已断开")?;
-                        ensure!(!m.failed.load(Ordering::Acquire),"输入设备中断，已停止发送");
+                        let pcm=timeout(Duration::from_secs(3),m.frames.recv()).await.context(tr!("voice.desktop.no_audio"))?.context(tr!("voice.call.mic_disconnected"))?;
+                        ensure!(!m.failed.load(Ordering::Acquire),"{}",tr!("voice.desktop.input_interrupted"));
                         Ok::<_,anyhow::Error>(Some(pcm))
                     }else{
                         clock.tick().await;
-                        let samples=sample.as_ref().context("测试音频不可用")?;
+                        let samples=sample.as_ref().context(tr!("voice.desktop.fixture_audio_missing"))?;
                         if index == 0 {timing::mark("rtc_sample_begin")}
                         if Some(index)==last_voiced {timing::mark("rtc_last_voiced_frame")}
                         if index == samples.len() {timing::mark("rtc_sample_end")}
@@ -306,9 +340,9 @@ impl Dial {
                     }
                 }=>{
                     let Some(frame)=pcm? else{
-                        let text=if transcribed||heard.load(Ordering::Acquire){"收到转写"}else{"未收到转写"};
-                        let sound=if output{"收到有效播放音频"}else{"未检测到播放音量"};
-                        emit(json!({"op":"backend","message":format!("合成测试 · {text} · {sound}")}));
+                        let text=if transcribed||heard.load(Ordering::Acquire){tr!("voice.desktop.fixture_transcript")}else{tr!("voice.desktop.fixture_no_transcript")};
+                        let sound=if output{tr!("voice.desktop.fixture_sound")}else{tr!("voice.desktop.fixture_no_sound")};
+                        emit(json!({"op":"backend","message":tr!("voice.desktop.fixture_summary", transcript = text, sound = sound)}));
                         break
                     };
                     index+=FRAME;
@@ -317,9 +351,43 @@ impl Dial {
                         mic_started=true
                     }
                     if !muted{
-                        if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":rms(&frame)}));level=Instant::now()}
-                        send_frame(emit,self.id,&frame);
-                        captions.feed(&frame);
+                        let live_frame_idx = index / FRAME;
+                        let blanking = sample.is_none() && live_frame_idx <= CHIME_BLANK_FRAMES;
+                        let frame_rms = rms(&frame);
+                        let frame_peak = frame.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+                        health_frames += 1;
+                        health_rms_sum += f64::from(frame_rms);
+                        health_peak = health_peak.max(frame_peak);
+                        if frame_peak >= 0.99 {
+                            health_clipped += 1;
+                        }
+                        if frame_rms < 0.0015 {
+                            health_silent += 1;
+                        }
+                        if health_at.elapsed() >= Duration::from_secs(5) && health_frames > 0 {
+                            crate::diag::record("audio.health", json!({
+                                "frames": health_frames,
+                                "rms_avg": (health_rms_sum / health_frames as f64 * 10000.0).round() / 10000.0,
+                                "peak": (f64::from(health_peak) * 10000.0).round() / 10000.0,
+                                "clipped_frames": health_clipped,
+                                "silent_frames": health_silent,
+                                "downmix": mic.as_ref().map(|m| m.downmix_mode().as_str()).unwrap_or("fixture"),
+                                "device": mic.as_ref().map(|m| m.info.name.as_str()).unwrap_or("fixture"),
+                            }));
+                            health_at = Instant::now();
+                            health_frames = 0;
+                            health_rms_sum = 0.0;
+                            health_peak = 0.0;
+                            health_clipped = 0;
+                            health_silent = 0;
+                        }
+                        if blanking {
+                            send_frame(emit, self.id, &silence);
+                        } else {
+                            if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":frame_rms}));level=Instant::now()}
+                            send_frame(emit,self.id,&frame);
+                            captions.feed(&frame);
+                        }
                     }
                 }
             }

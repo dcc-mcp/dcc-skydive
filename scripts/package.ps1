@@ -12,13 +12,13 @@ $clientVersion = ($manifest | Select-String '^version = "(\d+\.\d+\.\d+)"$').Mat
 if (!$Version) { $Version = $clientVersion }
 if ($Version -ne $clientVersion) { throw 'Requested version differs from the voice client' }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected an MSI version' }
-$base = "dcc-buddy-voice-$Version-windows-x64"
+$base = "dcc-skydive-$Version-windows-x64"
 $root = (New-Item -ItemType Directory -Force $Output).FullName
 $vendor = (Resolve-Path $Directory).Path
 $files = (New-Item -ItemType Directory -Path (Join-Path $root ([Guid]::NewGuid().ToString('N')))).FullName
 try {
     foreach ($sub in @('model','cua','notices')) { New-Item -ItemType Directory (Join-Path $files $sub) | Out-Null }
-    Copy-Item -LiteralPath "$Bin/dcc-buddy-voice.exe","$Bin/dcc-buddy-powerpoint.exe","$Bin/dcc-buddy-cli.exe" -Destination $files
+    Copy-Item -LiteralPath "$Bin/dcc-skydive.exe","$Bin/dcc-buddy-powerpoint.exe","$Bin/dcc-buddy-cli.exe" -Destination $files
     Copy-Item -LiteralPath "$Bin/onnxruntime.dll","$Bin/onnxruntime_providers_shared.dll","$Bin/sherpa-onnx-c-api.dll" -Destination $files
     if (!$CueMesh) { $CueMesh = "$vendor/tools/cuemesh.exe" }
     if (!$env:DCC_BUDDY_CUEMESH_SHA256 -or (Get-FileHash -LiteralPath $CueMesh).Hash -ne $env:DCC_BUDDY_CUEMESH_SHA256) {

@@ -1,0 +1,87 @@
+{
+  "speech.ack.action": [
+    "好，这就帮你弄。",
+    "没问题，马上开始。",
+    "行，这就安排。",
+    "好的，马上处理。"
+  ],
+  "speech.ack.app_action": [
+    "好，马上在 {app} 里处理。",
+    "行，这就去 {app} 里弄。",
+    "没问题，先帮你处理 {app}。"
+  ],
+  "speech.ack.en_action": [
+    "On it.",
+    "Sure, right away.",
+    "Working on it."
+  ],
+  "speech.ack.en_open": [
+    "Opening {app}.",
+    "Sure, opening {app}."
+  ],
+  "speech.ack.en_question": [
+    "Let me check.",
+    "One moment, checking."
+  ],
+  "speech.ack.generic": [
+    "好，我来看看。",
+    "嗯，马上处理。",
+    "行，这就帮你看。"
+  ],
+  "speech.ack.open": [
+    "好，这就打开 {app}。",
+    "行，马上帮你开 {app}。",
+    "好的，这就切到 {app}。"
+  ],
+  "speech.ack.question": [
+    "我看看，马上告诉你。",
+    "好，我来查一下。",
+    "嗯，我想一下。"
+  ],
+  "speech.app.browser": "浏览器",
+  "speech.app.calculator": "计算器",
+  "speech.app.notepad": "记事本",
+  "speech.app.paint": "画图",
+  "speech.bound": [
+    "切到 {app} 了，开始动手。",
+    "已经进到 {app}，这就操作。",
+    "{app} 准备好了，马上开始。"
+  ],
+  "speech.consent.plan": [
+    "准备好了，确认一下我就继续。",
+    "计划好了，你点下确认我就动手。"
+  ],
+  "speech.consent.request": [
+    "这一步需要你确认一下。",
+    "需要你授权一下，点确认我就继续。"
+  ],
+  "speech.focus_review": [
+    "窗口切走了，点下确认我就接着做。",
+    "目标窗口变了，你核对一下我就继续。"
+  ],
+  "speech.greet.local": [
+    "我在，直接说就行。",
+    "在听呢，请说。",
+    "你好，想做什么直接告诉我。"
+  ],
+  "speech.greet.rtc_notice": "已接通，直接说就行。",
+  "speech.pill.acting": "正在操控",
+  "speech.pill.acting_app": "操控 {app} 中",
+  "speech.pill.connected": "已接通，请说",
+  "speech.pill.listening": "在听呢，请说",
+  "speech.pill.opening": "正在打开 {app}…",
+  "speech.pill.searching": "正在查找…",
+  "speech.pill.thinking": "思考中…",
+  "speech.pill.understanding": "正在理解…",
+  "speech.pill.working": "正在处理…",
+  "speech.pill.working_app": "正在处理 {app}…",
+  "speech.stopped.paused": [
+    "好，先暂停一下。",
+    "行，先停在这。"
+  ],
+  "speech.stopped.stopped": [
+    "好，停下来了。",
+    "行，已经停了。"
+  ],
+  "speech.stopped.uncertain": "已经停下了，刚才那一步建议你核对一下。"
+}

@@ -29,28 +29,73 @@ pub struct Conversation {
     pub computer: bool,
     contract: Arc<Mutex<Option<(String, crate::host::Choice)>>>,
     session: Arc<Mutex<Option<BoundSession>>>,
+    router_session: Arc<Mutex<Option<BoundSession>>>,
+    visual_session: Arc<Mutex<Option<BoundSession>>>,
     fresh: bool,
 }
 struct BoundSession {
     id: String,
     account: String,
     client: Client,
+    computer_profile: bool,
+    verified_at: Instant,
+    dirty: bool,
+}
+
+const CHIME_BLANK_FRAMES: usize = 24;
+const HANDSHAKE_TTL: Duration = Duration::from_secs(60);
+
+fn explicit_cuemesh_env() -> bool {
+    [
+        "CUEMESH_API_URL",
+        "CUEMESH_TOKEN",
+        "DCC_BUDDY_SESSION",
+        "CUEMESH_DIR",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+}
+
+fn should_skip_warm_session(
+    choice: &crate::host::Choice,
+    computer: bool,
+    desktop: bool,
+    explicit_env: bool,
+) -> bool {
+    !computer && choice.agent == "codex" && !desktop && !explicit_env
+}
+
+fn chime_blank_frames(sounds_enabled: bool, output_muted: bool) -> usize {
+    if sounds_enabled && !output_muted {
+        CHIME_BLANK_FRAMES
+    } else {
+        0
+    }
 }
 
 pub(crate) fn one_instance(data: &Value, pid: u32) -> Result<Value> {
     let targets: Vec<_> = data["instances"]
         .as_array()
-        .context("缺少 DCC 注册信息")?
+        .context(tr!("voice.call.dcc_registry_missing"))?
         .iter()
         .filter(|i| i["host_pid"] == pid && i["instance_type"] == "gui")
         .collect();
     ensure!(
         pid > 0 && targets.len() == 1,
-        "未找到唯一注册的 DCC 实例，请检查 DCC MCP 连接"
+        "{}",
+        tr!("voice.call.dcc_instance_missing")
     );
     let target = targets[0];
-    let app = checked_id(target["app"].as_str().context("缺少应用名称")?)?;
-    let id = checked_id(target["id"].as_str().context("缺少实例编号")?)?;
+    let app = checked_id(
+        target["app"]
+            .as_str()
+            .context(tr!("voice.call.dcc_target_app_missing"))?,
+    )?;
+    let id = checked_id(
+        target["id"]
+            .as_str()
+            .context(tr!("voice.call.dcc_target_id_missing"))?,
+    )?;
     Ok(json!({"app":app,"instanceId":id,"pid":pid}))
 }
 
@@ -62,16 +107,21 @@ fn validate_answer(
 ) -> Result<String> {
     ensure!(
         answer["sessionId"] == session && answer.get("dccTarget") == target.as_ref(),
-        "CueMesh 返回了错误的会话或 DCC 实例"
+        "{}",
+        tr!("voice.call.answer_mismatch")
     );
     ensure!(
         answer["eventsUrl"] == format!("/api/v1/live/sessions/{call}/events"),
-        "无效的通话事件路径"
+        "{}",
+        tr!("voice.call.events_path_invalid")
     );
-    let sdp = answer["sdp"].as_str().context("未收到 WebRTC 应答")?;
+    let sdp = answer["sdp"]
+        .as_str()
+        .context(tr!("voice.call.answer_missing"))?;
     ensure!(
         sdp.starts_with("v=0") && sdp.contains("m=audio"),
-        "无效的 WebRTC 应答"
+        "{}",
+        tr!("voice.call.answer_invalid")
     );
     Ok(sdp.to_owned())
 }
@@ -131,32 +181,240 @@ impl Conversation {
     pub fn new_chat(&mut self) {
         self.contract = Arc::default();
         self.session = Arc::default();
+        self.router_session = Arc::default();
+        self.visual_session = Arc::default();
         self.audio_session = Default::default();
         self.fresh = true;
     }
     pub fn choose(&mut self, choice: crate::host::Choice) {
+        let agent_changed = self.choice.agent != choice.agent;
         if self.choice != choice {
             self.contract = Arc::default();
-            self.audio_session = Default::default()
-        }
-        if self.choice.agent != choice.agent {
-            self.session = Arc::default();
+            // Keep the active CueMesh session alive when only switching model /
+            // effort / tier within the same runtime so conversation memory is
+            // preserved and the next turn incurs zero session-creation stall.
+            if agent_changed {
+                self.session = Arc::default();
+                self.router_session = Arc::default();
+                self.visual_session = Arc::default();
+                self.audio_session = Default::default();
+            }
         }
         self.choice = choice;
+    }
+
+    /// Pre-warm the CueMesh daemon connection and runtime session asynchronously
+    /// (on partial speech or right after changing settings) so handoff latency
+    /// is hidden before the user finishes speaking.
+    pub fn warm_in_background(&self) {
+        if crate::host::local_only() || crate::helium::selected(&self.choice) {
+            return;
+        }
+        // Standalone Codex without explicit service overrides may later dial a
+        // Computer Use call that requires the dedicated native planner profile.
+        // Avoid pre-binding the ordinary service here when `computer` is unset.
+        if should_skip_warm_session(
+            &self.choice,
+            self.computer,
+            self.host.desktop.is_some(),
+            explicit_cuemesh_env(),
+        ) {
+            return;
+        }
+        let clone = self.clone();
+        tokio::spawn(async move {
+            let silent: Emit = Arc::new(|_| {});
+            let _ = tokio::join!(
+                clone.attach(None, &silent),
+                clone.attach_router(&silent),
+                clone.attach_visual(&silent),
+            );
+        });
+    }
+
+    /// Forget a fenced router session so the next classification opens a new one.
+    pub async fn drop_router_session(&self) {
+        *self.router_session.lock().await = None;
+    }
+
+    /// Reuse a clean pre-warmed visual session without cold-start latency; only
+    /// drop it when a previous visual task already consumed it.
+    pub async fn prepare_fresh_visual_session(&self) {
+        let mut slot = self.visual_session.lock().await;
+        match slot.as_mut() {
+            Some(active) if !active.dirty => active.dirty = true,
+            _ => *slot = None,
+        }
+    }
+
+    /// Replace a consumed visual session in the background so the next task
+    /// begins on an already-warm, clean context.
+    pub fn recycle_visual_session_in_background(&self) {
+        if crate::host::local_only()
+            || crate::helium::selected(&self.choice)
+            || !self.computer
+            || self.host.desktop.is_some()
+            || std::env::var_os("DCC_BUDDY_SESSION").is_some()
+        {
+            return;
+        }
+        let clone = self.clone();
+        tokio::spawn(async move {
+            let should_recycle = {
+                let mut slot = clone.visual_session.lock().await;
+                if slot.as_ref().is_some_and(|s| s.dirty) {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_recycle {
+                let silent: Emit = Arc::new(|_| {});
+                let _ = clone.attach_visual(&silent).await;
+            }
+        });
+    }
+
+    /// Dedicated CueMesh session for visual Computer Use steps so image turns
+    /// never bloat the live-call session, drift its JSON setup contract, or
+    /// collide with voice turns via HTTP 409.
+    pub async fn attach_visual(&self, emit: &Emit) -> Result<(Client, String)> {
+        if self.host.desktop.is_some()
+            || std::env::var_os("DCC_BUDDY_SESSION").is_some()
+            || crate::helium::selected(&self.choice)
+        {
+            let (client, id, _) = self.attach(None, emit).await?;
+            return Ok((client, id));
+        }
+        let want_computer = self.computer;
+        let mut slot = self.visual_session.lock().await;
+        let reusable = slot
+            .as_ref()
+            .is_some_and(|active| !want_computer || active.computer_profile);
+        if reusable
+            && let Some(active) = slot.as_ref()
+            && active.verified_at.elapsed() < HANDSHAKE_TTL
+        {
+            return Ok((active.client.clone(), active.id.clone()));
+        }
+        let client = if reusable {
+            slot.as_ref()
+                .expect("reusable visual session")
+                .client
+                .clone()
+        } else {
+            self.host
+                .start_conversation(&self.choice, want_computer)
+                .await?
+        };
+        let identity = client.handshake().await?;
+        let account = format!(
+            "{}:{}",
+            identity.account.account_id, identity.account.subject_id
+        );
+        if let Some(active) = slot.as_mut().filter(|_| reusable) {
+            ensure!(
+                active.account == account,
+                "{}",
+                tr!("voice.call.account_changed")
+            );
+            active.verified_at = Instant::now();
+            return Ok((client, active.id.clone()));
+        }
+        let agent = self.choice.agent.clone();
+        crate::host::wait_for_agent(&client, &agent, emit).await?;
+        let session = client.open_session(None, &agent).await?;
+        ensure!(
+            session.agent_id.is_empty() || session.agent_id == agent,
+            "{}",
+            tr!("voice.call.session_wrong_agent")
+        );
+        checked_id(&session.id)?;
+        *slot = Some(BoundSession {
+            id: session.id.clone(),
+            account,
+            client: client.clone(),
+            computer_profile: want_computer,
+            verified_at: Instant::now(),
+            dirty: false,
+        });
+        Ok((client, session.id))
+    }
+
+    /// Dedicated lightweight session for full-duplex semantic turn routing so
+    /// mid-execution speech classification never blocks behind an active VLM turn.
+    pub async fn attach_router(&self, emit: &Emit) -> Result<(Client, String)> {
+        if crate::helium::selected(&self.choice) {
+            let (client, id, _) = self.attach(None, emit).await?;
+            return Ok((client, id));
+        }
+        let mut slot = self.router_session.lock().await;
+        if let Some(active) = slot.as_ref()
+            && active.verified_at.elapsed() < HANDSHAKE_TTL
+        {
+            return Ok((active.client.clone(), active.id.clone()));
+        }
+        let client = match slot.as_ref() {
+            Some(active) => active.client.clone(),
+            None => {
+                self.host
+                    .start_conversation(&self.choice, self.computer)
+                    .await?
+            }
+        };
+        let identity = client.handshake().await?;
+        let account = format!(
+            "{}:{}",
+            identity.account.account_id, identity.account.subject_id
+        );
+        if let Some(active) = slot.as_mut() {
+            ensure!(
+                active.account == account,
+                "{}",
+                tr!("voice.call.account_changed")
+            );
+            active.verified_at = Instant::now();
+            return Ok((client, active.id.clone()));
+        }
+        let agent = self.choice.agent.clone();
+        crate::host::wait_for_agent(&client, &agent, emit).await?;
+        let session = client.open_session(None, &agent).await?;
+        ensure!(
+            session.agent_id.is_empty() || session.agent_id == agent,
+            "{}",
+            tr!("voice.call.router_wrong_agent")
+        );
+        checked_id(&session.id)?;
+        *slot = Some(BoundSession {
+            id: session.id.clone(),
+            account,
+            client: client.clone(),
+            computer_profile: self.computer,
+            verified_at: Instant::now(),
+            dirty: false,
+        });
+        Ok((client, session.id))
     }
     pub async fn attach(
         &self,
         pid: Option<u32>,
         emit: &Emit,
     ) -> Result<(Client, String, Option<Value>)> {
+        let want_computer = self.computer && pid.is_none();
         let mut slot = self.session.lock().await;
-        let client = match slot.as_ref() {
-            Some(active) => active.client.clone(),
-            None => {
-                self.host
-                    .start_conversation(&self.choice, self.computer && pid.is_none())
-                    .await?
-            }
+        let reusable = slot
+            .as_ref()
+            .is_some_and(|active| !want_computer || active.computer_profile);
+        let client = if reusable {
+            slot.as_ref()
+                .expect("reusable bound session")
+                .client
+                .clone()
+        } else {
+            self.host
+                .start_conversation(&self.choice, want_computer)
+                .await?
         };
         let identity = client.handshake().await?;
         if crate::helium::selected(&self.choice) {
@@ -166,8 +424,12 @@ impl Conversation {
             "{}:{}",
             identity.account.account_id, identity.account.subject_id
         );
-        let id = if let Some(active) = slot.as_ref() {
-            ensure!(active.account == account, "账号已改变，请重启应用");
+        let id = if let Some(active) = slot.as_ref().filter(|_| reusable) {
+            ensure!(
+                active.account == account,
+                "{}",
+                tr!("voice.call.account_changed")
+            );
             active.id.clone()
         } else {
             let agent = self.choice.agent.clone();
@@ -190,25 +452,31 @@ impl Conversation {
             let session = client.open_session(requested.as_deref(), &agent).await?;
             ensure!(
                 session.agent_id.is_empty() || session.agent_id == agent,
-                "会话属于其他运行器，操作已停止"
+                "{}",
+                tr!("voice.call.session_wrong_agent")
             );
             checked_id(&session.id)?;
             ensure!(
                 requested.is_none_or(|s| s == session.id),
-                "返回的会话不匹配"
+                "{}",
+                tr!("voice.call.session_mismatch")
             );
             *slot = Some(BoundSession {
                 id: session.id.clone(),
                 account,
                 client: client.clone(),
+                computer_profile: want_computer,
+                verified_at: Instant::now(),
+                dirty: false,
             });
             session.id
         };
         if crate::helium::selected(&self.choice) {
             crate::helium::configure(&client, &id, &self.choice).await?;
-            emit(
-                json!({"op":"status","message":format!("Antigravity 已确认 Gemini Helium · {}",self.choice.effort)}),
-            );
+            emit(json!({
+                "op": "status",
+                "message": tr!("voice.call.helium_confirmed", effort = self.choice.effort)
+            }));
         }
         emit(json!({"op":"session","id":id}));
         let target = if let Some(pid) = pid {
@@ -239,7 +507,8 @@ impl Conversation {
                 ctx["app"] == t["app"]
                     && ctx["attrs"]["gateway_session"] == id
                     && ctx["attrs"]["pid"] == t["pid"],
-                "DCC 实例已更换，已阻止提交"
+                "{}",
+                tr!("voice.call.dcc_changed")
             );
             Some(ctx)
         } else {
@@ -254,9 +523,13 @@ impl Conversation {
         let id = checked_id(
             run["id"]
                 .as_str()
-                .context("未获得任务回执，请在原会话确认")?,
+                .context(tr!("voice.call.run_receipt_missing"))?,
         )?;
-        ensure!(run["session_id"] == session, "新任务的会话不匹配");
+        ensure!(
+            run["session_id"] == session,
+            "{}",
+            tr!("voice.call.run_session_mismatch")
+        );
         emit(json!({"op":"status","message":format!("CueMesh · {id}")}));
         let began = Instant::now();
         let mut consecutive_errors = 0u32;
@@ -266,7 +539,10 @@ impl Conversation {
                 biased;
                 _=mode.changed()=>{
                     let reply=client.cancel_run(id).await?;
-                    emit(json!({"op":"backend","message":format!("已请求取消 {id} · {}",reply["status"].as_str().unwrap_or("等待确认"))}));
+                    let status = reply["status"]
+                        .as_str()
+                        .map_or_else(|| tr!("voice.call.cancel_pending"), str::to_owned);
+                    emit(json!({"op":"backend","message":tr!("voice.call.cancel_requested", id = id, status = status)}));
                     return Ok(())
                 }
                 outcome=async {
@@ -289,16 +565,19 @@ impl Conversation {
                         }
                         Err(err) => return Err(err.into()),
                     };
-                    ensure!(state["id"]==id && state["session_id"]==session,"任务身份不一致，已停止接收");
+                    ensure!(state["id"]==id && state["session_id"]==session,"{}",tr!("voice.call.run_identity_mismatch"));
                     match state["status"].as_str(){
                         Some("completed")=>{
-                            emit(json!({"op":"assistant","message":state["output"].as_str().unwrap_or("任务已结束，未返回正文")}));
+                            let msg = state["output"]
+                                .as_str()
+                                .map_or_else(|| tr!("voice.call.run_empty_output"), str::to_owned);
+                            emit(json!({"op":"assistant","message":msg}));
                             return Ok(())
                         }
                         Some("running"|"queued"|"pending")=>(),
-                        _=>bail!("请在原会话查看任务 {id} · {}",state["status"]),
+                        _=>bail!("{}",tr!("voice.call.run_other_status", id = id, status = state["status"])),
                     }
-                    ensure!(began.elapsed()<Duration::from_secs(900),"等待结束，请在原会话核对仍在运行的任务 {id}");
+                    ensure!(began.elapsed()<Duration::from_secs(900),"{}",tr!("voice.call.run_timeout", id = id));
                 }
             }
         }
@@ -319,13 +598,14 @@ impl Conversation {
                 .as_ref()
                 .is_some_and(|(id, choice)| id == session && choice == &self.choice)
             {
-                emit(json!({"op":"status","message":"正在连接当前会话的电脑操作助手…"}));
+                emit(json!({"op":"status","message":tr!("voice.call.computer_connecting")}));
                 let answer =
                     crate::decision::ask(self, crate::computer::CALL_SETUP, None, mode, emit)
                         .await?;
                 ensure!(
                     crate::computer::acknowledged(&answer),
-                    "智能体未确认只负责规划，未接入通话或执行"
+                    "{}",
+                    tr!("voice.call.agent_read_only_missing")
                 );
                 *contract = Some((session.to_owned(), self.choice.clone()));
                 crate::timing::mark("voice_planner_ready");
@@ -348,11 +628,12 @@ impl Conversation {
     ) -> Result<Value> {
         ensure!(
             !self.computer || body.get("dccTarget").is_none(),
-            "视觉通话仅允许一个执行入口"
+            "{}",
+            tr!("voice.call.single_executor")
         );
         let session = body["sessionId"]
             .as_str()
-            .context("缺少通话会话")?
+            .context(tr!("voice.call.session_id_missing"))?
             .to_owned();
         let agent = self.clone();
         let sid = session.clone();
@@ -380,7 +661,7 @@ impl Conversation {
                     .filter(|id| checked_id(id).is_ok())
                 && client.end_call(id, false).await.is_err()
             {
-                emit(json!({"op":"backend","message":"未能确认取消拨号，请核对原会话"}));
+                emit(json!({"op":"backend","message":tr!("voice.call.cancel_unconfirmed")}));
             }
             return Err(e);
         }
@@ -399,7 +680,11 @@ impl Conversation {
             "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-buddy"});
         if self.computer {
             body["context"] = json!(
-                "DCC Buddy Computer Use. The local client alone controls the authorized window. Acknowledge speech briefly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
+                "DCC Buddy Computer Use. Primary spoken languages: Simplified Chinese (zh-CN) and English (en-US). Always transcribe and respond in Simplified Chinese or English matching the user's speech; never switch to unrelated scripts (such as Devanagari, Nepali, or Hindi) on room noise, chimes, or unclear audio—if unclear, briefly ask in Simplified Chinese to repeat. The local client alone controls the authorized window. When the user speaks, acknowledge briefly and warmly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
+            );
+        } else {
+            body["context"] = json!(
+                "DCC Buddy Voice. Primary spoken languages: Simplified Chinese (zh-CN) and English (en-US). Always transcribe and reply in Simplified Chinese or English matching the user's speech; if background noise or unclear audio is heard, briefly ask in Simplified Chinese to repeat instead of switching to another language."
             );
         }
         if let Some(tag) = target {
@@ -425,12 +710,14 @@ impl Conversation {
         let sdp = validate_answer(answer, session, target, call)?;
         ensure!(
             answer["provider"] == "codex" && answer["agentId"] == self.choice.agent,
-            "实时语音服务或运行器不匹配，未接入麦克风"
+            "{}",
+            tr!("voice.call.provider_mismatch")
         );
         if !self.choice.model.is_empty() {
             ensure!(
                 answer["model"] == self.choice.model,
-                "通话与所选决策模型不匹配"
+                "{}",
+                tr!("voice.call.model_mismatch")
             )
         }
         Ok(sdp)
@@ -449,7 +736,7 @@ impl Conversation {
             let body=self.offer(&session,sdp,&target,false);
             if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
             let answer=self.negotiate(&client,body,&mut mode,emit, |_| {}).await?;
-            let call=checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
+            let call=checked_id(answer["callId"].as_str().context(tr!("voice.call.call_id_missing"))?)?;
             let media=async{
                 let sdp=self.verify_answer(&answer,&session,&target,call)?;
                 let mut muted=false;
@@ -476,6 +763,15 @@ impl Conversation {
                 let mut capture=Capture::open(&device)?;
                 let mut speaker=Some(Speaker::open(output_muted.clone())?);
                 let mut mic_started=false;
+                let mut live_frames=0usize;
+                let sounds_enabled = crate::preferences::Preferences::load(
+                    self.host.desktop.as_deref(),
+                    crate::host::local_only(),
+                )
+                .sounds;
+                let blank_frames =
+                    chime_blank_frames(sounds_enabled, output_muted.load(Ordering::Acquire));
+                let silence=[0f32;crate::webrtc_peer::FRAME];
                 let mut playback=PlaybackGate::default();
                 emit(json!({"op":"mute","muted":muted}));
                 let mut last_level=Instant::now();
@@ -501,7 +797,7 @@ impl Conversation {
                                     playback.interrupt();
                                     speaker=None;
                                     while peer.audio.try_recv().is_ok(){}
-                                    emit(json!({"op":"quiet","message":if action==Mode::Quiet{"已停止播放，任务保持原状态"}else{"已停止播放，正在请求取消任务"}}));
+                                    emit(json!({"op":"quiet","message":if action==Mode::Quiet{tr!("voice.call.quiet_only")}else{tr!("voice.call.quiet_and_cancel")}}));
                                     if action==Mode::Interrupt{
                                         captions.reset();
                                         let c=client.clone();let id=call.to_owned();let notify=emit.clone();
@@ -524,30 +820,35 @@ impl Conversation {
                             }
                         }
                         _=tick.tick()=>{
-                            ensure!(!peer.disconnected(),"WebRTC 已断开");
-                            ensure!(!capture.failed.load(Ordering::Acquire) && last_frame.elapsed()<Duration::from_secs(3),"麦克风没有继续提供音频");
-                            ensure!(!speaker.as_ref().is_some_and(|s|s.failed.load(Ordering::Acquire)),"扬声器已断开");
+                            ensure!(!peer.disconnected(),"{}",tr!("voice.call.webrtc_disconnected"));
+                            ensure!(!capture.failed.load(Ordering::Acquire) && last_frame.elapsed()<Duration::from_secs(3),"{}",tr!("voice.call.mic_stalled"));
+                            ensure!(!speaker.as_ref().is_some_and(|s|s.failed.load(Ordering::Acquire)),"{}",tr!("voice.call.speaker_disconnected"));
                         }
                         pcm=capture.frames.recv()=>{
-                            let pcm=pcm.context("麦克风已断开")?;
+                            let pcm=pcm.context(tr!("voice.call.mic_disconnected"))?;
                             last_frame=Instant::now();
-                            if !mic_started{emit(json!({"op":"listening","rtc":true}));mic_started=true}
+                            live_frames+=1;
                             if !muted{
-                                if last_level.elapsed()>=Duration::from_millis(32) && last_output.is_none_or(|t:Instant|t.elapsed()>Duration::from_millis(165)){
-                                    emit(json!({"op":"level","value":rms(&pcm)}));last_level=Instant::now()
+                                if live_frames<=blank_frames{
+                                    timeout(Duration::from_millis(400),peer.send(&silence)).await??;
+                                }else{
+                                    if !mic_started{emit(json!({"op":"listening","rtc":true}));mic_started=true}
+                                    if last_level.elapsed()>=Duration::from_millis(32) && last_output.is_none_or(|t:Instant|t.elapsed()>Duration::from_millis(165)){
+                                        emit(json!({"op":"level","value":rms(&pcm)}));last_level=Instant::now()
+                                    }
+                                    timeout(Duration::from_millis(400),peer.send(&pcm)).await??;
+                                    captions.feed(&pcm);
                                 }
-                                timeout(Duration::from_millis(400),peer.send(&pcm)).await??;
-                                captions.feed(&pcm);
                             }
                         }
                         pcm=peer.audio.recv()=>{
-                            let pcm=pcm.context("远端音频已断开")?;
+                            let pcm=pcm.context(tr!("voice.call.remote_audio_disconnected"))?;
                             if let Some(out)=&speaker && !output_muted.load(Ordering::Acquire){
                                 let _=out.queue.try_send(pcm);
                             }
                         }
                         event=peer.data.recv()=>{
-                            let Some(event)=event else {bail!("RTC 数据通道已关闭")};
+                            let Some(event)=event else {bail!("{}",tr!("voice.call.data_channel_closed"))};
                             let Ok(evt)=serde_json::from_str::<Value>(&event) else {continue};
                             if playback.admit(&evt)&&speaker.is_none(){
                                 while peer.audio.try_recv().is_ok(){}
@@ -557,7 +858,7 @@ impl Conversation {
                                 // The Codex provider's transcript pump is the sole owner
                                 // of handoff. Never submit the data-channel copy again.
                                 Some("conversation.item.input_audio_transcription.completed")=>(),
-                                Some("error")=>emit(json!({"op":"status","message":"语音服务报告异常，请检查会话"})),
+                                Some("error")=>emit(json!({"op":"status","message":tr!("voice.call.provider_error")})),
                                 _=>()
                             }
                         }
@@ -566,7 +867,7 @@ impl Conversation {
                 Ok::<(),anyhow::Error>(())
             }.await;
             let hangup=finish(&client,call,emit,&mut mode).await;
-            emit(json!({"op":"backend","message":if hangup.is_ok(){"通话已结束，会话保留"}else{"未收到挂断回执，请在原会话核对"}}));
+            emit(json!({"op":"backend","message":if hangup.is_ok(){tr!("voice.call.ended")}else{tr!("voice.call.hangup_unconfirmed")}}));
             media
         }.await;
         peer.close().await;
@@ -603,9 +904,11 @@ pub(super) async fn finish(
 
 pub(super) async fn interrupt(c: &Client, id: &str, emit: &Emit) {
     let message = match c.end_call(id, true).await {
-        Ok(v) if v["accepted"] == true && v["interrupted"] == true => "已收到 CueMesh 的停止回执",
-        Ok(v) if v["accepted"] == true => "CueMesh 当前没有可打断任务",
-        _ => "未收到取消回执，请在原会话核对",
+        Ok(v) if v["accepted"] == true && v["interrupted"] == true => {
+            tr!("voice.call.interrupt_accepted")
+        }
+        Ok(v) if v["accepted"] == true => tr!("voice.call.interrupt_none"),
+        _ => tr!("voice.call.interrupt_unconfirmed"),
     };
     emit(json!({"op":"backend","message":message}));
 }
@@ -623,9 +926,10 @@ fn parse_frame(frame: &str, after: &mut u64) -> Result<Option<Value>> {
     if seq <= *after {
         return Ok(None);
     }
-    ensure!(seq == *after + 1, "通话事件缺失，已暂停，请核对会话");
-    let data: Value = serde_json::from_str(field("data:").context("缺少事件内容")?)?;
-    let kind = field("event:").context("缺少事件类型")?;
+    ensure!(seq == *after + 1, "{}", tr!("voice.call.event_gap"));
+    let data: Value =
+        serde_json::from_str(field("data:").context(tr!("voice.call.event_data_missing"))?)?;
+    let kind = field("event:").context(tr!("voice.call.event_type_missing"))?;
     *after = seq;
     Ok(Some(json!({"op":"live","event":kind,"data":data})))
 }
@@ -701,13 +1005,15 @@ fn check_live_options(run: &Value, choice: &crate::host::Choice) -> Result<()> {
     let options = &run["options"];
     ensure!(
         options["permission_mode"] == "read-only",
-        "未确认本轮智能体只读权限，未执行"
+        "{}",
+        tr!("voice.call.live_read_only_missing")
     );
     if choice.agent == "codex" {
         for (key, requested) in [("model", &choice.model), ("effort", &choice.effort)] {
             ensure!(
                 requested.is_empty() || options[key] == *requested,
-                "本轮决策与所选模型或推理力度不一致，未执行"
+                "{}",
+                tr!("voice.call.live_options_mismatch")
             );
         }
     }
@@ -786,7 +1092,11 @@ pub(super) async fn follow(
                     continue;
                 }
                 bytes.push(byte);
-                ensure!(bytes.len() < 1_048_576, "事件超出长度限制");
+                ensure!(
+                    bytes.len() < 1_048_576,
+                    "{}",
+                    tr!("voice.call.event_too_large")
+                );
                 if bytes.ends_with(b"\n\n") {
                     if let Some(event) = parse_frame(std::str::from_utf8(&bytes)?, &mut cursor)? {
                         if event["event"] == "live.closed" {
@@ -798,7 +1108,8 @@ pub(super) async fn follow(
                                 event["data"]["callId"] == id
                                     && event["data"]["sessionId"] == session
                                     && event["data"]["agentId"] == choice.agent,
-                                "通话身份已改变"
+                                "{}",
+                                tr!("voice.call.identity_changed")
                             );
                         }
                         if event["event"] == "live.transcript.done" {
@@ -844,7 +1155,7 @@ pub(super) async fn follow(
                             let run_id = checked_id(
                                 event["data"]["runId"]
                                     .as_str()
-                                    .context("缺少实时任务回执")?,
+                                    .context(tr!("voice.call.live_receipt_missing"))?,
                             )?
                             .to_owned();
                             if !seen.insert(run_id.clone()) {
@@ -854,17 +1165,19 @@ pub(super) async fn follow(
                             let run: Value = get_run_with_retry(&client, &run_id).await?;
                             ensure!(
                                 valid_live_run(&run, &session, &id, &run_id, &choice.agent),
-                                "实时任务归属异常，未执行"
+                                "{}",
+                                tr!("voice.call.live_owner_invalid")
                             );
                             check_live_options(&run, &choice)?;
                             let utterance = run["context"]["attrs"]["speech"]["utterance_id"]
                                 .as_str()
-                                .context("缺少语音回执")?;
+                                .context(tr!("voice.call.utterance_receipt_missing"))?;
                             ensure!(
                                 !utterance.is_empty()
                                     && run["output"].is_string()
                                     && event["data"]["text"] == run["output"],
-                                "实时决定与任务回执不一致"
+                                "{}",
+                                tr!("voice.call.decision_mismatch")
                             );
                             event["proposal"] = run["output"].clone();
                             crate::timing::mark("live_run_verified");
@@ -878,7 +1191,7 @@ pub(super) async fn follow(
         }
         failures += 1;
         let Some(delay) = sse_reconnect_delay(failures) else {
-            bail!("通话事件已断开");
+            bail!("{}", tr!("voice.call.events_disconnected"));
         };
         crate::timing::mark("live_sse_reconnect");
         sleep(delay).await;
@@ -888,6 +1201,32 @@ pub(super) async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warm_in_background_preserves_native_codex_planner_profile() {
+        let codex = crate::host::Choice {
+            agent: "codex".into(),
+            ..Default::default()
+        };
+        let claude = crate::host::Choice {
+            agent: "claude-code".into(),
+            ..Default::default()
+        };
+        // Standalone Codex without explicit env and unset `computer` must not
+        // pre-bind the ordinary service before a Computer Use call dials.
+        assert!(should_skip_warm_session(&codex, false, false, false));
+        // Explicit computer=true, desktop mode, explicit env, or non-codex can warm.
+        assert!(!should_skip_warm_session(&codex, true, false, false));
+        assert!(!should_skip_warm_session(&codex, false, true, false));
+        assert!(!should_skip_warm_session(&codex, false, false, true));
+        assert!(!should_skip_warm_session(&claude, false, false, false));
+    }
+    #[test]
+    fn chime_blanking_is_bypassed_when_sounds_or_output_are_disabled() {
+        assert_eq!(chime_blank_frames(true, false), CHIME_BLANK_FRAMES);
+        assert_eq!(chime_blank_frames(false, false), 0);
+        assert_eq!(chime_blank_frames(true, true), 0);
+        assert_eq!(chime_blank_frames(false, true), 0);
+    }
     #[test]
     fn older_replies_cannot_consume_the_replacement() {
         let mut turn = Some("new".into());
@@ -902,11 +1241,18 @@ mod tests {
             r#"{"ready":true,"execute":true}"#
         ));
         assert!(!crate::computer::acknowledged("Done"));
-        assert!(crate::computer::accepts_update(r#"{"goal":"用蓝色"}"#));
-        assert!(!crate::computer::accepts_update(
-            r#"{"goal":"用蓝色","launch":true}"#
+        assert!(crate::computer::accepts_update(
+            r#"{"goal":"用蓝色"}"#,
+            None
         ));
-        assert!(!crate::computer::accepts_update(r#"{"ask":"哪个文档？"}"#));
+        assert!(!crate::computer::accepts_update(
+            r#"{"goal":"用蓝色","launch":true}"#,
+            None
+        ));
+        assert!(!crate::computer::accepts_update(
+            r#"{"ask":"哪个文档？"}"#,
+            None
+        ));
     }
     #[test]
     fn visual_calls_have_only_one_authorized_executor() {
@@ -924,7 +1270,14 @@ mod tests {
             assert_eq!(offer["agentId"], agent);
             assert_eq!(offer["provider"], "codex");
             assert!(offer.get("dccTarget").is_none());
+            let ctx = offer["context"].as_str().unwrap_or_default();
+            assert!(ctx.contains("Simplified Chinese (zh-CN)"));
+            assert!(ctx.contains("English (en-US)"));
         }
+        c.computer = false;
+        let plain_offer = c.offer("test", "sdp".into(), &None, false);
+        let plain_ctx = plain_offer["context"].as_str().unwrap_or_default();
+        assert!(plain_ctx.contains("Simplified Chinese (zh-CN)"));
     }
     #[test]
     fn codex_voice_and_helium_model_have_distinct_owners() {

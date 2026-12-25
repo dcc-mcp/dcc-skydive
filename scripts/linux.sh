@@ -47,7 +47,7 @@ cargo +stable fmt --manifest-path hud/Cargo.toml -- --check
 cargo +stable check --locked --manifest-path hud/Cargo.toml
 cargo +stable build --locked --release --manifest-path .work/cua-source/Cargo.toml -p dcc-cua-cli -p dcc-cua-sdk
 cargo +stable build --locked --release --manifest-path .work/cuemesh-source/Cargo.toml --bin cuemesh
-name="dcc-buddy-voice-$version-linux-x64"
+name="dcc-skydive-$version-linux-x64"
 tmp=$(mktemp -d "$vendor/build.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 bin="$tmp/$name"
@@ -77,7 +77,7 @@ cargo +stable clippy --locked --manifest-path hud/Cargo.toml --all-targets -- -D
 LD_LIBRARY_PATH="$bin/lib" cargo +stable test --locked --manifest-path hud/Cargo.toml
 cargo +stable build --release --locked --manifest-path hud/Cargo.toml
 cargo +stable build --release --locked
-cp hud/target/release/dcc-buddy-voice target/release/dcc-buddy-cli "$bin/"
+cp hud/target/release/dcc-skydive target/release/dcc-buddy-cli "$bin/"
 (cd "$bin" && sha256sum cua/* dccmcp cuemesh lib/*.so model/* > notices/native-components.sha256)
 tar -czf "dist/$name.tar.gz" -C "$tmp" "$name"
 mkdir "$tmp/unpack"
@@ -86,11 +86,11 @@ tar -xzf "dist/$name.tar.gz" -C "$tmp/unpack"
   cd "$tmp/unpack/$name"
   unset LD_LIBRARY_PATH
   sha256sum -c notices/native-components.sha256
-  for item in dcc-buddy-voice dcc-buddy-cli cua/dcc-cua cua/libdcc_cua_sdk.so cuemesh dccmcp; do
+  for item in dcc-skydive dcc-buddy-cli cua/dcc-cua cua/libdcc_cua_sdk.so cuemesh dccmcp; do
     file "$item" | grep -F 'x86-64'
     if ldd "$item" | grep 'not found'; then exit 1; fi
   done
-  ./dcc-buddy-voice --check-bundle
+  ./dcc-skydive --check-bundle
   ./dcc-buddy-cli --version | grep -F "$version"
   ./cua/dcc-cua --version
   ./cua/dcc-cua manifest | python3 -c 'import sys,json; m=json.load(sys.stdin)["runtime"]["exact_window_pixels"]; assert m["whole_desktop_fallback"] is False and "key_sequence" in m["input_actions"]'

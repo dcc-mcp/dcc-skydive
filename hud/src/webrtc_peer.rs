@@ -38,6 +38,55 @@ use webrtc::{
 };
 
 pub const FRAME: usize = 960;
+
+/// ICE never found a working audio path (e.g. UDP blocked on this network).
+/// Typed so callers can fall back to another media engine.
+#[derive(Debug)]
+pub struct IceUnreachable(pub String);
+impl std::fmt::Display for IceUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for IceUnreachable {}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CandidateSummary {
+    pub udp: usize,
+    pub tcp: usize,
+    pub ports: Vec<u16>,
+    pub ice_lite: bool,
+}
+
+/// Count remote ICE candidates by transport without retaining any address.
+pub fn candidate_summary(sdp: &str) -> CandidateSummary {
+    let mut out = CandidateSummary::default();
+    for line in sdp.lines() {
+        let line = line.trim();
+        if line == "a=ice-lite" {
+            out.ice_lite = true;
+        }
+        let Some(rest) = line.strip_prefix("a=candidate:") else {
+            continue;
+        };
+        // foundation component transport priority address port typ ...
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        match fields[2].to_ascii_lowercase().as_str() {
+            "udp" => out.udp += 1,
+            "tcp" => out.tcp += 1,
+            _ => continue,
+        }
+        if let Ok(port) = fields[5].parse::<u16>()
+            && !out.ports.contains(&port)
+        {
+            out.ports.push(port);
+        }
+    }
+    out
+}
 pub const RATE: u32 = 48000;
 const VOICE_BITRATE_BPS: i32 = 24_000;
 const EXPECTED_PACKET_LOSS_PERC: i32 = 15;
@@ -163,13 +212,15 @@ impl Peer {
             ensure!(
                 (url.starts_with("turn:") || url.starts_with("turns:"))
                     && !url.contains(['@', ' ', '\n', '\r']),
-                "TURN 地址不正确"
+                "{}",
+                tr!("voice.rtc.turn_url_invalid")
             );
             config = config.with_ice_servers(vec![RTCIceServer {
                 urls: vec![url],
-                username: std::env::var("DCC_BUDDY_TURN_USER").context("未配置 TURN 用户")?,
+                username: std::env::var("DCC_BUDDY_TURN_USER")
+                    .context(tr!("voice.rtc.turn_user_missing"))?,
                 credential: std::env::var("DCC_BUDDY_TURN_CREDENTIAL")
-                    .context("未配置 TURN 凭据")?,
+                    .context(tr!("voice.rtc.turn_credential_missing"))?,
             }]);
         }
         let conf = config.build();
@@ -273,6 +324,7 @@ impl Peer {
         self.gather(self.pc.create_offer(None).await?).await
     }
     pub async fn answer(&mut self, sdp: String) -> Result<()> {
+        let remote = candidate_summary(&sdp);
         self.pc
             .set_remote_description(RTCSessionDescription::answer(sdp)?)
             .await?;
@@ -285,25 +337,43 @@ impl Peer {
         if result.is_err() {
             use rtc::statistics::{StatsSelector, report::RTCStatsReportEntry};
             let stats = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
-            let (mut pairs, mut sent, mut replies, mut selected) = (0, 0_u64, 0_u64, 0);
+            let (mut pairs, mut sent, mut replies) = (0, 0_u64, 0_u64);
             for item in stats.iter() {
                 if let RTCStatsReportEntry::IceCandidatePair(pair) = item {
                     pairs += 1;
                     sent += pair.requests_sent;
                     replies += pair.responses_received;
-                    selected += usize::from(pair.nominated);
                 }
             }
-            ensure!(
-                pairs > 0,
-                "RTC 未接通，未选中可用音频路径。仍可使用本地语音。"
+            // Counts and ports only; never addresses.
+            crate::diag::record(
+                "rtc.ice_failed",
+                serde_json::json!({
+                    "remote_udp": remote.udp,
+                    "remote_tcp": remote.tcp,
+                    "remote_ports": remote.ports,
+                    "ice_lite": remote.ice_lite,
+                    "pairs": pairs,
+                    "checks": sent,
+                    "replies": replies,
+                }),
             );
-            anyhow::bail!(
-                "RTC 未接通 · {pairs} 条候选路径，{sent} 次检查，{replies} 次应答，选中 {selected} 条。仍可使用本地语音。"
-            )
+            return Err(IceUnreachable(tr!(
+                "voice.rtc.ice_unreachable",
+                udp = remote.udp,
+                tcp = remote.tcp,
+                pairs = pairs,
+                sent = sent,
+                replies = replies
+            ))
+            .into());
         }
         let connected = result??;
-        ensure!(*connected == State::Connected, "WebRTC 连接失败");
+        ensure!(
+            *connected == State::Connected,
+            "{}",
+            tr!("voice.rtc.connect_failed")
+        );
         Ok(())
     }
     pub fn disconnected(&self) -> bool {
@@ -343,6 +413,23 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_summary_counts_transports_and_ports_without_addresses() {
+        let sdp = "v=0\r\na=ice-lite\r\na=candidate:1 1 udp 2130706431 203.0.113.7 3478 typ host\r\na=candidate:2 1 UDP 2130706431 203.0.113.8 3478 typ host\r\na=candidate:3 1 tcp 1671430143 203.0.113.7 443 typ host tcptype passive\r\na=candidate:bad\r\n";
+        let s = candidate_summary(sdp);
+        assert_eq!(
+            s,
+            CandidateSummary {
+                udp: 2,
+                tcp: 1,
+                ports: vec![3478, 443],
+                ice_lite: true
+            }
+        );
+        let err = anyhow::Error::from(IceUnreachable("x".into())).context("call");
+        assert!(err.chain().any(|c| c.is::<IceUnreachable>()));
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_two_way_opus_between_two_rust_peers() -> Result<()> {
         let mut a = Peer::bind("127.0.0.1:0").await?;

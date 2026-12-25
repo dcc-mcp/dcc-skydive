@@ -47,12 +47,13 @@ fn check_file(file: &Path) -> Result<()> {
             && file.parent().is_some_and(Path::is_dir)
             && !file.try_exists()?
             && fs::symlink_metadata(file).is_err(),
-        "交换文件必须是已存在目录下的新文件"
+        "{}",
+        tr!("computer.exchange_bad_file_location")
     );
     let name = file
         .file_name()
         .and_then(|s| s.to_str())
-        .context("文件名无效")?;
+        .context(tr!("computer.exchange_bad_file_name"))?;
     ensure!(
         name.len() <= 128
             && name
@@ -64,15 +65,19 @@ fn check_file(file: &Path) -> Result<()> {
                 file.extension().and_then(|e| e.to_str()),
                 Some("fbx" | "obj" | "usd" | "glb")
             ),
-        "仅支持新建 FBX、OBJ、USD 或 GLB 文件"
+        "{}",
+        tr!("computer.exchange_bad_file_ext")
     );
-    let text = file.to_str().context("文件路径无效")?;
+    let text = file
+        .to_str()
+        .context(tr!("computer.exchange_bad_file_path"))?;
     ensure!(
         !text.starts_with(r"\\")
             && !text.starts_with("//")
             && !text.chars().any(char::is_control)
             && text.len() < 240,
-        "只允许本地交换目录"
+        "{}",
+        tr!("computer.exchange_local_only")
     );
     Ok(())
 }
@@ -80,14 +85,16 @@ fn check_file(file: &Path) -> Result<()> {
 pub(crate) fn configure(source: &str, destination: &str, file: &str, fixture: bool) -> Result<()> {
     ensure!(
         cfg!(windows) && !crate::host::local_only(),
-        "当前传输需要 Windows 和已授权的智能体"
+        "{}",
+        tr!("computer.exchange_require_windows")
     );
     for name in [source, destination] {
         decision::allowed_application(name)?;
     }
     ensure!(
         !source.eq_ignore_ascii_case(destination),
-        "需要两个不同的应用"
+        "{}",
+        tr!("computer.exchange_distinct_apps")
     );
     let file = PathBuf::from(file);
     check_file(&file)?;
@@ -99,7 +106,8 @@ pub(crate) fn configure(source: &str, destination: &str, file: &str, fixture: bo
     if let Some(dir) = &gate {
         ensure!(
             dir.is_absolute() && dir.is_dir() && !dir.is_symlink(),
-            "录制目录无效"
+            "{}",
+            tr!("computer.exchange_bad_recording_dir")
         );
     }
     POLICY
@@ -109,7 +117,7 @@ pub(crate) fn configure(source: &str, destination: &str, file: &str, fixture: bo
             file,
             gate,
         })
-        .map_err(|_| anyhow::anyhow!("本次传输已锁定"))
+        .map_err(|_| anyhow::anyhow!("{}", tr!("computer.exchange_locked")))
 }
 
 pub(crate) fn enabled() -> bool {
@@ -133,11 +141,11 @@ pub(crate) async fn prepare_catalog() {
 }
 pub(crate) fn description() -> Option<String> {
     let p = POLICY.get()?;
-    Some(format!(
-        "仅限新实例 · {} → {} · {}",
-        p.apps[0],
-        p.apps[1],
-        p.file.file_name()?.to_str()?
+    Some(tr!(
+        "computer.exchange_description",
+        src = p.apps[0],
+        dst = p.apps[1],
+        file = p.file.file_name()?.to_str()?
     ))
 }
 
@@ -149,8 +157,12 @@ fn validate_request(apps: &[String; 2], text: &str, dest: &Destination) -> Resul
     let words = crate::intent::normalize(text);
     let first = crate::intent::normalize(app_base(&apps[0]));
     let second = crate::intent::normalize(app_base(&apps[1]));
-    let from = words.find(&first).context("未听清源应用，未启动")?;
-    let to = words.rfind(&second).context("未听清目标应用，未启动")?;
+    let from = words
+        .find(&first)
+        .context(tr!("computer.exchange_source_missing"))?;
+    let to = words
+        .rfind(&second)
+        .context(tr!("computer.exchange_source_missing"))?;
     ensure!(
         !first.is_empty()
             && !second.is_empty()
@@ -162,21 +174,22 @@ fn validate_request(apps: &[String; 2], text: &str, dest: &Destination) -> Resul
             && dest.controls.is_empty()
             && [first.as_str(), crate::intent::normalize(&apps[0]).as_str()]
                 .contains(&decision::process(&dest.app).as_str())
-            && ["导出", "传到", "转到", "export", "transfer"]
+            && ["导出", "传到", "转到", "export", "transfer"] // i18n-allow
                 .iter()
                 .any(|k| words.contains(k))
             && ![
-                "不要打开",
-                "不要导出",
-                "不能导出",
-                "别导出",
+                "不要打开", // i18n-allow
+                "不要导出", // i18n-allow
+                "不能导出", // i18n-allow
+                "别导出",   // i18n-allow
                 "donotexport",
                 "?",
-                "？"
+                "？" // i18n-allow
             ]
             .iter()
             .any(|k| words.contains(k)),
-        "智能体没有确认已授权的跨应用传输，未执行"
+        "{}",
+        tr!("computer.exchange_not_confirmed")
     );
     Ok(())
 }
@@ -188,10 +201,10 @@ fn is_dialog(title: &str) -> bool {
         "import",
         "file view",
         "file browser",
-        "导出",
-        "导入",
-        "文件浏览",
-        "文件视图",
+        "导出",     // i18n-allow
+        "导入",     // i18n-allow
+        "文件浏览", // i18n-allow
+        "文件视图", // i18n-allow
     ]
     .iter()
     .any(|k| s.contains(k))
@@ -246,7 +259,8 @@ impl Stage {
     ) -> Result<()> {
         ensure!(
             t.pid == self.source.pid && t.app_name == self.source.app_name && t.window_id != 0,
-            "窗口不属于授权的应用实例"
+            "{}",
+            tr!("computer.exchange_window_not_owned")
         );
         running(mode)?;
         let binding = format!(
@@ -274,7 +288,7 @@ impl Stage {
                 )?,
             )?;
             timing::mark("recorder_wait");
-            status(emit, "已定位窗口，等待实录开始");
+            status(emit, &tr!("computer.exchange_waiting_record"));
             let clock = Instant::now();
             while clock.elapsed() < Duration::from_secs(240) {
                 running(mode)?;
@@ -284,7 +298,7 @@ impl Stage {
                 }
                 sleep(Duration::from_millis(150)).await;
             }
-            bail!("窗口实录未就绪，未发送输入")
+            bail!("{}", tr!("computer.exchange_recording_not_ready"))
         }
         Ok(())
     }
@@ -323,14 +337,15 @@ impl Stage {
             if let Some(candidate) = windows.into_iter().find(|t| t.is_foreground) {
                 ensure!(
                     self.can_follow(&candidate, lease.target.window_id),
-                    "新窗口不在本次传输范围内，已暂停"
+                    "{}",
+                    tr!("computer.exchange_outside_scope")
                 );
                 next = Some(candidate);
                 break;
             }
             sleep(Duration::from_millis(140)).await;
         }
-        let t = next.ok_or(cua::FocusLeft)?;
+        let t = next.ok_or_else(cua::FocusLeft::default)?;
         if t.window_id == lease.target.window_id {
             return Ok(false);
         }
@@ -368,7 +383,7 @@ For repeated object placement prefer the visible toolbar and adjacent number fie
             .file
             .file_name()
             .and_then(|v| v.to_str())
-            .context("文件名无效")?;
+            .context(tr!("computer.exchange_bad_file_name"))?;
         prompt.push_str(&format!("\nScoped transfer stage: {stage}\nFile name: {name}. File present: {}. Current surface: {}. Only the host can switch applications. One ordinary export of this new file and importing it into the fresh destination are authorized routine actions. No permission to save over any file, delete user data or run scripts. Avoid set_field. Use the normal shelf, keyboard, fields, and pointer. Use only short, single-line numeric values for transforms. On a file picker, focus its filename field (select all its existing text when necessary), and request `R path full \"purpose\"` to enter the assigned absolute file path. For a separate directory or filename box use `folder` or `name`. Do not invent any other path. For a format search field you can type the file's format name. Do not type commands. If the next app is mentioned in the goal, this stage still belongs to the current app.",file_ready(&self.policy.file),if t.window_id==self.source.window_id {"application"} else {"file dialog"}));
         Ok(())
     }
@@ -377,19 +392,26 @@ For repeated object placement prefer the visible toolbar and adjacent number fie
             self.source.pid == target.pid
                 && is_dialog(&target.title)
                 && self.source.window_id != target.window_id,
-            "仅允许在本次导入或导出对话框填写路径"
+            "{}",
+            tr!("computer.exchange_dialog_only")
         );
         let path = &self.policy.file;
         match self.direction {
             Direction::Export => check_file(path)?,
-            Direction::Import => ensure!(file_ready(path), "未找到本次导出的文件"),
+            Direction::Import => {
+                ensure!(
+                    file_ready(path),
+                    "{}",
+                    tr!("computer.exchange_file_missing")
+                )
+            }
         }
         let text = match part {
             PathPart::Full => path.to_str(),
             PathPart::Folder => path.parent().and_then(|p| p.to_str()),
             PathPart::Name => path.file_name().and_then(|n| n.to_str()),
         }
-        .context("路径格式不支持")?
+        .context(tr!("computer.exchange_bad_format_path"))?
         .replace('\\', "/");
         Ok(
             json!({"action":"type","text":text,"input_kind":"raw_input","delivery_mode":"foreground","intent":"Enter the user-scoped local exchange path into this file dialog"}),
@@ -426,7 +448,7 @@ async fn new_window(
     emit: &Emit,
 ) -> Result<Target> {
     running(mode)?;
-    status(emit, &format!("正在打开新实例 · {app}"));
+    status(emit, &tr!("computer.exchange_opening", app = app));
     let pid = cua::launch_exchange(program).await?;
     timing::mark("exchange_launch_accepted");
     let clock = Instant::now();
@@ -459,11 +481,11 @@ async fn new_window(
             stable = None;
         }
         tokio::select! {
-            _ = mode.changed() => bail!("已停止等待应用"),
+            _ = mode.changed() => bail!("{}", tr!("computer.exchange_stop_wait")),
             _ = sleep(Duration::from_millis(if stable.is_some() { 160 } else { 450 })) => {}
         }
     }
-    bail!("未能核实新启动的独立窗口，未转用其他实例")
+    bail!("{}", tr!("computer.exchange_new_window_unverified"))
 }
 
 pub(crate) async fn run(
@@ -474,20 +496,24 @@ pub(crate) async fn run(
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<Outcome> {
-    let policy = POLICY.get().context("未授权跨应用传输")?;
+    let policy = POLICY
+        .get()
+        .context(tr!("computer.exchange_not_authorized"))?;
     ensure!(
         routing.only.is_none() && !crate::host::local_only() && agent.host.desktop.is_none(),
-        "已限定单个实例，不能切换"
+        "{}",
+        tr!("computer.exchange_single_instance")
     );
     let Goal::VisualCall { text, route } = goal else {
-        bail!("传输需要已核验的实时语音任务")
+        bail!("{}", tr!("computer.exchange_require_live"))
     };
     let dest: Destination = parse(&route)?;
     validate_request(&policy.apps, &text, &dest)?;
     check_file(&policy.file)?;
     ensure!(
         !CLAIMED.swap(true, Ordering::AcqRel),
-        "本次应用传输已使用，不会重复启动"
+        "{}",
+        tr!("computer.exchange_already_used")
     );
     let mut turn = Turn {
         agent,
@@ -497,6 +523,8 @@ pub(crate) async fn run(
         audio: false,
         opening_wave: None,
         input_attempted: false,
+        focus_recoveries: 0,
+        observe_only: false,
         goal: text,
         exchange: None,
     };
@@ -504,14 +532,15 @@ pub(crate) async fn run(
     let mut report = Vec::new();
     let programs = tokio::select! {
         biased;
-        _ = turn.mode.changed() => bail!("已停止，未启动应用"),
+        _ = turn.mode.changed() => bail!("{}", tr!("computer.exchange_stop_before_launch")),
         resolved = policy.programs() => resolved?,
     };
     for (i, app) in policy.apps.iter().enumerate() {
         turn.updates.wait(turn.mode).await?;
         ensure!(
             !turn.updates.merge(&mut turn.goal),
-            "指令发生变化，请重新核对传输目标"
+            "{}",
+            tr!("computer.exchange_goal_changed")
         );
         let target = new_window(app, &programs[i], turn.mode, emit).await?;
         turn.input_attempted = false;
@@ -555,7 +584,8 @@ pub(crate) async fn run(
                 .as_ref()
                 .is_some_and(|stage| stage.location_used)
                 && file_ready(&policy.file),
-            "未核实本轮交换文件，不能报告传输完成"
+            "{}",
+            tr!("computer.exchange_file_unverified")
         );
         report.push(message);
         timing::mark(if i == 0 {
@@ -564,7 +594,11 @@ pub(crate) async fn run(
             "exchange_import_checked"
         });
         if i == 1 {
-            ensure!(turn.updates.seal_if_idle(), "任务已更新，结果待核实");
+            ensure!(
+                turn.updates.seal_if_idle(),
+                "{}",
+                tr!("computer.exchange_task_updated")
+            );
             return Ok(Outcome {
                 target,
                 message: report.join(" · "),
@@ -573,7 +607,7 @@ pub(crate) async fn run(
             });
         }
     }
-    bail!("未完成导入，结果待核实")
+    bail!("{}", tr!("computer.exchange_import_incomplete"))
 }
 
 async fn run_editor(
@@ -601,28 +635,31 @@ async fn run_editor(
         let before = cua::matching_windows(exact)
             .await?
             .pop()
-            .context("原窗口已关闭")?;
+            .context(tr!("computer.exchange_original_closed"))?;
         ensure!(
             before.app_name == lease.target.app_name
                 && before.class_name == lease.target.class_name
                 && before.owner_window_id.unwrap_or_default() == 0
                 && !is_dialog(&before.title),
-            "窗口已更换，已停止"
+            "{}",
+            tr!("computer.exchange_window_changed")
         );
         turn.updates.review.request(turn.mode, turn.emit).await?;
         ensure!(
             !turn.updates.merge(&mut turn.goal),
-            "指令已变化，未沿用旧确认"
+            "{}",
+            tr!("computer.exchange_goal_changed_no_reuse")
         );
         let current = cua::matching_windows(exact)
             .await?
             .pop()
-            .context("原窗口已关闭")?;
+            .context(tr!("computer.exchange_original_closed"))?;
         ensure!(
             before.same_window(&current)
                 && before.bounds == current.bounds
                 && current.owner_window_id.unwrap_or_default() == 0,
-            "窗口内容或身份已变化，未继续"
+            "{}",
+            tr!("computer.exchange_window_content_changed")
         );
         running(turn.mode)?;
         // Keep the original live lease. This path cannot start a replacement
@@ -630,11 +667,13 @@ async fn run_editor(
         let state = lease.call("get_window_state", json!({})).await?;
         ensure!(
             state["state"]["exists"] == true && state["state"]["minimized"] != true,
-            "授权窗口不可用，未继续"
+            "{}",
+            tr!("computer.exchange_window_unavailable")
         );
         ensure!(
             !turn.updates.merge(&mut turn.goal),
-            "指令已变化，未沿用旧确认"
+            "{}",
+            tr!("computer.exchange_goal_changed_no_reuse")
         );
         resumed = true;
         timing::mark("focus_resume_replan");

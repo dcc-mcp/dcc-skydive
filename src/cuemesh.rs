@@ -47,6 +47,14 @@ pub enum Error {
     InvalidResponse { path: String, detail: String },
 }
 
+impl Error {
+    /// HTTP 409 from CueMesh: the session still has an active or cancelling
+    /// run, or it is fenced for reconciliation.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Error::Request { detail, .. } if detail.starts_with("HTTP 409"))
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     base: reqwest::Url,
@@ -107,6 +115,56 @@ pub struct SessionSummary {
     pub agent_id: String,
     #[serde(default)]
     pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub struct ScheduleItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub target_app: Option<String>,
+    #[serde(default)]
+    pub requires_confirm: bool,
+    #[serde(default)]
+    pub run_at: Option<String>,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub one_shot: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_fired_at: Option<String>,
+    #[serde(default)]
+    pub fire_count: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct CreateScheduleRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_confirm: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_shot: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +443,110 @@ impl Client {
             })
     }
 
+    /// Stream real-time SSE token deltas and terminal status for a single run.
+    pub async fn run_events(&self, run_id: &str, after: i64) -> Result<reqwest::Response, Error> {
+        let path = format!("/api/v1/runs/{}/events", checked_id(run_id)?);
+        let mut req = self
+            .http
+            .get(self.base.join(&path).map_err(|_| Error::CrossOriginPath)?)
+            .query(&[("after", after)]);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        req.header("Accept", "text/event-stream")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| Error::Request {
+                method: "GET",
+                path,
+                detail: e.to_string(),
+            })
+    }
+
+    pub async fn list_schedules(&self) -> Result<Vec<ScheduleItem>, Error> {
+        let value: Value = self.get("/api/v1/schedules").await?;
+        let entries = value
+            .get("schedules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::InvalidResponse {
+                path: "/api/v1/schedules".into(),
+                detail: "missing schedules array".into(),
+            })?;
+        serde_json::from_value(Value::Array(entries.clone())).map_err(|err| {
+            Error::InvalidResponse {
+                path: "/api/v1/schedules".into(),
+                detail: err.to_string(),
+            }
+        })
+    }
+
+    pub async fn create_schedule(
+        &self,
+        req: &CreateScheduleRequest,
+    ) -> Result<ScheduleItem, Error> {
+        let body = serde_json::to_value(req).map_err(|err| Error::InvalidResponse {
+            path: "/api/v1/schedules".into(),
+            detail: err.to_string(),
+        })?;
+        let value: Value = self
+            .request("POST", "/api/v1/schedules", Some(body))
+            .await?;
+        let entry = value
+            .get("schedule")
+            .cloned()
+            .ok_or_else(|| Error::InvalidResponse {
+                path: "/api/v1/schedules".into(),
+                detail: "missing schedule object".into(),
+            })?;
+        serde_json::from_value(entry).map_err(|err| Error::InvalidResponse {
+            path: "/api/v1/schedules".into(),
+            detail: err.to_string(),
+        })
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<(), Error> {
+        let path = format!("/api/v1/schedules/{}", checked_id(id)?);
+        let _: Value = self.request("DELETE", &path, None).await?;
+        Ok(())
+    }
+
+    pub async fn fire_schedule(&self, id: &str) -> Result<ScheduleItem, Error> {
+        let path = format!("/api/v1/schedules/{}/fire", checked_id(id)?);
+        let value: Value = self.request("POST", &path, None).await?;
+        let entry = value
+            .get("schedule")
+            .cloned()
+            .ok_or_else(|| Error::InvalidResponse {
+                path: path.clone(),
+                detail: "missing schedule object".into(),
+            })?;
+        serde_json::from_value(entry).map_err(|err| Error::InvalidResponse {
+            path,
+            detail: err.to_string(),
+        })
+    }
+
+    /// Stream real-time SSE schedule snapshots and trigger events.
+    pub async fn open_schedule_events(&self) -> Result<reqwest::Response, Error> {
+        let path = "/api/v1/schedules/events";
+        let mut req = self
+            .http
+            .get(self.base.join(path).map_err(|_| Error::CrossOriginPath)?);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        req.header("Accept", "text/event-stream")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| Error::Request {
+                method: "GET",
+                path: path.into(),
+                detail: e.to_string(),
+            })
+    }
+
     pub async fn negotiate(&self, body: Value) -> Result<Value, Error> {
         let route = if body.get("dccTarget").is_some() {
             "/api/v1/live/dcc-sessions"
@@ -514,9 +676,7 @@ impl Client {
                 return Err(Error::Request {
                     method,
                     path: path.to_string(),
-                    detail:
-                        "当前 CueMesh 找到的 Codex CLI 过旧，请更新到 0.145.0 或更高版本并重启服务"
-                            .into(),
+                    detail: "HTTP 412 (codex_outdated): the Codex CLI found by CueMesh is too old; update to 0.145.0 or newer and restart the service".into(),
                 });
             }
             let code = parsed["code"]

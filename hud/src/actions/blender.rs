@@ -213,7 +213,8 @@ async fn cli(args: &[&str]) -> Result<Value> {
     #[cfg(target_os = "linux")]
     let exe = crate::cua::verified_exe(
         "dccmcp",
-        option_env!("DCC_BUDDY_MCP_SHA256").context("缺少 Linux 工具摘要")?,
+        option_env!("DCC_BUDDY_MCP_SHA256")
+            .context(tr!("computer.actions_blender_linux_digest_missing"))?,
     )?;
     let out = timeout(
         Duration::from_secs(25),
@@ -237,7 +238,8 @@ async fn cli(args: &[&str]) -> Result<Value> {
     .await??;
     ensure!(
         out.status.success(),
-        "Blender 工具调用未确认，请检查 DCC MCP 连接及插件版本"
+        "{}",
+        tr!("computer.actions_blender_tool_unconfirmed")
     );
     Ok(serde_json::from_slice(&out.stdout)?)
 }
@@ -245,7 +247,7 @@ pub async fn instances() -> Result<Vec<Value>> {
     let list = cli(&["list"]).await?;
     Ok(list["instances"]
         .as_array()
-        .context("缺少实例列表")?
+        .context(tr!("computer.actions_blender_missing_instances"))?
         .iter()
         .filter(|i| {
             i["dcc_type"] == "blender"
@@ -262,14 +264,19 @@ pub async fn resolve(t: &Target) -> Result<Value> {
         t.app_name
             .trim_end_matches(".exe")
             .eq_ignore_ascii_case("blender"),
-        "目标并非 Blender"
+        "{}",
+        tr!("computer.actions_blender_not_target")
     );
     let all = instances().await?;
     let mut found = all.iter().filter(|i| i["pid"] == t.pid);
     let entry = found
         .next()
-        .context("此 Blender 未连接 DCC MCP，请启用 Blender 适配器")?;
-    ensure!(found.next().is_none(), "同一进程对应多个 Blender 实例");
+        .context(tr!("computer.actions_blender_not_connected"))?;
+    ensure!(
+        found.next().is_none(),
+        "{}",
+        tr!("computer.actions_blender_multiple_instances")
+    );
     Ok(json!({"instance":entry["instance_id"],"pid":t.pid,"scene":entry["scene"]}))
 }
 struct Temp(std::path::PathBuf);
@@ -293,7 +300,9 @@ async fn call(id: &str, tool: &str, body: Value, gate: Option<&Fence>) -> Result
         "--instance-id",
         id,
         "--json-file",
-        tmp.0.to_str().context("无效路径")?,
+        tmp.0
+            .to_str()
+            .context(tr!("computer.actions_blender_invalid_path"))?,
     ])
     .await?;
     ensure!(
@@ -301,17 +310,21 @@ async fn call(id: &str, tool: &str, body: Value, gate: Option<&Fence>) -> Result
             && v["backend_tool"] == tool
             && v["success"] == true
             && v["result"]["structuredContent"]["success"] == true,
-        "Blender 未确认本次操作，请核对场景"
+        "{}",
+        tr!("computer.actions_blender_create_failed")
     );
     Ok(v["result"]["structuredContent"]["context"].clone())
 }
 
 pub async fn create(name: &str, parts: &[Part], expected: &Value, gate: &Fence) -> Result<Value> {
-    let id = expected["instance"].as_str().context("无效的实例")?;
+    let id = expected["instance"]
+        .as_str()
+        .context(tr!("computer.actions_blender_invalid_instance"))?;
     let loaded = cli(&["load-skill", "blender-data-geometry", "--instance-id", id]).await?;
     ensure!(
         loaded["loaded"] == true,
-        "需要支持数据几何的 Blender 适配器"
+        "{}",
+        tr!("computer.actions_blender_data_geometry_required")
     );
     let mut mesh = Mesh::default();
     for part in parts {
@@ -319,7 +332,8 @@ pub async fn create(name: &str, parts: &[Part], expected: &Value, gate: &Fence) 
     }
     ensure!(
         mesh.vertices.len() <= 30000 && mesh.faces.len() <= 50000,
-        "模型超出本次网格预算"
+        "{}",
+        tr!("computer.actions_blender_mesh_budget")
     );
     let object = format!("{}-{}", name, &Uuid::new_v4().simple().to_string()[..6]);
     let mut body = serde_json::to_value(&mesh)?;
@@ -341,7 +355,7 @@ pub async fn create(name: &str, parts: &[Part], expected: &Value, gate: &Fence) 
         None,
     )
     .await
-    .context("已创建，无法独立回读，请核对场景")?;
+    .context(tr!("computer.actions_blender_readback_failed"))?;
     ensure!(
         read["object_name"] == object
             && read["vertex_count"] == mesh.vertices.len()
@@ -350,10 +364,11 @@ pub async fn create(name: &str, parts: &[Part], expected: &Value, gate: &Fence) 
                 .iter()
                 .all(|key| read[*key].as_str().is_some_and(|s| s.len() == 64)
                     && made[*key] == read[*key]),
-        "模型回读与创建回执不一致，请检查场景"
+        "{}",
+        tr!("computer.actions_blender_readback_mismatch")
     );
     Ok(
-        json!({"verified":true,"message":format!("已核实 {object} · {} 个顶点，{} 个面",mesh.vertices.len(),mesh.faces.len()),"dispatch":elapsed.as_millis(),"verify":check.elapsed().as_millis()}),
+        json!({"verified":true,"mutated":true,"message":tr!("computer.actions_blender_verified", object = object, vertices = mesh.vertices.len(), faces = mesh.faces.len()),"dispatch":elapsed.as_millis(),"verify":check.elapsed().as_millis()}),
     )
 }
 #[cfg(test)]

@@ -35,6 +35,8 @@ pub struct Preferences {
     pub call_control: bool,
     pub share_text: bool,
     pub sounds: bool,
+    /// UI language: "auto" follows the OS, otherwise a supported locale tag.
+    pub language: String,
     pub choice: Choice,
 }
 impl Default for Preferences {
@@ -47,6 +49,7 @@ impl Default for Preferences {
             call_control: false,
             share_text: false,
             sounds: true,
+            language: "auto".into(),
             choice: Choice::initial(),
         }
     }
@@ -54,6 +57,12 @@ impl Default for Preferences {
 impl Preferences {
     fn path() -> Result<PathBuf> {
         Ok(crate::hotkeys::settings_dir()?.join("voice.json"))
+    }
+    /// Read only the saved UI language, before the full preferences load.
+    pub fn stored_language() -> Option<String> {
+        let raw = fs::read(Self::path().ok()?).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        value["language"].as_str().map(str::to_owned)
     }
     pub fn load(desktop: Option<&crate::host::Desktop>, locked: bool) -> Self {
         let choice = desktop.map(|ctx| ctx.choice.clone()).or_else(|| {
@@ -73,16 +82,7 @@ impl Preferences {
         prefs
     }
     fn prefer_terra(&mut self, models: &[crate::host::Model]) {
-        const TERRA: &str = "gpt-6.1-terra";
-        if self.choice.agent == "codex"
-            && self.choice.model.is_empty()
-            && models.iter().any(|item| item.value == TERRA)
-        {
-            self.choice.model = TERRA.into();
-            if self.choice.effort.is_empty() {
-                self.choice.effort = "low".into();
-            }
-        }
+        apply_default_codex_model(&mut self.choice, models);
     }
 
     fn resolve(
@@ -135,21 +135,33 @@ impl Preferences {
         self.computer || (self.call_control && self.speech == Speech::Codex && self.direct)
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(!self.computer || self.direct, "电脑操作需要开启直接执行");
+        ensure!(
+            self.language == "auto" || crate::i18n::SUPPORTED.contains(&self.language.as_str()),
+            "unsupported language {}",
+            self.language
+        );
+        ensure!(
+            !self.computer || self.direct,
+            "{}",
+            tr!("app.prefs.computer_requires_direct")
+        );
         ensure!(
             !self.call_control || (self.direct && self.speech == Speech::Codex && !self.computer),
-            "通话直接操作需要选择 Codex 通话"
+            "{}",
+            tr!("app.prefs.call_control_requires_codex")
         );
         dcc_skydive::cuemesh::checked_id(&self.choice.agent)?;
         for s in [&self.choice.model, &self.choice.effort, &self.choice.tier] {
             ensure!(
                 s.len() <= 200 && !s.chars().any(char::is_control),
-                "模型参数无效"
+                "{}",
+                tr!("app.prefs.invalid_model_params")
             );
         }
         ensure!(
             self.speech != Speech::Helium || crate::helium::selected(&self.choice),
-            "原声指令需要选择 Antigravity 的 Gemini Helium"
+            "{}",
+            tr!("app.prefs.helium_required")
         );
         if crate::helium::selected(&self.choice) {
             crate::helium::validate(&self.choice)?;
@@ -170,6 +182,41 @@ impl Preferences {
     }
 }
 
+pub(crate) fn apply_default_codex_model(choice: &mut Choice, models: &[crate::host::Model]) {
+    const TERRA: &str = "gpt-6.1-terra";
+    if choice.agent == "codex"
+        && choice.model.is_empty()
+        && models.iter().any(|item| item.value == TERRA)
+    {
+        choice.model = TERRA.into();
+        if choice.effort.is_empty() {
+            choice.effort = "low".into();
+        }
+    }
+}
+
+/// Apply the Terra / low switch default against a resolved `host::catalog`
+/// response payload so desktop/gateway catalogs work without `models_cache.json`.
+/// Existing explicit model or effort selections are preserved untouched.
+pub(crate) fn apply_default_codex_model_to_catalog(
+    choice: &mut Choice,
+    catalog: &serde_json::Value,
+) {
+    let models: Vec<crate::host::Model> = catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let value = item["value"].as_str().or_else(|| item.as_str())?;
+            Some(crate::host::Model {
+                value: value.to_owned(),
+                label: item["label"].as_str().unwrap_or(value).to_owned(),
+            })
+        })
+        .collect();
+    apply_default_codex_model(choice, &models);
+}
+
 // Only operations with an explicit postcondition and a fresh host readback
 // are eligible. A model cannot promote a click or a shortcut into this set.
 fn direct_action(a: &Action) -> bool {
@@ -185,21 +232,21 @@ fn direct_action(a: &Action) -> bool {
             let name = normalize(name);
             !name.is_empty()
                 && ![
-                    "密码",
-                    "验证码",
-                    "密钥",
-                    "支付",
-                    "购买",
-                    "确认",
-                    "删除",
-                    "发送",
-                    "共享",
-                    "发布",
-                    "授权",
-                    "管理员",
-                    "终端",
-                    "命令",
-                    "脚本",
+                    "密码",   // i18n-allow
+                    "验证码", // i18n-allow
+                    "密钥",   // i18n-allow
+                    "支付",   // i18n-allow
+                    "购买",   // i18n-allow
+                    "确认",   // i18n-allow
+                    "删除",   // i18n-allow
+                    "发送",   // i18n-allow
+                    "共享",   // i18n-allow
+                    "发布",   // i18n-allow
+                    "授权",   // i18n-allow
+                    "管理员", // i18n-allow
+                    "终端",   // i18n-allow
+                    "命令",   // i18n-allow
+                    "脚本",   // i18n-allow
                     "password",
                     "secret",
                     "pin",
@@ -256,6 +303,43 @@ mod tests {
         p.choice.model = "explicit".into();
         p.prefer_terra(&catalog);
         assert_eq!(p.choice.model, "explicit");
+    }
+    #[test]
+    fn terra_default_applies_to_resolved_catalog_payload() {
+        let mut choice = Choice {
+            agent: "codex".into(),
+            ..Default::default()
+        };
+        let catalog = serde_json::json!({
+            "models": [
+                { "value": "", "label": "Default" },
+                { "value": "gpt-6.1-terra", "label": "Terra" }
+            ]
+        });
+        apply_default_codex_model_to_catalog(&mut choice, &catalog);
+        assert_eq!(choice.model, "gpt-6.1-terra");
+        assert_eq!(choice.effort, "low");
+
+        // Explicit effort must be preserved even when model is filled.
+        let mut with_effort = Choice {
+            agent: "codex".into(),
+            effort: "high".into(),
+            ..Default::default()
+        };
+        apply_default_codex_model_to_catalog(&mut with_effort, &catalog);
+        assert_eq!(with_effort.model, "gpt-6.1-terra");
+        assert_eq!(with_effort.effort, "high");
+
+        // Explicit model must be preserved untouched.
+        let mut explicit = Choice {
+            agent: "codex".into(),
+            model: "custom-model".into(),
+            effort: String::new(),
+            tier: String::new(),
+        };
+        apply_default_codex_model_to_catalog(&mut explicit, &catalog);
+        assert_eq!(explicit.model, "custom-model");
+        assert!(explicit.effort.is_empty());
     }
     #[test]
     fn native_first_use_is_call_only_and_keeps_the_selected_model() {

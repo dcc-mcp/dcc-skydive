@@ -68,6 +68,7 @@ impl Voice {
         source: Source,
         emit: Emit,
         output: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        tts_speaking: std::sync::Arc<std::sync::atomic::AtomicBool>,
         send_audio: bool,
     ) -> Self {
         let (tx, rx) = watch::channel(Mode::Listen);
@@ -76,20 +77,91 @@ impl Voice {
         tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
                 let res = match source {
-                    Source::Local(device) => local(device, false, send_audio, rx, &emit).await,
-                    Source::Push(device) => local(device, true, send_audio, rx, &emit).await,
+                    Source::Local(device) => {
+                        local(device, false, send_audio, tts_speaking, rx, &emit).await
+                    }
+                    Source::Push(device) => {
+                        local(device, true, send_audio, tts_speaking, rx, &emit).await
+                    }
                     Source::File(path) => file(path, send_audio, rx, &emit).await,
                     Source::Playback(path) => sample(path, rx, &emit, output).await,
                     Source::Live(c, pid, device) => c.live(pid, device, rx, &emit, output).await,
                     Source::Desktop(dial) => dial.run(rx, &emit, output).await,
                     Source::Text(c, pid, text) => c.text(pid, text, rx, &emit).await,
                 };
-                emit(json!({"op":"ended","error":res.err().map(|e|e.to_string())}));
+                let rtc_unreachable = res.as_ref().err().is_some_and(|e| {
+                    e.chain()
+                        .any(|c| c.is::<crate::webrtc_peer::IceUnreachable>())
+                });
+                emit(json!({"op":"ended","error":res.err().map(|e|e.to_string()),"rtc_unreachable":rtc_unreachable}));
             })
         });
         Self(tx)
     }
 }
+const TTS_BARGE_IN_RMS: f32 = 0.075;
+const TTS_TAIL_DURATION: Duration = Duration::from_millis(350);
+const BARGE_CONFIRM_FRAMES: usize = 2;
+
+#[derive(Default)]
+struct TtsEchoGuard {
+    was_tts: bool,
+    tail_until: Option<Instant>,
+    barge_buf: Vec<Vec<f32>>,
+}
+
+impl TtsEchoGuard {
+    fn reset_barge(&mut self) {
+        self.barge_buf.clear();
+    }
+
+    fn update_tts(&mut self, speaking_now: bool, now: Instant) {
+        if speaking_now {
+            self.was_tts = true;
+            self.tail_until = None;
+        } else if self.was_tts {
+            self.was_tts = false;
+            self.tail_until = Some(now + TTS_TAIL_DURATION);
+        }
+    }
+
+    fn is_guarded(&self, speaking_now: bool, now: Instant) -> bool {
+        speaking_now || self.tail_until.is_some_and(|until| now < until)
+    }
+
+    /// Evaluate an unmuted frame against the TTS echo guard.
+    /// Returns `Some((barge_in, frames))` to feed into the recognizer and clip,
+    /// or `None` when suppressed (with candidate loud frames retained until
+    /// barge-in is confirmed).
+    fn admit(
+        &mut self,
+        pcm: Vec<f32>,
+        frame_rms: f32,
+        speaking_now: bool,
+        hold: bool,
+        now: Instant,
+    ) -> Option<(bool, Vec<Vec<f32>>)> {
+        let echo_guarded = self.is_guarded(speaking_now, now);
+        if echo_guarded && !hold {
+            if frame_rms >= TTS_BARGE_IN_RMS {
+                self.barge_buf.push(pcm);
+                if self.barge_buf.len() >= BARGE_CONFIRM_FRAMES {
+                    self.was_tts = false;
+                    self.tail_until = None;
+                    let frames = std::mem::take(&mut self.barge_buf);
+                    return Some((true, frames));
+                }
+            } else {
+                self.barge_buf.clear();
+            }
+            None
+        } else {
+            self.barge_buf.clear();
+            Some((false, vec![pcm]))
+        }
+    }
+}
+
 // Explicit playback fixture. The first pass reads a local sample as the input
 // meter only. The second pass reports actual device output. There is never a
 // microphone, command, network connection or synthesized response in this path.
@@ -102,13 +174,18 @@ async fn sample(
     use crate::{audio_io::Speaker, timing::mark, webrtc_peer::FRAME};
     ensure!(
         std::fs::metadata(&path)?.len() <= 4 * 1024 * 1024,
-        "样本过大"
+        "{}",
+        tr!("voice.local.sample_too_large")
     );
-    let wav =
-        sherpa_onnx::Wave::read(path.to_str().context("无效路径")?).context("无法读取音频样本")?;
+    let wav = sherpa_onnx::Wave::read(
+        path.to_str()
+            .context(tr!("voice.local.sample_path_invalid"))?,
+    )
+    .context(tr!("voice.local.sample_read_failed"))?;
     ensure!(
         wav.sample_rate() == RATE as i32 && wav.samples().len() < RATE as usize * 25,
-        "试听需要 25 秒以内的 48 kHz 单声道样本"
+        "{}",
+        tr!("voice.local.sample_format")
     );
     let mut clock = tokio::time::interval(Duration::from_millis(20));
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
@@ -137,10 +214,16 @@ async fn sample(
             biased;
             _=mode.changed()=>return Ok(()),
             result=tokio::time::timeout(Duration::from_secs(1),out.queue.send(frame.to_vec()))=>{
-                result.context("扬声器播放超时")?.context("扬声器未接收样本")?;
+                result
+                    .context(tr!("voice.local.speaker_timeout"))?
+                    .context(tr!("voice.local.speaker_rejected"))?;
             }
         }
-        ensure!(!out.failed.load(Ordering::Acquire), "样本播放中断");
+        ensure!(
+            !out.failed.load(Ordering::Acquire),
+            "{}",
+            tr!("voice.local.sample_interrupted")
+        );
         let value = out.meter.take();
         let playing = value > 0.003 && !muted.load(Ordering::Acquire);
         if playing != audible {
@@ -160,12 +243,17 @@ fn wav_clip(samples: &[f32], rate: u32) -> Result<String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     ensure!(
         (8000..=RATE).contains(&rate) && !samples.is_empty() && samples.len() <= rate as usize * 30,
-        "请使用 30 秒以内的短语音"
+        "{}",
+        tr!("voice.local.clip_too_short_or_long")
     );
     let stride = if rate == RATE { 3 } else { 1 };
     let hz = rate / stride as u32;
     let bytes = 2 * (samples.len() / stride) as u32;
-    ensure!(bytes <= 1_040_000, "原声音频太大，请缩短指令");
+    ensure!(
+        bytes <= 1_040_000,
+        "{}",
+        tr!("voice.local.voice_audio_too_large")
+    );
     let mut buffer = Vec::with_capacity(bytes as usize + 44);
     buffer.extend_from_slice(b"RIFF");
     buffer.extend_from_slice(&(36 + bytes).to_le_bytes());
@@ -190,18 +278,26 @@ async fn file(
     let mut decoder = Decoder(prepare().await?);
     ensure!(
         std::fs::metadata(&path)?.len() <= 4 * 1024 * 1024,
-        "录音过大，请使用 30 秒以内的短指令"
+        "{}",
+        tr!("voice.local.file_too_large")
     );
     let results = if crate::timing::enabled() {
         paced(&path, decoder.recognizer(), &watch, emit).await?
     } else {
         decoder.recognizer().transcribe(&path)?
     };
-    ensure!(results.len() == 1, "请提供仅含一条清晰指令的音频");
+    ensure!(
+        results.len() == 1,
+        "{}",
+        tr!("voice.local.single_command_only")
+    );
     if !watch.has_changed().unwrap_or(true) {
         let audio = if send_audio {
-            let wave = sherpa_onnx::Wave::read(path.to_str().context("录音路径无效")?)
-                .context("无法打开录音")?;
+            let wave = sherpa_onnx::Wave::read(
+                path.to_str()
+                    .context(tr!("voice.local.file_path_invalid"))?,
+            )
+            .context(tr!("voice.local.file_open_failed"))?;
             Some(wav_clip(wave.samples(), wave.sample_rate() as u32)?)
         } else {
             None
@@ -219,12 +315,16 @@ async fn paced(
     emit: &Emit,
 ) -> Result<Vec<String>> {
     use crate::timing::mark;
-    let wav = sherpa_onnx::Wave::read(path.to_str().context("无效录音路径")?)
-        .context("无法读取测试录音")?;
+    let wav = sherpa_onnx::Wave::read(
+        path.to_str()
+            .context(tr!("voice.local.file_path_invalid"))?,
+    )
+    .context(tr!("voice.local.test_read_failed"))?;
     let rate = wav.sample_rate() as u32;
     ensure!(
         (8000..=RATE).contains(&rate) && wav.samples().len() < rate as usize * 27,
-        "测试录音需要短于 27 秒"
+        "{}",
+        tr!("voice.local.test_too_short_or_long")
     );
     let length = rate as usize / 50;
     let mut pcm = vec![0.; length * 20];
@@ -234,7 +334,7 @@ async fn paced(
         .enumerate()
         .rfind(|(_, frame)| rms(frame) >= 0.005)
         .map(|(i, _)| i)
-        .context("未检测到语音")?;
+        .context(tr!("voice.local.no_speech"))?;
     pcm.resize(pcm.len() + length * 120, 0.);
     let mut timer = tokio::time::interval(Duration::from_millis(20));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
@@ -242,7 +342,11 @@ async fn paced(
     mark("audio_begin");
     for (i, chunk) in pcm.chunks(length).enumerate() {
         timer.tick().await;
-        ensure!(!stop.has_changed().unwrap_or(true), "已停止回放");
+        ensure!(
+            !stop.has_changed().unwrap_or(true),
+            "{}",
+            tr!("voice.local.playback_stopped")
+        );
         if i == last {
             mark("last_voiced_frame")
         }
@@ -263,6 +367,7 @@ async fn local(
     device: String,
     hold: bool,
     send_audio: bool,
+    tts_speaking: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut mode: watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<()> {
@@ -280,6 +385,7 @@ async fn local(
     let mut clip = Vec::new();
     let began = Instant::now();
     let mut level_at = Instant::now();
+    let mut guard = TtsEchoGuard::default();
     loop {
         tokio::select! {
             biased;
@@ -289,14 +395,14 @@ async fn local(
                 match signal{
                     Mode::Stop|Mode::Hangup=>return Ok(()),
                     Mode::Release if hold=>{
-                        ensure!(!muted,"录音中断，未执行");
+                        ensure!(!muted,"{}",tr!("voice.local.ptt_interrupted"));
                         let mut frames=mic.finish()?;
                         while let Ok(frame)=frames.try_recv(){
                             if send_audio{clip.extend_from_slice(&frame)}
                             if let Some(t)=recognizer.push(RATE,&frame)? && t.complete {finals.push(t.text)}
                         }
                         if let Some(text)=recognizer.finish(RATE)? {finals.push(text)}
-                        ensure!(finals.len()==1,"请按住说完一条指令再松开");
+                        ensure!(finals.len()==1,"{}",tr!("voice.local.ptt_one_command"));
                         if !mode.has_changed().unwrap_or(true) {
                             let audio=send_audio.then(||wav_clip(&clip,RATE)).transpose()?;
                             emit(json!({"op":"final","text":finals[0],"audio":audio}));
@@ -308,6 +414,7 @@ async fn local(
                         if hold && signal!=Mode::Listen{return Ok(())}
                         recognizer.reset();
                         clip.clear();
+                        guard.reset_barge();
                         while mic.frames.try_recv().is_ok(){}
                         if signal!=Mode::Interrupt{muted=signal==Mode::Mute;}
                         emit(json!({"op":"mute","muted":muted}));
@@ -315,29 +422,104 @@ async fn local(
                 }
             },
             data=tokio::time::timeout(Duration::from_secs(3),mic.frames.recv())=>{
-                let pcm=data.context("麦克风没有音频，请检查设备权限")?.context("麦克风已断开")?;
-                ensure!(!mic.failed.load(Ordering::Acquire),"音频已中断，未提交未完成的语音");
-                ensure!(!hold || began.elapsed()<Duration::from_secs(30),"按住说话已超时，未发送");
+                let pcm=data.context(tr!("voice.local.mic_no_audio"))?.context(tr!("voice.call.mic_disconnected"))?;
+                ensure!(!mic.failed.load(Ordering::Acquire),"{}",tr!("voice.desktop.input_interrupted"));
+                ensure!(!hold || began.elapsed()<Duration::from_secs(30),"{}",tr!("voice.local.hold_timeout"));
+                let now = Instant::now();
+                let speaking_now = tts_speaking.load(Ordering::Acquire);
+                // Keep tracking TTS completion while muted so a long mute never
+                // starts a stale echo tail on the first unmuted frame.
+                guard.update_tts(speaking_now, now);
                 if muted {continue}
                 if first{
                     emit(json!({"op":"listening","rtc":false}));
                     first=false;
                 }
+                let frame_rms = rms(&pcm);
+                let Some((barge_in, frames)) = guard.admit(pcm, frame_rms, speaking_now, hold, now) else {
+                    recognizer.reset();
+                    clip.clear();
+                    continue;
+                };
+                if barge_in {
+                    // Sustained close-talk voice breaks through local TTS immediately.
+                    tts_speaking.store(false, Ordering::Release);
+                    emit(json!({"op":"tts_barge_in"}));
+                }
                 if level_at.elapsed()>=Duration::from_millis(30){
-                    emit(json!({"op":"level","value":rms(&pcm)}));level_at=Instant::now();
+                    emit(json!({"op":"level","value":frame_rms}));level_at=Instant::now();
                 }
-                if send_audio{
-                    ensure!(clip.len()<RATE as usize*30,"原声指令太长，未发送");
-                    clip.extend_from_slice(&pcm);
+                for frame in frames {
+                    if send_audio{
+                        ensure!(clip.len()<RATE as usize*30,"{}",tr!("voice.local.clip_too_long"));
+                        clip.extend_from_slice(&frame);
+                    }
+                    let heard=recognizer.push(RATE,&frame)?;
+                    if let Some(heard)=heard && !mode.has_changed().unwrap_or(true) && !mic.failed.load(Ordering::Acquire) {
+                        if hold && heard.complete{finals.push(heard.text.clone())}
+                        let audio=(send_audio && heard.complete&&!hold).then(||wav_clip(&clip,RATE)).transpose()?;
+                        emit(json!({"op":if heard.complete&&!hold{"final"}else{"partial"},"text":heard.text,"audio":audio}));
+                    }
+                    if !hold && recognizer.at_boundary(){clip.clear()}
                 }
-                let heard=recognizer.push(RATE,&pcm)?;
-                if let Some(heard)=heard && !mode.has_changed().unwrap_or(true) && !mic.failed.load(Ordering::Acquire) {
-                    if hold && heard.complete{finals.push(heard.text.clone())}
-                    let audio=(send_audio && heard.complete&&!hold).then(||wav_clip(&clip,RATE)).transpose()?;
-                    emit(json!({"op":if heard.complete&&!hold{"final"}else{"partial"},"text":heard.text,"audio":audio}));
-                }
-                if !hold && recognizer.at_boundary(){clip.clear()}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tts_completion_tracked_while_muted_avoids_stale_tail_on_unmute() {
+        let mut guard = TtsEchoGuard::default();
+        let t0 = Instant::now();
+        guard.update_tts(true, t0);
+        // TTS stops during mute; tail starts immediately at t0 + 50 ms.
+        guard.update_tts(false, t0 + Duration::from_millis(50));
+        // Short mute (100 ms after TTS ended): tail is still active.
+        assert!(guard.is_guarded(false, t0 + Duration::from_millis(150)));
+        // Long mute (500 ms after TTS ended): tail has already expired.
+        assert!(!guard.is_guarded(false, t0 + Duration::from_millis(550)));
+        let soft = vec![0.02f32; 4];
+        let admitted = guard.admit(
+            soft.clone(),
+            0.02,
+            false,
+            false,
+            t0 + Duration::from_millis(550),
+        );
+        assert_eq!(admitted, Some((false, vec![soft])));
+    }
+
+    #[test]
+    fn barge_in_retains_candidate_frame_and_emits_both_in_order() {
+        let mut guard = TtsEchoGuard::default();
+        let t0 = Instant::now();
+        guard.update_tts(true, t0);
+        let first_loud = vec![0.1f32; 4];
+        let second_loud = vec![0.12f32; 4];
+        let soft = vec![0.01f32; 4];
+
+        // First loud frame is buffered (not admitted yet).
+        assert!(
+            guard
+                .admit(first_loud.clone(), 0.1, true, false, t0)
+                .is_none()
+        );
+        // A quiet frame cancels the pending candidate.
+        assert!(guard.admit(soft, 0.01, true, false, t0).is_none());
+        assert!(guard.barge_buf.is_empty());
+
+        // Two consecutive loud frames confirm barge-in and return both in order.
+        assert!(
+            guard
+                .admit(first_loud.clone(), 0.1, true, false, t0)
+                .is_none()
+        );
+        let confirmed = guard.admit(second_loud.clone(), 0.12, true, false, t0);
+        assert_eq!(confirmed, Some((true, vec![first_loud, second_loud])));
+        assert!(!guard.is_guarded(false, t0));
     }
 }

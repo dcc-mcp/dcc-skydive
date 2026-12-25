@@ -49,6 +49,13 @@ pub(super) enum Step {
     ExchangePath {
         part: super::exchange::PathPart,
     },
+    Zoom {
+        rect: [u16; 4],
+    },
+    LockRoi {
+        rect: [u16; 4],
+    },
+    ClearRoi,
     Wait,
     Done {
         evidence: String,
@@ -74,6 +81,8 @@ pub(super) struct Next {
     pub purpose: String,
     pub risk: Risk,
     pub step: Step,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -94,13 +103,18 @@ fn modifier_keys(words: &[String]) -> Result<Vec<String>> {
                 item.to_ascii_lowercase().as_str(),
                 "shift" | "alt" | "ctrl" | "control"
             )),
-        "不支持这组修饰键"
+        "{}",
+        tr!("computer.input_unsupported_modifier")
     );
-    crate::shortcut::modifiers(&words.join(" ")).context("无效修饰键")
+    crate::shortcut::modifiers(&words.join(" ")).context(tr!("computer.input_invalid_modifier"))
 }
 
 fn pixel(n: u16, len: u32) -> Result<u32> {
-    ensure!(n < 1000 && len >= 2, "模型返回越界位置，已拒绝");
+    ensure!(
+        n < 1000 && len >= 2,
+        "{}",
+        tr!("computer.input_coord_out_of_range")
+    );
     Ok(((n as u64 * len as u64 + 500) / 1000).min(u64::from(len - 1)) as u32)
 }
 
@@ -129,29 +143,34 @@ impl Next {
             purpose,
             risk,
             step,
+            note: None,
         }
+    }
+    pub(super) fn with_note(mut self, note: Option<String>) -> Self {
+        self.note = note.filter(|s| !s.trim().is_empty());
+        self
     }
     pub fn routine(&self) -> bool {
         matches!(self.risk, Risk::Routine)
             && !self.purpose.trim().is_empty()
             && self.purpose.chars().count() <= 140
             && ![
-                "终端",
-                "脚本",
-                "命令行",
-                "凭据",
-                "密码",
-                "删除",
-                "付款",
-                "支付",
-                "购买",
-                "发送邮件",
-                "发布",
-                "上传",
-                "下载",
-                "安装",
-                "设置权限",
-                "授权登录",
+                "终端",     // i18n-allow
+                "脚本",     // i18n-allow
+                "命令行",   // i18n-allow
+                "凭据",     // i18n-allow
+                "密码",     // i18n-allow
+                "删除",     // i18n-allow
+                "付款",     // i18n-allow
+                "支付",     // i18n-allow
+                "购买",     // i18n-allow
+                "发送邮件", // i18n-allow
+                "发布",     // i18n-allow
+                "上传",     // i18n-allow
+                "下载",     // i18n-allow
+                "安装",     // i18n-allow
+                "设置权限", // i18n-allow
+                "授权登录", // i18n-allow
                 "shell",
                 "terminal",
                 "command line",
@@ -180,12 +199,12 @@ impl Step {
             return true;
         }
         let hover_only = [
-            "不要点击",
-            "不要单击",
-            "不要按下",
-            "只悬停",
-            "别点击",
-            "只移动鼠标",
+            "不要点击",   // i18n-allow
+            "不要单击",   // i18n-allow
+            "不要按下",   // i18n-allow
+            "只悬停",     // i18n-allow
+            "别点击",     // i18n-allow
+            "只移动鼠标", // i18n-allow
             "withoutclicking",
             "donotclick",
             "don'tclick",
@@ -205,7 +224,11 @@ impl Step {
                 body
             }
             Self::MiddleClick { point } => {
-                ensure!(cfg!(windows), "当前平台无法核实中键点击");
+                ensure!(
+                    cfg!(windows),
+                    "{}",
+                    tr!("computer.input_middle_click_unsupported")
+                );
                 let mut body = pt(point)?;
                 body["action"] = json!("click");
                 body["button"] = json!("middle");
@@ -221,7 +244,7 @@ impl Step {
                 body
             }
             Self::DoubleClick { point } | Self::RightClick { point } => {
-                ensure!(cfg!(windows), "此平台当前不能验证该鼠标操作");
+                ensure!(cfg!(windows), "{}", tr!("computer.input_mouse_unsupported"));
                 let mut body = pt(point)?;
                 let right = matches!(self, Self::RightClick { .. });
                 body["action"] = json!(if right { "right_click" } else { "double_click" });
@@ -237,9 +260,10 @@ impl Step {
                 let button = button.as_deref().unwrap_or("left");
                 ensure!(
                     matches!(button, "left" | "middle" | "right") && from != to,
-                    "无效拖动"
+                    "{}",
+                    tr!("computer.input_invalid_drag")
                 );
-                let mut a = json!({"action":"drag","button":button,"path":[pt(from)?,pt(to)?],"duration_ms":380});
+                let mut a = json!({"action":"drag","button":button,"path":[pt(from)?,pt(to)?],"duration_ms":220});
                 if !modifiers.is_empty() {
                     a["modifiers"] = json!(modifier_keys(modifiers)?);
                 }
@@ -252,7 +276,8 @@ impl Step {
             } => {
                 ensure!(
                     cfg!(windows) && (-12..=12).contains(lines) && *lines != 0,
-                    "请缩小滚动范围"
+                    "{}",
+                    tr!("computer.input_scroll_range")
                 );
                 let mut body = pt(point)?;
                 body["action"] = json!("scroll");
@@ -264,20 +289,24 @@ impl Step {
                 body
             }
             Self::Press { keys } => {
-                let chord = crate::shortcut::chord(keys).context("无法在当前窗口执行这个快捷键")?;
-                let main = chord.last().context("缺少按键")?;
+                let chord = crate::shortcut::chord(keys)
+                    .context(tr!("computer.input_shortcut_unsupported"))?;
+                let main = chord.last().context(tr!("computer.input_key_missing"))?;
                 let ctrl = chord
                     .iter()
                     .any(|k| k.to_lowercase().contains("ctrl") || k == "Cmd");
+                let alt = chord.iter().any(|k| k.eq_ignore_ascii_case("Alt"));
                 ensure!(
                     !chord.iter().any(|k| k.ends_with("Win")
                         || matches!(k.as_str(), "Delete" | "PrintScreen" | "Escape"))
+                        && !(alt && main.eq_ignore_ascii_case("F4"))
                         && !(ctrl
                             && matches!(
                                 main.as_str(),
                                 "O" | "N" | "S" | "P" | "W" | "Q" | "X" | "V" | "L" | "R"
                             )),
-                    "此键可能离开窗口或产生不可逆操作，请手动确认"
+                    "{}",
+                    tr!("computer.input_key_risky")
                 );
                 if !cfg!(windows) {
                     json!({"action":"key_sequence","keys":[chord.join("+")]})
@@ -288,11 +317,12 @@ impl Step {
             Self::Type { text } => {
                 ensure!(
                     cfg!(windows) && literal_allowed(text, goal),
-                    "仅允许输入目标原文或普通数字，不输入代码"
+                    "{}",
+                    tr!("computer.input_literal_only")
                 );
                 json!({"action":"type","text":text})
             }
-            _ => bail!("该步骤不能转为键鼠动作"),
+            _ => bail!("{}", tr!("computer.input_action_not_allowed")),
         };
         a["input_kind"] = json!("raw_input");
         a["delivery_mode"] = json!("foreground");
@@ -305,19 +335,23 @@ impl Step {
 // missing label or a proposed purpose naming the excluded control still
 // blocks the click. This cannot authorize typing or other input.
 fn named_click_exception(goal: &str, purpose: &str) -> bool {
-    let goal = goal.trim_end_matches(['。', '！', '!', '.']);
-    let Some((positive, negative)) = goal.split_once(['，', ',', '；', ';']) else {
+    let goal = goal.trim_end_matches(['。', '！', '!', '.']); // i18n-allow
+    let Some((positive, negative)) = goal.split_once([
+        '，', /* i18n-allow */
+        ',', '；', /* i18n-allow */
+        ';',
+    ]) else {
         return false;
     };
     let Some(want) = positive
-        .strip_prefix("点击")
-        .or_else(|| positive.strip_prefix("请点击"))
+        .strip_prefix("点击") // i18n-allow
+        .or_else(|| positive.strip_prefix("请点击" /* i18n-allow */))
     else {
         return false;
     };
     let Some(excluded) = negative
-        .strip_prefix("不要点击")
-        .or_else(|| negative.strip_prefix("别点击"))
+        .strip_prefix("不要点击") // i18n-allow
+        .or_else(|| negative.strip_prefix("别点击" /* i18n-allow */))
     else {
         return false;
     };
@@ -326,7 +360,15 @@ fn named_click_exception(goal: &str, purpose: &str) -> bool {
             && s.chars().count() <= 32
             && s.chars().all(char::is_alphanumeric)
             && ![
-                "点击", "单击", "悬停", "任何", "所有", "其他", "鼠标", "一下", "它",
+                "点击", // i18n-allow
+                "单击", // i18n-allow
+                "悬停", // i18n-allow
+                "任何", // i18n-allow
+                "所有", // i18n-allow
+                "其他", // i18n-allow
+                "鼠标", // i18n-allow
+                "一下", // i18n-allow
+                "它",   // i18n-allow
             ]
             .iter()
             .any(|w| s.contains(w))
@@ -425,6 +467,19 @@ mod tests {
         assert!(
             serde_json::from_str::<Step>(r#"{"action":"click","point":[1,2],"pid":11}"#).is_err()
         );
+    }
+    #[test]
+    fn drag_uses_responsive_default_duration() {
+        let drag = Step::Drag {
+            from: [100, 200],
+            to: [400, 200],
+            button: None,
+            modifiers: vec![],
+        }
+        .input([1000, 1000], "")
+        .unwrap();
+        assert_eq!(drag["action"], "drag");
+        assert_eq!(drag["duration_ms"], 220);
     }
     #[test]
     fn reject_commands_even_from_a_model() {

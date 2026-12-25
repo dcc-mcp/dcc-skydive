@@ -111,12 +111,17 @@ fn decimal(number: f64) -> bool {
 
 fn center(bounds: &Value, rect: [i32; 4]) -> Result<[u32; 2]> {
     let [x, y, width, height] = rect.map(f64::from);
-    let get = |k: &str| bounds[k].as_f64().context("字段缺少屏幕几何信息");
+    let get = |k: &str| {
+        bounds[k]
+            .as_f64()
+            .context(tr!("computer.numbers_geometry_missing"))
+    };
     let (left, top) = (get("x")? - x, get("y")? - y);
     let (w, h) = (get("width")?, get("height")?);
     ensure!(
         w >= 6. && h >= 6. && left >= 0. && top >= 0. && left + w <= width && top + h <= height,
-        "数值字段在授权窗口外，未继续"
+        "{}",
+        tr!("computer.numbers_field_outside")
     );
     Ok([
         (left + w * 0.5).floor() as u32,
@@ -142,7 +147,8 @@ impl Fields {
     fn validate(&self) -> Result<()> {
         ensure!(
             (2..=4).contains(&self.fields.len()),
-            "仅支持一组相邻数值字段"
+            "{}",
+            tr!("computer.numbers_group_only")
         );
         let mut seen = HashSet::new();
         for f in &self.fields {
@@ -153,7 +159,7 @@ impl Fields {
                     && f.label
                         .chars()
                         .all(|c| c.is_alphanumeric() || " -_".contains(c))
-                    && !["mel", "console", "python", "powershell", "控制台", "代码"]
+                    && !["mel", "console", "python", "powershell", "控制台", "代码"] // i18n-allow
                         .iter()
                         .any(|v| label.contains(v))
                     && seen.insert(label)
@@ -165,12 +171,14 @@ impl Fields {
                         false,
                         false
                     ),
-                "数值字段有歧义或超出允许范围"
+                "{}",
+                tr!("computer.numbers_group_unverified")
             );
         }
         ensure!(
             self.fields.iter().any(|f| f.before != f.value),
-            "这组数值已经符合要求，未重复输入"
+            "{}",
+            tr!("computer.numbers_already_satisfied")
         );
         Ok(())
     }
@@ -197,27 +205,30 @@ impl Fields {
                     && item["bounds_coordinate_mismatch"] == false
                     && item["value_pattern_available"] == true
                     && item["is_password"] == false,
-                "无法验证可编辑数值字段"
+                "{}",
+                tr!("computer.numbers_field_unverified")
             );
             let identity = item["element_identity"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .context("缺少字段身份")?;
+                .context(tr!("computer.numbers_field_missing"))?;
             let point = center(&item["bounds"], rect)?;
             ensure!(
                 ids.insert(identity) && points.insert(point),
-                "字段重复或位置重叠"
+                "{}",
+                tr!("computer.numbers_field_dup")
             );
             if let Some(selected) = focus {
                 ensure!(
                     (item["focused"] == true) == (i == selected),
-                    "数值输入焦点已改变，未发送后续按键"
+                    "{}",
+                    tr!("computer.numbers_focus_changed")
                 );
             }
             let actual = item["value"]
                 .as_str()
                 .and_then(|s| s.trim().parse::<f64>().ok())
-                .context("无法读取数值")?;
+                .context(tr!("computer.numbers_field_read_failed"))?;
             let expected = if i < completed {
                 field.value
             } else {
@@ -225,8 +236,8 @@ impl Fields {
             };
             ensure!(
                 actual == expected,
-                "「{}」读回值与预期不同，未继续",
-                field.label
+                "{}",
+                tr!("computer.numbers_readback_mismatch", label = field.label)
             );
             result.push(Control {
                 identity: identity.into(),
@@ -241,7 +252,11 @@ impl Fields {
             pair[0].point[1].abs_diff(pair[1].point[1]) <= 4
                 && (6..=360).contains(&pair[1].point[0].saturating_sub(pair[0].point[0]))
         });
-        ensure!(vertical || horizontal, "需要按显示顺序排列的相邻数值字段");
+        ensure!(
+            vertical || horizontal,
+            "{}",
+            tr!("computer.numbers_order_required")
+        );
         Ok(result)
     }
 
@@ -260,7 +275,8 @@ impl Fields {
                     .exchange
                     .as_ref()
                     .is_some_and(|stage| stage.source_editor(&visual.target)),
-            "数值组只允许在本轮新建的源窗口中使用"
+            "{}",
+            tr!("computer.numbers_group_target")
         );
         let mut target = visual.target.clone();
         target.title = frame.title.clone();
@@ -278,7 +294,11 @@ impl Fields {
             (Lease::start(target.clone(), Scope::Guide).await?, None)
         };
         let result = async {
-            ensure!(reader.target.same_window(&target), "预读窗口已变化，未执行");
+            ensure!(
+                reader.target.same_window(&target),
+                "{}",
+                tr!("computer.numbers_preread_window_changed")
+            );
             let baseline = match state {
                 Some(tree) => tree,
                 None => read(&mut reader, turn.mode, None).await?,
@@ -310,9 +330,14 @@ impl Fields {
             }
             if focus != Some(i) {
                 let [x, y] = fields[i].point;
-                let input = InputWindow::acquire(turn.emit);
+                let input =
+                    InputWindow::acquire(turn.emit, &turn.updates, Some(frame.rect), None).await?;
                 let current = frame.refresh(visual).await?;
-                ensure!(frame.same_surface(&current), "数值输入前窗口已变化，未继续");
+                ensure!(
+                    frame.same_surface(&current),
+                    "{}",
+                    tr!("computer.numbers_window_changed")
+                );
                 send(
                     turn,
                     visual,
@@ -325,18 +350,21 @@ impl Fields {
                 state = read(reader, turn.mode, Some(&state)).await?;
                 ensure!(
                     self.inspect(&state, visual.target.pid, frame.rect, i, Some(i))? == fields,
-                    "数值控件已改变"
+                    "{}",
+                    tr!("computer.numbers_changed")
                 );
             }
             let following = self.fields[i + 1..].iter().any(|f| f.value != f.before);
             focus = following.then_some(i + 1);
             {
-                let _clear = InputWindow::acquire(turn.emit);
+                let _clear =
+                    InputWindow::acquire(turn.emit, &turn.updates, Some(frame.rect), None).await?;
                 for action in field.keys(following) {
                     let current = Frame::read(visual).await?;
                     ensure!(
                         frame.same_window(&current),
-                        "数值输入期间窗口已变化，已停止"
+                        "{}",
+                        tr!("computer.numbers_window_moved")
                     );
                     send(turn, visual, &current, actions, action).await?;
                 }
@@ -344,7 +372,8 @@ impl Fields {
             state = read(reader, turn.mode, Some(&state)).await?;
             ensure!(
                 self.inspect(&state, visual.target.pid, frame.rect, i + 1, focus)? == fields,
-                "数值字段已改变"
+                "{}",
+                tr!("computer.numbers_field_changed")
             );
             timing::mark("numeric_step_verified");
         }
@@ -371,7 +400,8 @@ async fn read(
             && tree["target"]["window_title"] == reader.target.title
             && tree["observation_id"].is_string()
             && previous.is_none_or(|old| old["observation_id"] != tree["observation_id"]),
-        "数值回读不是同一窗口的新观察"
+        "{}",
+        tr!("computer.numbers_new_observation")
     );
     Ok(tree)
 }
@@ -388,7 +418,7 @@ async fn send(
     action["intent"] = json!("Edit one verified numeric field in a temporary document");
     running(turn.mode)?;
     if turn.updates.merge(&mut turn.goal) {
-        bail!("收到新指令，已停止这组数值输入");
+        bail!("{}", tr!("computer.numbers_interrupted"));
     }
     turn.input_attempted = true;
     (turn.emit)(json!({"op":"computer_dispatch"}));
@@ -401,7 +431,8 @@ async fn send(
         .await?;
     ensure!(
         receipt["success"] == true && receipt["status"] == "succeeded",
-        "输入回执不确定，请检查原窗口，未重复输入"
+        "{}",
+        tr!("computer.numbers_group_warning")
     );
     timing::mark("dispatch_ack");
     *actions += 1;

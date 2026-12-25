@@ -1,5 +1,6 @@
 'use strict'
 const $=id=>document.getElementById(id)
+const t=(k,p)=>window.t?window.t(k,p):k
 const icons={
  bell:'<path d="M5 10a7 7 0 0 1 14 0c0 5 2 5 2 7H3c0-2 2-2 2-7ZM10 20a2.2 2.2 0 0 0 4 0"/>',
  wave:'<path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4" stroke-width="2.2"/>',
@@ -16,7 +17,18 @@ const icons={
  send:'<path d="M12 19V5M5 12l7-7 7 7"/>',refresh:'<path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/>',
  call:'<path d="M6 3h3l2 6-3 2q1 3 5 5l2-3 6 2v3q0 3-3 3A17 17 0 0 1 3 6q0-3 3-3Z"/>',
  hangup:'<path d="M3 16Q1 14 3 12q9-8 18 0 2 2 0 4l-4 1-1-4q-4-2-8 0l-1 4z"/>',
- break:'<path d="M5 10v4M10 5v14M15 8v8M20 10v4"/>'
+ break:'<path d="M5 10v4M10 5v14M15 8v8M20 10v4"/>',
+ cpu:'<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/>',
+ keyboard:'<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>',
+ bolt:'<path d="M13 2 4 14h7l-1 8 10-12h-7z"/>',
+ target:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
+ list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+ globe:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+ help:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.8-2.5 2.2-2.5 4M12 17h.01"/>',
+ power:'<path d="M12 3v9M7.2 6.2a8 8 0 1 0 9.6 0"/>',
+ chevron:'<path d="m9 6 6 6-6 6"/>',
+ clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+ play:'<path d="m8 5 11 7-11 7z"/>'
 }
 function icon(button,name){
  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
@@ -24,30 +36,66 @@ function icon(button,name){
  svg.innerHTML=icons[name];button.querySelector('svg')?.remove();button.prepend(svg)
 }
 document.querySelectorAll('[data-icon]').forEach(b=>{if(!b.textContent.trim())b.ariaLabel=b.title;icon(b,b.dataset.icon)})
-const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fields}))
+if($('cat'))$('cat').alt=t('ui.pet.name')
+const dispatch=(op,fields={})=>{
+ const payload={op,...fields}
+ window.__BUDDY_TELEMETRY__?.record('out',payload)
+ window.ipc.postMessage(JSON.stringify(payload))
+}
 
 let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=false, exchange=''
-let busy=false, pending=false, online=false, localOnly=false, speaking=false
+let busy=false, pending=false, online=false, localOnly=false, speaking=false, localSpeaking=false
+let activeMood='', activeStep='', moodTimer=null, lastUserText='', canUndo=false
+let partialPreview='', partialTimer=null, quickOpen=false, quickAgent='', quickCatalogs={}
 let draft=null, localHint=false, reviewId=0
 const heliumAgent='dcc-buddy-helium'
-const speechName={local:'本机',codex:'Codex',helium:'原声'}
-let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true}, route='local', installed=false, armed=false, canArm=false
+const speechName=s=>t('ui.speech.'+s)
+let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true,language:'auto'}, route='local', installed=false, armed=false, canArm=false
 let computer=false
 function computerChoice(enabled){
  computer=enabled
  $('computer').setAttribute('aria-pressed',String(computer))
- $('computer').textContent=computer?'电脑操作 · 开':'电脑操作'
- $('computerHint').textContent=computer?'语音开启时本机预读已限定窗口。收到指令后按需发送画面，自动操作键鼠。':'允许将指令和目标窗口画面发给所选模型，自动操作键鼠。'
+ $('computer').textContent=computer?t('ui.computer.on'):t('ui.computer.label')
+ $('computerHint').textContent=computer?t('ui.computer.hint_on'):t('ui.computer.hint')
  $('shareRow').hidden=route!=='local'||computer
  describeRoute()
 }
 const sound=name=>{if(prefs.sounds)window.playBuddySound(name)}
+const startRing=()=>{if(prefs.sounds&&!silent&&window.startBuddyRing)window.startBuddyRing()}
+const stopRing=()=>{if(window.stopBuddyRing)window.stopBuddyRing()}
+const stopLocalSpeech=()=>{if(window.stopBuddySpeech)window.stopBuddySpeech()}
+const cancelPendingAck=()=>{if(window.cancelBuddyAck)window.cancelBuddyAck()}
+function say(text,opts={}){
+ if(!text||silent||!prefs.sounds||kind==='rtc'||kind==='file'||kind==='sample')return
+ if(window.speakBuddy)window.speakBuddy(text,opts)
+}
+function sayDelayedAck(text,delayMs=240,opts={}){
+ if(!text||silent||!prefs.sounds||kind==='rtc'||kind==='file'||kind==='sample')return
+ if(window.scheduleBuddyAck)window.scheduleBuddyAck(text,delayMs,opts)
+ else say(text,opts)
+}
+function setMood(mood,text='',clearAfterMs=0){
+ clearTimeout(moodTimer)
+ activeMood=mood
+ activeStep=text
+ if(clearAfterMs>0){
+   moodTimer=setTimeout(()=>{activeMood='';activeStep='';refresh()},clearAfterMs)
+ }
+}
+window.onBuddySpeechState=s=>{
+ localSpeaking=!!s
+ dispatch('tts_state',{speaking:localSpeaking})
+ if(!localSpeaking&&kind!=='rtc')resetOrb()
+ refresh()
+}
+window.onBuddySpeechLevel=v=>{
+ if(kind!=='rtc')audioLevel({value:v,output:true})
+}
 function chooseRoute(next,selected=false){
  const previous=route
  route=next
  if(selected&&previous!==next){
    if(next==='codex')computerChoice(true)
-   else if(previous==='codex'&&!prefs.computer)computerChoice(false)
  }
  for(const b of $('sources').children)b.setAttribute('aria-pressed',String(b.dataset.route===route))
  $('shareRow').hidden=route!=='local'||computer
@@ -64,15 +112,15 @@ function describeRoute(){
  const runtime=catalog.runtimes.find(item=>item.id===requested)
  const invalid=runtime?.status!=='ready'||(route==='helium'&&!hel)
  $('done').disabled=invalid
- const description=route==='helium'?'把每句原声发给 Helium。停止词在本机识别。':route==='codex'?'语音发给 Codex，定稿交给下方运行器。':computer?'本机转写。仅发送定稿文字与目标窗口画面。':$('shareText').checked?'本机转写。复杂请求自动发送文字。':'本机转写。发送文字前先询问。'
- $('catalogStatus').textContent=runtime?.status==='checking'&&catalogRetries<6?'正在检测运行器…':invalid?'运行器未就绪，请刷新或切换。':description+(hel?' 首次使用会在 CueMesh 添加专用运行器。':'')
+ const description=route==='helium'?t('ui.catalog.route_helium'):route==='codex'?(requested==='codex'?t('ui.catalog.route_codex_direct'):t('ui.catalog.route_codex_other')):computer?t('ui.catalog.route_local_computer'):$('shareText').checked?t('ui.catalog.route_local_share'):t('ui.catalog.route_local_ask')
+ $('catalogStatus').textContent=runtime?.status==='checking'&&catalogRetries<6?t('ui.catalog.checking'):invalid?t('ui.catalog.not_ready'):description+(hel?t('ui.catalog.helium_note'):'')
 }
 function applySettings(patch){
  dispatch('configure',{prefs:{...prefs,choice,...patch}})
 }
 function showArmed(){
  $('arm').hidden=!canArm||!prefs.direct
- $('arm').textContent=armed?'下一条已授权':busy&&prefs.computer?'授权补充录音':'授权下一条'
+ $('arm').textContent=armed?t('ui.arm.armed'):busy&&prefs.computer?t('ui.arm.followup'):t('ui.arm.default')
  $('arm').setAttribute('aria-pressed',String(armed))
  $('arm').disabled=(busy&&!prefs.computer)||pending||!!kind
 }
@@ -81,12 +129,26 @@ document.addEventListener('click',e=>{
  if(!button||button.disabled||['mic','speaker','voice','hangup','stop','call','sounds','editor'].includes(button.id))return
  sound(button.id==='cancel'||button.id==='dismiss'?'mic-off':'pin-drop')
 },true)
-let target='', limit=null, choice={}, catalog, requested='', hotkeys={}, messagePart=null
+let target='', rawBinding='', limit=null, choice={}, catalog, requested='', hotkeys={}, messagePart=null, transientBubble=null
 let responsePending=false, noticeTimer, approvalTimer, outputTimer, transcript, following=true
 let previousShape='', scheduled=false
 const logs=[], notices=[]
-const pages={chat:'DCC Buddy',settings:'设置',modelsPanel:'运行器和模型',keysPanel:'快捷键'}
-const labels={chat:'打开对话',new_chat:'新建对话',voice:'语音启停',push_to_talk:'按住说话',microphone:'麦克风静音',speaker:'扬声器',messages:'消息',hangup:'挂断',stop:'立即停止',interrupt:'打断回复',approve:'确认操作',cancel:'取消操作',settings:'设置'}
+const pages={chat:'DCC Buddy',settings:t('ui.page.settings'),modelsPanel:t('ui.page.models'),keysPanel:t('ui.page.keys')}
+const labels={
+ chat:t('ui.label.chat'),
+ new_chat:t('ui.label.new_chat'),
+ voice:t('ui.label.voice'),
+ push_to_talk:t('ui.label.push_to_talk'),
+ microphone:t('ui.label.microphone'),
+ speaker:t('ui.label.speaker'),
+ messages:t('ui.label.messages'),
+ hangup:t('ui.label.hangup'),
+ stop:t('ui.label.stop'),
+ interrupt:t('ui.label.interrupt'),
+ approve:t('ui.label.approve'),
+ cancel:t('ui.label.cancel'),
+ settings:t('ui.label.settings')
+}
 const submit=text=>dispatch('submit',{text})
 function label(id,name){$(id).ariaLabel=$(id).title=name}
 function shape(){
@@ -106,8 +168,103 @@ const sizes=new ResizeObserver(shape)
 for(const el of $('launcher').children)sizes.observe(el)
 window.addEventListener('resize',()=>{previousShape='';shape()})
 
+function clearPartialPreview(){
+ clearTimeout(partialTimer)
+ partialTimer=null
+ partialPreview=''
+}
+function closeQuickOverlay(){
+ quickOpen=false
+ $('quickModels').hidden=true
+ $('picker').setAttribute('aria-expanded','false')
+ $('petMenu').hidden=true
+}
+function toggleQuickModels(force){
+ const next=typeof force==='boolean'?force:!quickOpen
+ quickOpen=next
+ $('petMenu').hidden=true
+ $('quickModels').hidden=!next
+ $('picker').setAttribute('aria-expanded',String(next))
+ if(next){
+   quickAgent=choice.agent||'codex'
+   renderQuickModels()
+   if(!localOnly)dispatch('catalog',{agent:quickAgent})
+ }
+ shape()
+}
+function captureModeMismatch(agentId){
+ if(kind!=='mic'&&kind!=='ptt')return false
+ return (agentId===heliumAgent)!==(prefs.speech==='helium')
+}
+function renderQuickModels(){
+ if(!quickOpen)return
+ const cat=quickCatalogs[quickAgent]||catalog
+ const runtimesHost=$('quickRuntimes')
+ const listHost=$('quickModelList')
+ runtimesHost.replaceChildren()
+ listHost.replaceChildren()
+ const rawRuntimes=cat?.runtimes?.length?cat.runtimes:[
+   {id:'codex',name:'Codex',status:'ready'},
+   {id:'claude-code',name:'Claude Code',status:'ready'},
+   ...(installed?[{id:heliumAgent,name:'Gemini Helium',status:'ready'}]:[])
+ ]
+ const shortName=item=>{
+   if(item.id==='codex')return 'Codex'
+   if(item.id==='claude-code')return 'Claude'
+   if(item.id===heliumAgent)return 'Helium'
+   const base=(item.name||item.id).replace(/^Antigravity\s*·\s*/,'')
+   return item.local?t('ui.quick.local_badge',{name:base}):base
+ }
+ for(const item of rawRuntimes){
+   if(item.status==='unavailable'&&item.id!==quickAgent)continue
+   const btn=document.createElement('button')
+   btn.textContent=shortName(item)
+   btn.setAttribute('aria-pressed',String(item.id===quickAgent))
+   btn.disabled=item.status==='unavailable'||captureModeMismatch(item.id)
+   btn.onclick=()=>{
+     quickAgent=item.id
+     renderQuickModels()
+     if(!quickCatalogs[item.id]&&!localOnly)dispatch('catalog',{agent:item.id})
+   }
+   runtimesHost.append(btn)
+ }
+ const activeCat=quickCatalogs[quickAgent]
+ if(!activeCat){
+   const wait=document.createElement('small')
+   wait.textContent=t('ui.quick.loading')
+   listHost.append(wait)
+ }else{
+   const items=(activeCat.models||[]).slice(0,18)
+   for(const m of items){
+     const val=typeof m==='string'?m:(m.value??'')
+     const lbl=typeof m==='string'?m:(m.label||val||t('ui.models.default_model'))
+     const btn=document.createElement('button')
+     const left=document.createElement('span')
+     left.textContent=lbl
+     btn.append(left)
+     const isCurrent=choice.agent===quickAgent&&(choice.model||'')===val
+     if(isCurrent||/\[视觉\]|\[vision\]|本地|local/i.test(lbl)){ // i18n-allow
+       const tag=document.createElement('span')
+       tag.className='tag'
+       tag.textContent=isCurrent?t('ui.quick.tag_current'):t('ui.quick.tag_vision')
+       btn.append(tag)
+     }
+     btn.setAttribute('aria-pressed',String(isCurrent))
+     btn.disabled=captureModeMismatch(quickAgent)
+     btn.onclick=()=>{
+       closeQuickOverlay()
+       dispatch('quick_model',{agent:quickAgent,model:val})
+     }
+     listHost.append(btn)
+   }
+ }
+ const caps=cat?.capabilities
+ const localCount=Array.isArray(caps?.local_services)?caps.local_services.length:0
+ $('quickCapability').textContent=localCount>0?t('ui.quick.cap_local_count',{n:localCount}):(cat?.runtimes?.some(r=>r.local)?t('ui.quick.cap_local'):t('ui.quick.cap_default'))
+}
 function panel(next=''){
  clearTimeout(catalogTimer)
+ closeQuickOverlay()
  page=next
  $('sheet').hidden=!pages[next]
  $('done').hidden=next!=='modelsPanel'
@@ -133,13 +290,18 @@ function panel(next=''){
    requestCatalog(choice.agent)
  }
  if(next==='keysPanel')renderKeys(hotkeys)
- if(next==='settings')$('audioHint').textContent=localOnly?'此实例仅限本机。可识别本地指令，未启用智能规划和实时通话。':!ready?'麦克风不可用，仍可输入文字。':prefs.speech==='helium'?'每句原声会发送给 Helium。停止词在本机识别。':prefs.speech==='codex'?'Codex 接听语音，定稿通过 CueMesh 转交所选智能体。':'本机识别不上传声音，复杂任务可选择发送定稿文字。'
+ if(next==='settings'){
+   $('language').value=prefs.language||'auto'
+   const audioHintText=localOnly?t('ui.audio_hint.local_only'):!ready?t('ui.audio_hint.no_mic'):prefs.speech==='helium'?t('ui.audio_hint.helium'):prefs.speech==='codex'?t('ui.audio_hint.codex'):t('ui.audio_hint.local')
+   $('audioHint').textContent=audioHintText
+   $('device').title=audioHintText
+ }
  refresh()
 }
 function renderMessages(){
  const host=$('history')
  host.replaceChildren()
- const entries=notices.length?notices.slice(-10).reverse():[{text:'还没有新消息',style:'note'}]
+ const entries=notices.length?notices.slice(-10).reverse():[{text:t('ui.messages.empty'),style:'note'}]
  for(const n of entries){
    const row=document.createElement('button')
    row.textContent=n.text;row.className='message '+n.style
@@ -152,11 +314,52 @@ $('timeline').addEventListener('scroll',()=>{
  const t=$('timeline')
  following=t.scrollHeight-t.scrollTop-t.clientHeight<28
 })
+function clearTransientLog(){
+ transientBubble?.remove()
+ transientBubble=null
+}
+function transientLog(text){
+ if(!text)return
+ $('intro').hidden=true
+ if(!transientBubble||!transientBubble.isConnected){
+   transientBubble=document.createElement('div')
+   transientBubble.className='bubble note transient'
+   $('timeline').append(transientBubble)
+ }
+ transientBubble.textContent=text
+ transientBubble.dataset.rawText=text
+ if(following)$('timeline').scrollTop=$('timeline').scrollHeight
+}
+function formatRouteText(){
+ if(!rawBinding){$('route').textContent='';$('route').title='';$('route').dataset.rawBinding='';return}
+ $('route').title=rawBinding
+ $('route').dataset.rawBinding=rawBinding
+ if(page==='settings'){
+   $('route').textContent=rawBinding
+ }else{
+   const appLabel=target?target.split(' · ')[0]:(rawBinding.includes('CueMesh')?rawBinding:t('ui.route.bound_default'))
+   $('route').textContent=rawBinding.startsWith('provider=')?t('ui.route.current_target',{app:appLabel}):rawBinding
+ }
+}
 function log(text,style='',notify=true){
  if(!text)return
  $('intro').hidden=true
+ clearTransientLog()
+ const permanent=logs.at(-1)
+ if(permanent&&permanent.isConnected&&permanent.dataset.rawText===text&&permanent.dataset.rawStyle===style){
+   const nextCount=(Number(permanent.dataset.repeatCount||'1')||1)+1
+   permanent.dataset.repeatCount=String(nextCount)
+   permanent.textContent=text
+   const badge=document.createElement('span')
+   badge.className='repeatBadge'
+   badge.textContent='×'+nextCount
+   permanent.append(badge)
+   if(following)$('timeline').scrollTop=$('timeline').scrollHeight
+   return permanent
+ }
  const el=document.createElement('div')
  el.className='bubble '+style;el.textContent=text
+ el.dataset.rawText=text;el.dataset.rawStyle=style;el.dataset.repeatCount='1'
  $('timeline').append(el);logs.push(el)
  if(logs.length>180)logs.shift().remove()
  if(following)$('timeline').scrollTop=$('timeline').scrollHeight
@@ -170,26 +373,35 @@ function log(text,style='',notify=true){
 }
 function notice(text='',style='',ms=4200){
  clearTimeout(noticeTimer)
+ if(text&&page==='chat'&&$('clear').hidden&&!canUndo){
+   transientLog(text)
+   $('notice').hidden=true
+   shape()
+   return
+ }
  $('notice').hidden=!text
  $('summary').textContent=text;$('summary').className='grow '+style
  if(text&&ms>0)noticeTimer=setTimeout(()=>{if($('clear').hidden)notice()},ms)
  shape()
+}
+function stripReviewSuffix(text){
+ return String(text||'').split(/\s*·\s*(?:请在|Please\b)/i)[0] // i18n-allow
 }
 function approval(text='',id=0){
  reviewId=id
  clearInterval(approvalTimer)
  pending=!!text;$('approval').hidden=!pending
  const resuming=typeof id==='string'
- $('confirm').textContent=resuming?'复核后继续':'确认'
+ $('confirm').textContent=resuming?t('ui.approval.resume'):t('ui.approval.confirm')
  if(pending){
-   $('pending').textContent=text.split(' · 请在')[0]
+   $('pending').textContent=stripReviewSuffix(text)
    $('destination').textContent=target
    $('destination').title=target
    const until=performance.now()+(resuming?60000:20000)
    const tick=()=>{
      const n=Math.ceil((until-performance.now())/1000)
-     $('countdown').textContent=n+' 秒内确认'
-     if(n<=0){sendReview(false);approval();notice(resuming?'已暂停，未继续执行':'确认已过期，未执行','warn')}
+     $('countdown').textContent=t('ui.approval.countdown',{n})
+     if(n<=0){sendReview(false);approval();notice(resuming?t('ui.approval.paused'):t('ui.approval.expired'),'warn')}
    }
    tick();approvalTimer=setInterval(tick,250)
    notice()
@@ -201,77 +413,270 @@ function consent(e){
  $('consent').hidden=!draft
  $('goal').textContent=e?.text||''
  $('goal').scrollTop=0
- $('consentHint').textContent=!e?'':e.replacement?'旧操作已停。确认后，小模只按新要求继续。':'本机未执行。'+e.agent+(e.computer?' 可查看目标窗口并操作键鼠，也可以只接收文字。':' 可接收这条文字。')+'不发送录音。'
+ $('consentHint').textContent=!e?'':e.replacement?t('ui.consent.hint_replace'):e.computer?t('ui.consent.hint_computer',{agent:e.agent}):t('ui.consent.hint_text',{agent:e.agent})
  $('allowComputer').hidden=!e?.computer
- $('allowComputer').textContent=e?.replacement?'仅本次共享窗口并按新要求操作':'仅本次共享目标窗口并操作'
+ $('allowComputer').textContent=e?.replacement?t('ui.consent.allow_computer_replace'):t('ui.consent.allow_computer')
  $('continue').hidden=!!e?.live
  $('allowComputer').disabled=!draft
  $('continue').disabled=!draft
  if(e)notice()
  shape()
 }
-let sampleOutput=false
+let sampleOutput=false, queuedTasks=0, breathKey='', execIslandActive=false
+let schedules=[], activeAlert=null, islandDrawerOpen=false, islandMode={roi:false,burst:false,coach:false}, scheduleTickTimer=null
+function pendingSchedules(){
+ return (schedules||[]).filter(s=>s&&s.enabled&&s.status==='pending')
+}
+function formatCountdown(item){
+ if(!item?.run_at)return item?.cron||'--'
+ const ms=Date.parse(item.run_at)-Date.now()
+ if(!Number.isFinite(ms))return '--'
+ const total=Math.max(0,Math.ceil(ms/1000))
+ const h=Math.floor(total/3600), m=Math.floor((total%3600)/60), s=total%60
+ const pad=n=>String(n).padStart(2,'0')
+ return h>0?`${h}:${pad(m)}:${pad(s)}`:`${pad(m)}:${pad(s)}`
+}
+function renderSchedules(){
+ const items=pendingSchedules()
+ const next=items[0]
+ const chipText=next?formatCountdown(next)+(items.length>1?' +'+ (items.length-1):''):''
+ $('islandTimerChip').hidden=!next
+ $('restTimerChip').hidden=!next||execIslandActive||islandDrawerOpen||!!activeAlert
+ if(next){
+   $('islandTimerChip').textContent=chipText
+   icon($('islandTimerChip'),'clock')
+   $('restTimerChip').textContent=chipText
+   icon($('restTimerChip'),'clock')
+ }
+ $('islandDrawerCount').textContent=items.length?String(items.length):''
+ const list=$('islandScheduleList')
+ list.replaceChildren()
+ if(!items.length){
+   const empty=document.createElement('small')
+   empty.textContent=t('ui.island.schedules_empty')
+   list.append(empty)
+ }else{
+   for(const item of items){
+     const row=document.createElement('div')
+     row.className='schedRow'
+     const title=document.createElement('span')
+     title.className='schedTitle'
+     title.textContent=item.title||item.prompt
+     title.title=item.prompt||''
+     const time=document.createElement('span')
+     time.className='schedTime'
+     time.textContent=formatCountdown(item)
+     const run=document.createElement('button')
+     run.className='icon'
+     run.title=t('ui.island.run_now')
+     icon(run,'play')
+     run.onclick=()=>dispatch('schedule_fire',{id:item.id})
+     const cancel=document.createElement('button')
+     cancel.className='icon'
+     cancel.title=t('ui.island.cancel_schedule')
+     icon(cancel,'close')
+     cancel.onclick=()=>dispatch('schedule_cancel',{id:item.id})
+     row.append(title,time,run,cancel)
+     list.append(row)
+   }
+ }
+ if(items.length&&!scheduleTickTimer){
+   scheduleTickTimer=setInterval(()=>{
+     if(!pendingSchedules().length){clearInterval(scheduleTickTimer);scheduleTickTimer=null;return}
+     renderSchedules()
+   },1000)
+ }else if(!items.length&&scheduleTickTimer){
+   clearInterval(scheduleTickTimer);scheduleTickTimer=null
+ }
+}
+const breathPeriods={listen:2800,think:1800,process:1800,act:1300,speak:1100}
+// Restart every breathing surface on one shared clock so the pet glow,
+// island orb and status dot rise and fall together.
+function syncBreath(){
+ const pet=$('pet').dataset.mood||''
+ const island=$('island').hidden?'':($('island').dataset.state||'')
+ const pill=$('buddyStatus').hidden?'':($('buddyStatus').dataset.mood||'')
+ const key=pet+'|'+island+'|'+pill
+ if(key===breathKey)return
+ breathKey=key
+ const period=breathPeriods[pet]||breathPeriods[island]||breathPeriods.listen
+ document.documentElement.style.setProperty('--breath-sync',-(Date.now()%period)+'ms')
+}
+function shortStep(text,max=24){
+ const clean=String(text||'').replace(/\s+/g,' ').trim()
+ return clean.length>max?clean.slice(0,max)+'…':clean
+}
+function updateBuddyVisual(){
+ const effectiveMood=(localSpeaking||(speaking&&!silent))?'speak':
+   (activeMood==='error'||activeMood==='done')?activeMood:
+   (busy&&target)?'act':
+   (busy||responsePending||pending||draft)?'think':
+   (listening&&!muted)?'listen':''
+ $('pet').dataset.mood=effectiveMood
+ let pillText=activeStep
+ if(!pillText){
+   if(effectiveMood==='act')pillText=t('ui.pill.controlling',{app:target.split(' · ')[0]})
+   else if(effectiveMood==='think')pillText=pending||draft?t('ui.pill.waiting_confirm'):t('ui.pill.processing')
+   else if(effectiveMood==='speak')pillText=t('ui.pill.speaking')
+   else if(partialPreview&&page!=='chat')pillText=t('ui.pill.listening',{text:partialPreview})
+ }
+ if(pillText&&queuedTasks>0&&busy)pillText=t('ui.island.queued_suffix',{text:shortStep(pillText,18),n:queuedTasks})
+ // Single-Island UI invariant: never stack #buddyStatus below #island, #sheet, or #notice!
+ const showPill=!!pillText&&$('island').hidden&&$('sheet').hidden&&$('notice').hidden
+ $('buddyStatus').hidden=!showPill
+ if(showPill){
+   $('buddyStatus').dataset.mood=effectiveMood||'listen'
+   $('buddyText').textContent=shortStep(pillText,28)
+ }
+}
 function updatePhase(){
  const enabled=['mic','rtc','ptt','sample'].includes(kind)
  $('island').hidden=!enabled
  if(!enabled)return
- let state='listen',text=kind==='ptt'?'按住说话':kind==='rtc'?'Codex 通话':localOnly?'仅本机 · 在听':prefs.speech==='helium'?'Helium 原声':'本机在听'
- if(!listening){state='process';text=kind==='rtc'?'正在连接':'准备语音'}
- else if(speaking&&!silent){state='speak';text=kind==='sample'?'样本播放':'正在说话'}
- else if(kind==='sample'){text=sampleOutput?(silent?'样本已静音':'样本停顿'):'样本输入'}
- else if(pending&&typeof reviewId==='string'){state='mute';text='等待核对'}
- else if(busy||responsePending){state='process';text='正在处理'}
- else if(muted){state='mute';text='麦克风已静音'}
- else if(pending||draft)text='等待确认'
- else if(localOnly&&localHint)text='仅支持本机指令'
+ let state='listen',text=kind==='ptt'?t('ui.island.ptt'):kind==='rtc'?t('ui.island.rtc'):localOnly?t('ui.island.local_only_listening'):prefs.speech==='helium'?t('ui.models.source_helium'):t('ui.island.local_listening')
+ if(!listening){state='process';text=kind==='rtc'?t('ui.island.connecting'):t('ui.island.preparing')}
+ else if((speaking||localSpeaking)&&!silent){state='speak';text=kind==='sample'?t('ui.island.sample_play'):(localSpeaking&&activeStep?shortStep(activeStep,16):t('ui.island.speaking'))}
+ else if(kind==='sample'){text=sampleOutput?(silent?t('ui.island.sample_muted'):t('ui.island.sample_pause')):t('ui.island.sample_input')}
+ else if(pending&&typeof reviewId==='string'){state='mute';text=t('ui.island.waiting_review')}
+ else if(busy&&target){state='act';text=activeStep?shortStep(activeStep,16):t('ui.island.controlling',{app:shortStep(target.split(' · ')[0],12)})}
+ else if(busy||responsePending){state='process';text=activeStep?shortStep(activeStep,16):t('ui.island.understanding')}
+ else if(muted){state='mute';text=t('ui.island.mic_muted')}
+ else if(pending||draft)text=t('ui.island.waiting_confirm')
+ else if(partialPreview&&page!=='chat')text=shortStep(partialPreview,16)
+ else if(activeMood==='done'&&activeStep)text=shortStep(activeStep,16)
+ else if(localOnly&&localHint)text=t('ui.island.local_only_hint')
+ if(queuedTasks>0&&busy)text=t('ui.island.queued_suffix',{text:shortStep(text,12),n:queuedTasks})
  $('island').dataset.state=state
  if($('phase').textContent!==text)$('phase').textContent=text
 }
+function syncExecIsland(){
+ const showStack=execIslandActive||!!activeAlert||islandDrawerOpen
+ document.body.classList.toggle('exec-island',showStack)
+ $('islandStack').hidden=!showStack
+ $('islandAlert').hidden=!activeAlert
+ $('islandDrawer').hidden=!islandDrawerOpen
+ renderSchedules()
+ if(!showStack)return
+ const state=activeAlert?'alert':islandMode.coach?'coach':(busy&&target)?'act':'think'
+ $('execIsland').dataset.state=state
+ let text=activeAlert?(activeAlert.item?.title||activeAlert.message):activeStep?shortStep(activeStep,20):(target?shortStep(target.split(' · ')[0],16):t('ui.pill.working'))
+ if(queuedTasks>0&&!activeAlert)text=t('ui.island.queued_suffix',{text:shortStep(text,12),n:queuedTasks})
+ if($('execText').textContent!==text)$('execText').textContent=text
+ const badge=$('execModeBadge')
+ if(islandMode.coach){badge.hidden=false;badge.className='islandBadge coach';badge.textContent=t('ui.island.mode_coach')}
+ else if(islandMode.burst){badge.hidden=false;badge.className='islandBadge';badge.textContent=t('ui.island.mode_burst')}
+ else if(islandMode.roi){badge.hidden=false;badge.className='islandBadge';badge.textContent=t('ui.island.mode_roi')}
+ else{badge.hidden=true}
+ if(activeAlert){
+   $('islandAlertTitle').textContent=activeAlert.item?.title||t('ui.island.schedules_title')
+   $('islandAlertBody').textContent=activeAlert.item?.prompt||activeAlert.message||''
+   $('islandAlertRun').hidden=!activeAlert.needs_confirm
+ }
+ $('execStop').hidden=!execIslandActive&&!busy
+ icon($('execDrawerBtn'),islandDrawerOpen?'up':'down')
+ const showMic=listening||kind==='rtc'
+ $('execMic').hidden=!showMic
+ $('execMic').disabled=kind==='ptt'
+ if(showMic){
+   label('execMic',muted?t('ui.mic.unmute'):t('ui.mic.mute'))
+   $('execMic').setAttribute('aria-pressed',String(muted))
+   icon($('execMic'),muted?'mute':'mic')
+ }
+}
+function renderSettingsModelCard(agentPrefix,applyHintText){
+ const nameEl=$('modelSummaryName'), subEl=$('modelSummarySub'), pillsHost=$('modelMetaPills')
+ if(!nameEl||!subEl||!pillsHost)return
+ nameEl.textContent=choice.model||t('ui.models.default_model')
+ subEl.textContent=agentPrefix+(choice.agent&&choice.agent!==agentPrefix.toLowerCase()?' · '+choice.agent:'')
+ pillsHost.replaceChildren()
+ const addPill=(text,active=false)=>{
+   if(!text)return
+   const pill=document.createElement('span')
+   pill.className=active?'metaPill active':'metaPill'
+   pill.textContent=text
+   pillsHost.append(pill)
+ }
+ addPill(speechName(prefs.speech))
+ if(choice.effort)addPill(choice.effort)
+ if(choice.tier)addPill(choice.tier)
+ const useComputer=!!(prefs.computer||prefs.call_control)
+ addPill(useComputer?t('ui.computer.short_on'):(prefs.direct?t('ui.direct.short_on'):t('ui.direct.short_off')),useComputer)
+ $('configure').title=$('picker').textContent+' — '+applyHintText
+}
 function refresh(){
+ syncExecIsland()
  updatePhase()
+ updateBuddyVisual()
+ syncBreath()
  const voiceOn=!$('island').hidden
  const remote=kind==='rtc'||kind==='text'
  const blocked=busy||pending||remote
  const locked=busy||pending||draft||responsePending||kind==='text'||kind==='file'
+ const heliumCapture=(kind==='mic'||kind==='ptt')&&prefs.speech==='helium'
  $('stop').hidden=!locked&&kind!=='rtc'&&kind!=='sample'
  $('stop').disabled=false
  $('voice').hidden=voiceOn
  const nativeControl=prefs.speech==='codex'&&(prefs.call_control||prefs.computer)
- label('voice',voiceOn?'挂断语音':nativeControl?'Codex 通话并操作目标窗口':'开启语音')
+ label('voice',voiceOn?t('ui.voice.stop'):nativeControl?t('ui.voice.start_codex_control'):t('ui.voice.start'))
  $('voice').setAttribute('aria-pressed',String(voiceOn))
  $('voice').disabled=!voiceOn&&!!kind
  $('mic').disabled=kind==='ptt'
  $('mic').hidden=kind==='sample'
- label('mic',muted?'解除麦克风静音':'麦克风静音')
+ label('mic',muted?t('ui.mic.unmute'):t('ui.mic.mute'))
  $('mic').setAttribute('aria-pressed',String(muted))
- label('speaker',silent?'打开语音输出':'关闭语音输出')
+ label('speaker',silent?t('ui.speaker.on'):t('ui.speaker.off'))
  $('speaker').setAttribute('aria-pressed',String(silent))
  icon($('mic'),muted?'mute':'mic')
  icon($('speaker'),silent?'silent':'volume')
  $('list').disabled=busy||pending||remote
  $('send').disabled=blocked&&!(busy&&prefs.computer&&!pending&&!remote)
- $('picker').disabled=$('configure').disabled=$('direct').disabled=$('sounds').disabled=blocked||!!kind
+ $('picker').disabled=busy||pending||remote||heliumCapture
+ $('configure').disabled=$('direct').disabled=$('sounds').disabled=$('language').disabled=blocked||!!kind
+ const undoReady=canUndo&&!busy&&!pending&&!remote
+ $('undoBtn').hidden=!undoReady
+ $('undoBtn').disabled=!undoReady
+ $('noticeUndo').hidden=!undoReady||$('notice').hidden
+ $('noticeUndo').disabled=!undoReady
+ $('menuVoice').textContent=voiceOn?t('ui.voice.stop'):t('ui.voice.start')
+ $('menuVoice').disabled=!voiceOn&&!!kind
+ $('menuUndo').disabled=!undoReady
+ $('menuModel').disabled=localOnly||busy||pending||remote||heliumCapture
+ $('menuLimit').disabled=blocked||!target||!!limit
  $('editor').disabled=blocked
  $('confirm').disabled=$('cancel').disabled=!pending||busy
  $('device').disabled=!!kind
- $('call').disabled=blocked||!!kind||!online||!ready
- $('interrupt').disabled=kind!=='rtc'||!listening
+ $('call').disabled=blocked||!!kind||!online||!ready||(choice.agent!=='codex'&&prefs.speech!=='codex')
+ $('call').title=choice.agent!=='codex'&&prefs.speech!=='codex'?t('ui.call.title_local'):t('ui.call.title')
+ $('interrupt').disabled=!localSpeaking&&(kind!=='rtc'||!listening)
  $('limit').disabled=blocked||!target||!!limit
- $('scope').textContent=limit?'仅此窗口 · PID '+limit[0]+' / HWND '+limit[1]:target||'自动定位应用，修改前会核对目标。'
+ $('scope').textContent=limit?t('ui.limit.active',{pid:limit[0],hwnd:limit[1]}):target||t('ui.scope.default')
+ $('scope').hidden=!limit&&!target
+ const audioHintText=localOnly?t('ui.audio_hint.local_only'):!ready?t('ui.audio_hint.no_mic'):prefs.speech==='helium'?t('ui.audio_hint.helium'):prefs.speech==='codex'?t('ui.audio_hint.codex'):t('ui.audio_hint.local')
+ $('audioHint').textContent=audioHintText
+ $('device').title=audioHintText
+ formatRouteText()
  $('route').hidden=!$('route').textContent||!['chat','settings'].includes(page)
- const brain=choice.agent===heliumAgent?'Helium '+choice.effort:(choice.model||choice.agent||'codex')
- $('picker').textContent=speechName[prefs.speech]+' → '+brain
- $('picker').ariaLabel='语音与执行设置'
- $('voice').title=voiceOn?'挂断语音':nativeControl?'Codex 通话 · '+brain+' 决策，按需共享目标窗口并直接操作':prefs.speech==='codex'?'拨打 Codex 通话 · '+brain:prefs.speech==='helium'?'向 Helium 发送原声指令':'开启本机语音'
- $('direct').textContent=prefs.direct?'直接执行 · 开':'逐条确认'
- $('sounds').textContent=prefs.sounds?'按钮音效 · 开':'按钮音效 · 关'
+ const isLocalAgent=['ollama','lm-studio','vllm','llama-cpp'].includes(choice.agent)
+ const agentPrefix=choice.agent==='claude-code'?'Claude':choice.agent==='codex'?'Codex':choice.agent===heliumAgent?'Helium':(isLocalAgent?t('ui.agent.local_suffix',{name:choice.agent}):(choice.agent||'Codex'))
+ const modelLabel=choice.model?(choice.agent&&choice.agent!=='codex'&&!choice.model.toLowerCase().includes(agentPrefix.toLowerCase())?agentPrefix+' · '+choice.model:choice.model):agentPrefix
+ const brain=choice.agent===heliumAgent?'Helium '+choice.effort:(choice.effort?modelLabel+' · '+choice.effort:modelLabel)
+ $('picker').textContent=speechName(prefs.speech)+' → '+brain+' ▾'
+ $('picker').ariaLabel=t('ui.picker.aria')
+ $('voice').title=voiceOn?t('ui.voice.stop'):nativeControl?t('ui.voice.start_codex_control_title',{brain}):prefs.speech==='codex'?t('ui.voice.start_codex',{brain}):prefs.speech==='helium'?t('ui.voice.start_helium'):t('ui.voice.start_local')
+ $('directLabel').textContent=prefs.direct?t('ui.direct.short_on'):t('ui.direct.short_off')
+ $('soundsLabel').textContent=t('ui.sounds.short')
+ icon($('sounds'),prefs.sounds?'volume':'silent')
+ $('sounds').title=prefs.sounds?t('ui.sounds.on'):t('ui.sounds.off')
  $('direct').setAttribute('aria-pressed',String(prefs.direct))
  $('sounds').setAttribute('aria-pressed',String(prefs.sounds))
- $('applyHint').textContent=prefs.call_control?'Codex 通话期间可按需共享目标窗口并直接操作。输入文字不会自动共享画面。':prefs.computer?'电脑操作已开启，模型可看目标窗口并操作键鼠。切换至逐条确认将关闭电脑操作。':prefs.direct?'可回读的表单、字体和建模直接执行。点击、键鼠与敏感操作先确认。':'每次修改前显示计划，由你确认。'
+ const applyHintText=prefs.call_control?t('ui.apply_hint.call_control'):prefs.computer?t('ui.apply_hint.computer'):prefs.direct?t('ui.apply_hint.direct'):t('ui.apply_hint.confirm')
+ $('applyHint').textContent=applyHintText
+ $('direct').title=applyHintText
  showArmed()
  $('picker').title=$('picker').textContent
+ renderSettingsModelCard(agentPrefix,applyHintText)
  $('picker').hidden=$('configure').hidden=$('remoteTools').hidden=localOnly
- $('privacy').textContent=localOnly?'仅限本机 · 不连接模型':exchange||(prefs.call_control?'通话直接操作 · 仅目标窗口':prefs.computer?'电脑操作 · 仅目标窗口':(prefs.direct?'直接执行':'逐条确认')+(prefs.speech==='local'&&!prefs.share_text?' · 发送前询问':''))
+ $('privacy').textContent=localOnly?t('ui.privacy.local_only'):exchange||(prefs.call_control?t('ui.privacy.call_control'):prefs.computer?t('ui.privacy.computer'):(prefs.direct?t('ui.privacy.direct'):t('ui.privacy.confirm'))+(prefs.speech==='local'&&!prefs.share_text?t('ui.privacy.local_ask'):''))
  $('privacy').title=$('privacy').textContent
  for(const b of $('recordings').children)b.disabled=!!kind
  shape()
@@ -305,27 +710,36 @@ function resetOrb(){
  drawOrb(performance.now())
 }
 function audioLevel(e){
- if(!listening||$('island').hidden||!Number.isFinite(e.value))return
+ if((!listening&&!localSpeaking)||$('island').hidden||!Number.isFinite(e.value))return
  if(e.output){
    if(silent||e.value<=.003)return
    if(!speaking){resetOrb();speaking=true;updatePhase()}
    clearTimeout(outputTimer)
    outputTimer=setTimeout(()=>{speaking=false;updatePhase()},148)
- }else if(muted||speaking||busy||responsePending||pending||draft||sampleOutput)return
+ }else if(muted||speaking||localSpeaking||busy||responsePending||pending||draft||sampleOutput)return
  meter.at=performance.now()
  meter.target=Math.min(1,Math.log1p(Math.max(0,e.value-.003)*50)/2.5)
  if(!meter.frame){meter.previous=meter.at-16;meter.frame=requestAnimationFrame(drawOrb)}
 }
 let catalogTimer,catalogRetries=0
+function selectRuntime(agent){
+ if(agent!=='codex'&&route==='codex')chooseRoute('local',true)
+ else if(agent!==heliumAgent&&route==='helium')chooseRoute('local',true)
+ requestCatalog(agent)
+}
 function requestCatalog(agent){
  clearTimeout(catalogTimer)
  catalogRetries=0
  requested=agent;catalog=null
- $('done').disabled=true;$('catalogStatus').textContent='正在读取运行器和模型…'
+ $('done').disabled=true;$('catalogStatus').textContent=t('ui.catalog.loading')
  $('models').hidden=true
  dispatch('catalog',{agent})
 }
 function renderCatalog(e){
+ if(e?.choice?.agent){
+   quickCatalogs[e.choice.agent]=e
+   if(quickOpen)renderQuickModels()
+ }
  if(e.choice.agent!==requested||page!=='modelsPanel')return
  clearTimeout(catalogTimer)
  // Only refresh pending discovery while the selected agent is unresolved.
@@ -362,13 +776,13 @@ function renderCatalog(e){
  $('pickHelium').disabled=!installed
  for(const [id,agent] of [['pickHelium',heliumAgent],['pickCodex','codex'],['pickClaude','claude-code']])$(id).setAttribute('aria-pressed',String(requested===agent))
  options($('runtime'),e.runtimes.map(item=>({
-     value:item.id,label:(item.name||item.id)+(item.status==='unavailable'?' · 不可用':item.status==='checking'?' · 检测中':''),
+     value:item.id,label:(item.name||item.id)+(item.status==='unavailable'?t('ui.runtime.unavailable'):item.status==='checking'?t('ui.runtime.checking'):''),
      disabled:item.status==='unavailable'
  })),requested)
- options($('effort'),e.efforts||[],e.choice.effort,hel?'':'默认推理力度')
+ options($('effort'),e.efforts||[],e.choice.effort,hel?'':t('ui.effort.default'))
  $('tier').hidden=hel||!e.tiers?.length
  $('models').hidden=hel
- options($('tier'),e.tiers||[],e.choice.tier,'默认速度')
+ options($('tier'),e.tiers||[],e.choice.tier,t('ui.tier.default'))
  const draw=()=>window.renderModels({models:e.models,model:e.choice.model},model=>{e.choice.model=model;draw()})
  draw()
  describeRoute()
@@ -380,8 +794,8 @@ function renderKeys(data){
    const row=document.createElement('label')
    row.className='row';row.textContent=caption
    const field=document.createElement('input')
-   field.dataset.function=id;field.ariaLabel=caption+'快捷键'
-   field.value=data.bindings?.[id]||'';field.placeholder='未绑定';field.maxLength=64
+   field.dataset.function=id;field.ariaLabel=t('ui.keys.aria',{label:caption})
+   field.value=data.bindings?.[id]||'';field.placeholder=t('ui.keys.unbound');field.maxLength=64
    field.spellcheck=false;field.autocomplete='off'
    row.append(field);box.append(row)
  }
@@ -399,10 +813,12 @@ function live(e){
    case 'live.reply.done':
      messagePart?.remove();messagePart=null;responsePending=false
      if(v.cancelled)break
-     log((v.failed?'回复失败 · ':'模型回复 · ')+(v.text||'未收到正文'),v.failed?'warn':'');break
-   case 'live.transcript.rejected':responsePending=false;notice('转写未获接收，请检查会话','warn');break
+     {const body=v.text||t('ui.live.no_body')
+      log(v.failed?t('ui.live.reply_failed',{text:body}):t('ui.live.reply_ok',{text:body}),v.failed?'warn':'')}
+     break
+   case 'live.transcript.rejected':responsePending=false;notice(t('ui.live.rejected'),'warn');break
    case 'live.interrupted':messagePart=null;responsePending=false;break
-   default:if(e.event.includes('approval')){log('请在 CueMesh 原会话核对待批准操作','warn');notice('请在原会话核对待批准操作','warn',0)}
+   default:if(e.event.includes('approval')){log(t('ui.live.approval_log'),'warn');notice(t('ui.live.approval_notice'),'warn',0)}
  }
 }
 let liveCaption,captionTimer
@@ -419,7 +835,7 @@ function showLiveCaption(text){
    $('intro').hidden=true
    $('timeline').append(liveCaption)
  }
- liveCaption.textContent='本机预听 · '+text
+ liveCaption.textContent=t('ui.live.caption_prefix',{text})
  if(following)$('timeline').scrollTop=$('timeline').scrollHeight
  clearTimeout(captionTimer)
  captionTimer=setTimeout(clearLiveCaption,3600)
@@ -440,7 +856,9 @@ function key(action){
  }
 }
 window.receive=e=>{
+ window.__BUDDY_TELEMETRY__?.record('in',e)
  if(e.op==='rtc_caption'){showLiveCaption(e.text);return}
+ if(e.op==='tts_barge_in'){stopLocalSpeech();return}
  if(e.op.startsWith('rtc_')){window.buddyPeer(e);return}
  const msg=e.message||''
  if(e.op==='level'){audioLevel(e);return}
@@ -452,28 +870,30 @@ window.receive=e=>{
  }
  switch(e.op){
    case 'ready':
-     if(navigator.platform.startsWith('Mac'))$('preset').textContent='填入 F13–F20 组合'
+     if(navigator.platform.startsWith('Mac'))$('preset').textContent=t('ui.keys.preset_mac')
      online=e.online;ready=e.inputs.length>0;localDecoder=e.available;exchange=e.exchange||''
      choice=e.choice;localOnly=e.localOnly;limit=e.only;hotkeys=e.hotkeys
-     prefs=e.prefs;installed=e.heliumInstalled;canArm=e.canArm
-     $('device').add(new Option(e.inputs.length?'系统默认输入':'没有可用输入',''))
+     prefs={language:'auto',...e.prefs};installed=e.heliumInstalled;canArm=e.canArm;canUndo=!!e.canUndo
+     if(e.build?.display){$('buildVersion').textContent=t('ui.build.label',{version:e.build.display});$('buildVersion').title=e.build.display}
+     $('language').value=prefs.language||'auto'
+     $('device').add(new Option(e.inputs.length?t('ui.device.default'):t('ui.device.none'),''))
      for(const name of e.inputs)$('device').add(new Option(name,name))
      $('testFiles').hidden=!e.files.length
      e.files.forEach((name,index)=>{
        const btn=document.createElement('button')
-       btn.textContent='录音 · '+name.replace(/\.wav$/i,'')
+       btn.textContent=t('ui.sample.recording',{name:name.replace(/\.wav$/i,'')})
        btn.onclick=()=>dispatch('file',{index})
        $('recordings').append(btn)
      })
      if(e.files.length===1){
        const btn=document.createElement('button')
-       btn.textContent='试听本地样本'
+       btn.textContent=t('ui.sample.listen')
        btn.onclick=()=>{panel();dispatch('playback',{index:0})}
        $('recordings').append(btn)
      }
      if(e.files.length===1&&!localOnly){
        const btn=document.createElement('button')
-       btn.textContent='用样本测试 Codex 通话'
+       btn.textContent=t('ui.sample.test_call')
        btn.onclick=()=>dispatch('test_call',{index:0})
        $('recordings').append(btn)
      }
@@ -483,118 +903,248 @@ window.receive=e=>{
    case 'keys':
      hotkeys=e.hotkeys
      if(e.error)$('conflict').textContent=e.error
-     else{renderKeys(hotkeys);notice('快捷键已保存','good')}
+     else{renderKeys(hotkeys);notice(t('ui.keys.saved'),'good')}
      break
-   case 'limited':limit=e.only;notice('仅允许操作此窗口');break
+   case 'limited':limit=e.only;notice(t('ui.limit.notice'));break
    case 'catalog':renderCatalog(e);break
    case 'configured':{
      const changed=e.prefs.sounds!==prefs.sounds
-     choice=e.choice;prefs=e.prefs;armed=false
+     choice=e.choice;prefs={language:'auto',...e.prefs};armed=false
+     $('language').value=prefs.language||'auto'
+     if(!prefs.sounds){stopRing();stopLocalSpeech()}
      if(changed&&prefs.sounds)sound('mic-on')
-     if(page==='modelsPanel'){panel('chat');notice('语音与执行设置已更新')}
+     if(e.quick){
+       const labelModel=e.choice.model||e.choice.agent
+       notice(t('ui.models.switched',{model:labelModel}),'good',2600)
+     }else if(page==='modelsPanel'){panel('chat');notice(t('ui.models.saved'))}
      break
    }
    case 'armed':armed=e.value;break
-   case 'direct':armed=false;busy=true;log('正在执行 · '+(msg.split(' · 请在')[0]||''),'note',false);break
-   case 'live_plan':responsePending=false;messagePart=null;break
-   case 'binding':busy=true;target=e.name+' · '+e.pid;break
-   case 'computer_bound':
-     busy=true;target=e.name+' · '+e.pid
-     $('route').textContent=e.binding;$('route').title=e.binding
-     log('仅操作 '+target,'note',false)
+   case 'direct':
+     armed=false;busy=true;cancelPendingAck()
+     {const line=t('ui.result.executing',{text:stripReviewSuffix(msg)})
+      setMood('act',line)
+      log(line,'note',false)}
      break
+   case 'live_plan':responsePending=false;messagePart=null;break
+   case 'binding':busy=true;target=e.name+' · '+e.pid;setMood('act',t('ui.result.connecting',{name:e.name}));break
+   case 'exec_island':
+     execIslandActive=!!e.active
+     if(execIslandActive)closeQuickOverlay()
+     if(!execIslandActive){islandMode={roi:false,burst:false,coach:false};if(!activeAlert)islandDrawerOpen=false}
+     syncExecIsland()
+     shape()
+     break
+   case 'island_mode':
+     islandMode={roi:!!e.roi,burst:!!e.burst,coach:!!e.coach}
+     syncExecIsland()
+     break
+   case 'schedules':
+     schedules=Array.isArray(e.items)?e.items:[]
+     syncExecIsland()
+     shape()
+     break
+   case 'schedule_fired':
+     activeAlert={item:e.item,needs_confirm:!!e.needs_confirm,message:e.message||''}
+     islandDrawerOpen=false
+     closeQuickOverlay()
+     if(e.message)say(e.message,{priority:'high'})
+     if(e.message)log(e.message,e.needs_confirm?'warn':'good')
+     syncExecIsland()
+     shape()
+     break
+   case 'computer_bound':{
+     busy=true;target=e.name+' · '+e.pid;cancelPendingAck()
+     rawBinding=e.binding||'';formatRouteText()
+     const bound=window.buddySpeechStyle?window.buddySpeechStyle.bound(e.name):{spoken:'',pill:t('speech.pill.acting_app',{app:e.name})}
+     setMood('act',bound.pill)
+     if(bound.spoken)say(bound.spoken,{priority:'normal',minGapMs:2800})
+     transientLog(t('ui.result.locked',{name:e.name}))
+     break
+   }
    case 'preview_binding':
-     $('route').textContent=e.binding;$('route').title=e.binding
+     rawBinding=e.binding||'';formatRouteText()
      break
    case 'focus_review':
-     approval(msg,e.id)
+     approval(msg,e.id);cancelPendingAck()
+     setMood('error',t('ui.result.focus_review'))
+     say(window.buddySpeechStyle?window.buddySpeechStyle.focusReview():t('speech.focus_review'),{priority:'high'})
      log(msg,'warn')
      break
    case 'focus_review_ended':
-     if(reviewId===e.id)approval()
+     if(reviewId===e.id){approval();setMood('act',t('ui.result.continuing'))}
      break
    case 'computer_status':
-     if(page==='chat')log(msg,'note',false)
-     else notice(msg,'',3600)
+     setMood('act',msg)
+     if(msg&&window.buddySpeechStyle?.shouldSpeakComputerStatus(msg))say(msg,{priority:'low',minGapMs:4500})
+     if(page==='chat')transientLog(msg)
+     else if($('island').hidden)notice(msg,'',3200)
      break
-   case 'bound':$('route').textContent=e.binding;$('route').title=e.binding;break
+   case 'bound':rawBinding=e.binding||'';formatRouteText();break
    case 'starting':
-     kind=e.kind;listening=muted=speaking=sampleOutput=false;resetOrb()
-     if(kind==='file')notice('正在回放测试录音…','',0)
+     kind=e.kind;listening=muted=speaking=sampleOutput=false;stopLocalSpeech();resetOrb()
+     if(kind==='rtc'){startRing();setMood('think',t('ui.notice.dialing'));notice(t('ui.notice.dialing'),'',0)}
+     if(kind==='file')notice(t('ui.notice.playback'),'',0)
      if(kind==='rtc'&&page==='settings')panel()
      break
-   case 'listening':listening=true;if(!e.sample)sound(e.rtc?'call-connect':'mic-on');break
+   case 'listening':
+     stopRing()
+     listening=true
+     if(!e.sample){
+       if(e.rtc&&prefs.sounds&&!silent&&window.playBuddyConnected)window.playBuddyConnected()
+       else sound(e.rtc?'call-connect':'mic-on')
+     }
+     if(!e.sample&&!e.fixture){
+       const greet=window.buddySpeechStyle?window.buddySpeechStyle.greeting(!!e.rtc):{spoken:e.rtc?'':t('speech.greet.local'),notice:e.rtc?t('speech.greet.rtc_notice'):t('speech.greet.local'),pill:t('speech.pill.listening')}
+       setMood('listen',greet.pill,3200)
+       if(greet.spoken&&kind!=='ptt')say(greet.spoken,{priority:'normal'})
+       notice(greet.notice,'good',4200)
+       log(greet.notice,'note',false)
+     }
+     break
    case 'sample_output':sampleOutput=true;resetOrb();break
    case 'mute':if(muted!==e.muted)sound(e.muted?'mic-off':'mic-on');muted=e.muted;if(!speaking)resetOrb();break
-   case 'output':if(silent!==e.muted)sound(e.muted?'speaker-off':'speaker-on');silent=e.muted;if(silent&&speaking)resetOrb();break
+   case 'output':
+     if(silent!==e.muted)sound(e.muted?'speaker-off':'speaker-on')
+     silent=e.muted
+     window.setBuddySpeechMuted?.(silent)
+     if(silent){stopRing();stopLocalSpeech();if(speaking)resetOrb()}
+     break
    case 'partial':
+     if(localSpeaking&&e.text&&e.text.trim().length>=2)stopLocalSpeech()
      if(draft||localOnly&&localHint&&page!=='chat')break
+     if(e.text&&e.text.trim()){
+       partialPreview=e.text.trim()
+       clearTimeout(partialTimer)
+       partialTimer=setTimeout(()=>{partialPreview='';refresh()},2600)
+     }
      if(page==='chat'){
         if(!transcript)transcript=log(' ','note',false)
         transcript.textContent=e.text
-     }else if(!pending&&!busy)notice(e.text,'',2400)
+     }
      break
    case 'user':
+     clearPartialPreview()
+     stopLocalSpeech()
+     lastUserText=e.text||''
      transcript?.remove();transcript=null
      following=true;log(e.text,'mine',false);notice()
      break
-   case 'request_consent':busy=false;consent(e);break
-   case 'draft_cleared':consent();break
+   case 'request_consent':busy=false;cancelPendingAck();setMood('think',t('ui.pill.waiting_confirm'));say(window.buddySpeechStyle?window.buddySpeechStyle.consent(false):t('speech.consent.request'),{priority:'normal',minGapMs:2500});consent(e);break
+   case 'draft_cleared':setMood('','');consent();break
    case 'local_limit':
      armed=false
      busy=false
      if(!localHint){
-       log('仅限本机。这条指令超出本机能力，未发送或执行。','note',false)
-       if($('island').hidden&&page!=='chat')notice('仅支持本机指令，未执行','',3100)
+       log(t('ui.local_limit.log'),'note',false)
+       if($('island').hidden&&page!=='chat')notice(t('ui.local_limit.notice'),'',3100)
      }
      localHint=true
      break
-   case 'assistant':log('模型回复 · '+msg);break
-   case 'working':busy=true;approval();$('clear').hidden=true;notice();break
-   case 'status':if(page!=='chat'||!busy)notice(msg);else log(msg,'note',false);break
-   case 'quiet':responsePending=false;resetOrb();notice(msg);break
+   case 'assistant':
+     setMood('done',shortStep(msg,26),4000)
+     say(msg,{priority:'high'})
+     log(t('ui.result.reply_prefix',{msg}));break
+   case 'working':{
+     clearPartialPreview();closeQuickOverlay()
+     busy=true;approval();$('clear').hidden=true;notice()
+     if(e.undo){
+       cancelPendingAck()
+       setMood('act',t('ui.result.undoing'))
+       break
+     }
+     const ackText=(typeof e.goal==='string'&&e.goal.trim())?e.goal.trim():lastUserText
+     if(typeof e.goal==='string'&&e.goal.trim())lastUserText=ackText
+     const ack=window.buddySpeechStyle?window.buddySpeechStyle.ack(ackText):{spoken:t('speech.ack.generic'),pill:t('speech.pill.working'),app:''}
+     setMood('think',ack.pill)
+     sayDelayedAck(ack.spoken,240,{minGapMs:2600,onSpoken:()=>window.buddySpeechStyle?.markAckSpoken?.(ack.app)})
+     break
+   }
+   case 'task_queue':
+     queuedTasks=Number(e.count)||0
+     if(e.added){
+       log(t('ui.queue.added',{pos:e.position,text:shortStep(e.added,30)}),'note',false)
+       say(t('ui.queue.spoken'),{priority:'normal',minGapMs:2000})
+     }else if(e.started){
+       lastUserText=e.started
+       log(t('ui.queue.started',{text:shortStep(e.started,30)}),'note',false)
+     }
+     break
+   case 'status':
+     if(e.transient||busy){
+       if(page==='chat')transientLog(msg)
+       else if($('island').hidden)notice(msg,'',2600)
+     }else if(page!=='chat')notice(msg)
+     else log(msg,'note',false)
+     break
+   case 'ignored':
+     armed=false;busy=false;cancelPendingAck();clearTransientLog();setMood('','')
+     break
+   case 'quiet':responsePending=false;stopLocalSpeech();resetOrb();notice(msg);break
    case 'result':
-     armed=false;localHint=false
-     if(e.unbound){target='';$('route').textContent=''}
+     armed=false;localHint=false;clearTransientLog()
+     if(typeof e.can_undo==='boolean')canUndo=e.can_undo
+     if(e.unbound){target='';rawBinding='';formatRouteText()}
      busy=false;approval(e.pending?msg:'',e.review_id)
      $('clear').hidden=!e.overlay
-     if(!e.pending){
-        log(e.visual?msg+' · '+e.actions+' 次操作':msg,e.warning?'warn':e.verified?'good':'')
-        if(page!=='chat'||e.overlay)notice(msg,e.warning?'warn':e.verified?'good':'',e.overlay?0:4800)
+     if(e.pending){
+       cancelPendingAck()
+       setMood('think',t('ui.pill.waiting_confirm'))
+       say(window.buddySpeechStyle?window.buddySpeechStyle.consent(true):t('speech.consent.plan'),{priority:'high'})
+     }else{
+        cancelPendingAck()
+        const donePrefix=e.warning?t('ui.result.warn_prefix'):e.undone?t('ui.result.undone_prefix'):t('ui.result.done_prefix')
+        setMood(e.warning?'error':'done',donePrefix+shortStep(msg,22),4600)
+        say(msg,{priority:'high'})
+        log(e.visual?t('ui.result.actions_log',{msg,n:e.actions}):msg,e.warning?'warn':(e.verified||e.undone)?'good':'')
+        if(page!=='chat'||e.overlay)notice(msg,e.warning?'warn':(e.verified||e.undone)?'good':'',e.overlay?0:4200)
         else notice()
      }
      break
    case 'lost':case 'warning':
-     notice(msg,'warn',6400);log(msg,'warn')
+     setMood('error',shortStep(msg,26),4600)
+     say(msg,{priority:'high',minGapMs:3000})
+     if(page!=='chat')notice(msg,'warn',6400)
+     log(msg,'warn')
      if(page==='modelsPanel')$('catalogStatus').textContent=msg
      break
    case 'plan_failed':
-     armed=false
-     target='';$('route').textContent=''
-     busy=false;approval();notice(msg,'warn',6200);log(msg,'warn');break
+     armed=false;clearTransientLog()
+     if(typeof e.can_undo==='boolean')canUndo=e.can_undo
+     target='';rawBinding='';formatRouteText()
+     busy=false;approval()
+     setMood('error',t('ui.result.paused_prefix',{text:shortStep(msg,22)}),5200)
+     say(msg,{priority:'high'})
+     if(page!=='chat')notice(msg,'warn',6200)
+     log(msg,'warn');break
    case 'ended':
+     clearPartialPreview();clearTransientLog();stopRing();stopLocalSpeech();setMood('','')
      if(['mic','rtc','ptt'].includes(kind)&&listening)sound(kind==='rtc'?'call-end':'mic-off')
-     if(kind==='file'&&!busy&&!localHint)notice()
-     kind='';listening=muted=speaking=responsePending=sampleOutput=false;resetOrb()
+     if((kind==='file'||(kind==='rtc'&&!listening))&&!busy&&!localHint)notice()
+     kind='';listening=muted=speaking=localSpeaking=responsePending=sampleOutput=false;resetOrb()
      clearTimeout(outputTimer);transcript?.remove();transcript=null;messagePart=null
-     if(e.error){notice(e.error,'warn',6800);log(e.error,'warn')}
+     if(e.error){if(page!=='chat')notice(e.error,'warn',6800);log(e.error,'warn')}
      break
    case 'stopped':
+     clearPartialPreview();clearTransientLog();stopRing();stopLocalSpeech()
      if(busy||pending||draft||responsePending)sound('mic-off')
      armed=false;localHint=false;consent();resetOrb()
-     target='';busy=responsePending=false;approval();$('route').textContent='';$('clear').hidden=true
+     target='';rawBinding='';formatRouteText();busy=responsePending=false;approval();$('clear').hidden=true
      transcript?.remove();transcript=null
-     {const status=(e.paused?'已暂停后续操作':'已停止后续操作')+(e.uncertain?'，已发出的操作待核实':'')
+     {const status=(e.paused?t('ui.stop.paused'):t('ui.stop.stopped'))+(e.uncertain?t('ui.stop.uncertain'):'')
+      const spokenStop=window.buddySpeechStyle?window.buddySpeechStyle.stopped(!!e.paused,!!e.uncertain):status
+      setMood(e.uncertain?'error':'done',status,3000)
+      say(spokenStop,{priority:'high'})
       if(e.uncertain)log(status,'warn')
       notice(status,e.uncertain?'warn':'',e.uncertain?6200:2400)}
      break
-   case 'released':if(!e.ok)log('窗口授权释放未获确认，请核对','warn');break
+   case 'released':if(!e.ok)log(t('ui.released.unconfirmed'),'warn');break
    case 'backend':log(msg,'note');break
-   case 'agent':target='';$('route').textContent=e.pid?'CueMesh · DCC 进程 '+e.pid:'CueMesh · 未绑定应用';break
-   case 'session':$('session').textContent='会话 '+e.id;break
+   case 'agent':target='';rawBinding=e.pid?t('ui.agent.bound_pid',{pid:e.pid}):t('ui.agent.unbound');formatRouteText();break
+   case 'session':$('session').textContent=t('ui.session.label',{id:e.id});break
    case 'new_session':
-     sound('pin-drop');armed=false
-     localHint=false;consent()
+     sound('pin-drop');armed=false;canUndo=false;clearPartialPreview();clearTransientLog()
+     localHint=false;consent();target='';rawBinding='';formatRouteText()
      for(const item of logs)item.remove()
      logs.length=notices.length=0;messagePart=null;limit=e.only||null
      $('session').textContent='';$('intro').hidden=false;$('entry').value=''
@@ -603,12 +1153,31 @@ window.receive=e=>{
  }
  refresh()
 }
-$('pet').onpointerdown=e=>{if(e.button===0)dispatch('drag')}
-document.oncontextmenu=e=>{e.preventDefault();if(e.target.closest('#pet,#tools'))panel('settings')}
+$('pet').onpointerdown=e=>{if(e.button===0){$('petMenu').hidden=true;dispatch('drag')}}
+document.addEventListener('pointerdown',e=>{
+ if(!$('petMenu').hidden&&!e.target.closest('#petMenu')){$('petMenu').hidden=true;shape()}
+ if(quickOpen&&!e.target.closest('#quickModels,#picker')){toggleQuickModels(false)}
+})
+document.oncontextmenu=e=>{
+ e.preventDefault()
+ if(e.target.closest('#pet,#tools')){
+   quickOpen=false;$('quickModels').hidden=true;$('picker').setAttribute('aria-expanded','false')
+   $('petMenu').hidden=!$('petMenu').hidden
+   refresh()
+ }
+}
+$('menuVoice').onclick=()=>{$('petMenu').hidden=true;$('voice').click()}
+$('menuUndo').onclick=()=>{$('petMenu').hidden=true;dispatch('undo')}
+$('menuModel').onclick=()=>{$('petMenu').hidden=true;panel('chat');toggleQuickModels(true)}
+$('menuLimit').onclick=()=>{$('petMenu').hidden=true;dispatch('limit')}
+$('menuSettings').onclick=()=>{$('petMenu').hidden=true;panel('settings')}
+$('menuExit').onclick=()=>{$('petMenu').hidden=true;dispatch('close')}
+$('undoBtn').onclick=$('noticeUndo').onclick=()=>dispatch('undo')
+$('openFullModels').onclick=()=>panel('modelsPanel')
 $('editor').onclick=()=>dispatch('new_chat')
 $('voice').onclick=()=>{
  if(!$('island').hidden){dispatch('hangup');return}
- if(!ready||(prefs.speech!=='codex'&&!localDecoder)){panel('chat');notice($('testFiles').hidden?'麦克风或语音模型不可用，可以输入文字':'录音回放 · 麦克风已禁用');return}
+ if(!ready||(prefs.speech!=='codex'&&!localDecoder)){panel('chat');notice($('testFiles').hidden?t('ui.notice.voice_unavailable'):t('ui.notice.replay_no_mic'));return}
  dispatch('listen',{device:$('device').value})
 }
 $('bell').onclick=()=>panel(page==='messages'?'':'messages')
@@ -617,7 +1186,8 @@ $('hideMessages').onclick=$('fold').onclick=()=>panel()
 $('summary').onclick=()=>{notice();panel('chat')}
 $('back').onclick=()=>panel(page==='keysPanel'?'settings':'chat')
 $('gear').onclick=()=>panel('settings')
-$('picker').onclick=$('configure').onclick=()=>panel('modelsPanel')
+$('picker').onclick=()=>toggleQuickModels()
+$('configure').onclick=()=>panel('modelsPanel')
 $('keysButton').onclick=()=>panel('keysPanel')
 $('saveKeys').onclick=()=>dispatch('hotkeys',{bindings:Object.fromEntries(Array.from($('keys').querySelectorAll('input'),el=>[el.dataset.function,el.value.trim()]))})
 $('preset').onclick=()=>{
@@ -626,18 +1196,37 @@ $('preset').onclick=()=>{
    const i=ids.indexOf(el.dataset.function)
    if(i>=0)el.value=navigator.platform.startsWith('Mac')&&i>=8?'Ctrl+Shift+F'+(i+5):'F'+(13+i)
  }
- $('conflict').textContent='保存后生效。确认操作需自行分配快捷键。'
+ $('conflict').textContent=t('ui.keys.preset_notice')
 }
 $('arm').onclick=()=>dispatch('arm_fixture')
 $('computer').onclick=()=>computerChoice(!computer)
 $('direct').onclick=()=>applySettings({direct:!prefs.direct,computer:false,call_control:false})
 $('sounds').onclick=()=>applySettings({sounds:!prefs.sounds})
+$('language').onchange=()=>applySettings({language:$('language').value})
 for(const b of $('sources').children)b.onclick=()=>chooseRoute(b.dataset.route,true)
-$('pickHelium').onclick=()=>requestCatalog(heliumAgent)
-$('pickClaude').onclick=()=>requestCatalog('claude-code')
-$('pickCodex').onclick=()=>requestCatalog('codex')
+$('pickHelium').onclick=()=>selectRuntime(heliumAgent)
+$('pickClaude').onclick=()=>selectRuntime('claude-code')
+$('pickCodex').onclick=()=>selectRuntime('codex')
 $('shareText').onchange=describeRoute
 $('stop').onclick=()=>dispatch('stop')
+$('execStop').onclick=()=>$('stop').click()
+$('execMic').onclick=()=>$('mic').click()
+$('execText').onclick=()=>{islandDrawerOpen=false;dispatch('expand_island')}
+$('execDrawerBtn').onclick=$('islandTimerChip').onclick=()=>{islandDrawerOpen=!islandDrawerOpen;syncExecIsland();shape()}
+$('restTimerChip').onclick=()=>{islandDrawerOpen=true;syncExecIsland();shape()}
+$('islandAlertDismiss').onclick=()=>{
+ const id=activeAlert?.item?.id
+ const needsConfirm=!!activeAlert?.needs_confirm
+ activeAlert=null
+ if(id)dispatch(needsConfirm?'schedule_confirm':'schedule_dismiss',needsConfirm?{id,approve:false}:{id})
+ syncExecIsland();shape()
+}
+$('islandAlertRun').onclick=()=>{
+ const id=activeAlert?.item?.id
+ activeAlert=null
+ if(id)dispatch('schedule_confirm',{id,approve:true})
+ syncExecIsland();shape()
+}
 $('exit').onclick=()=>dispatch('close')
 $('mic').onclick=()=>dispatch('mute',{muted:!muted})
 $('speaker').onclick=()=>dispatch('output',{muted:!silent})
@@ -646,7 +1235,7 @@ $('call').onclick=()=>dispatch('call',{device:$('device').value})
 $('interrupt').onclick=()=>dispatch('interrupt')
 $('device').onchange=()=>dispatch('device',{name:$('device').value})
 $('limit').onclick=()=>dispatch('limit')
-$('runtime').onchange=()=>requestCatalog($('runtime').value)
+$('runtime').onchange=()=>selectRuntime($('runtime').value)
 $('reload').onclick=()=>requestCatalog($('runtime').value||choice.agent)
 $('done').onclick=()=>{
  if(!catalog||catalog.choice.agent!==requested)return
@@ -663,17 +1252,17 @@ $('allowComputer').onclick=()=>resumeDraft(true)
 $('dismiss').onclick=()=>{if(draft)dispatch('dismiss',{id:draft})}
 $('help').onclick=()=>{
  panel('chat')
- log('说出完整目标，比如“打开 Maya，在里面创建三个小球”。直接模式会执行明确的常规操作。说“停止”可阻止后续步骤，挂断会结束通话。','note')
+ log(t('ui.help.text'),'note')
 }
-$('list').onclick=()=>{panel('chat');submit('显示控件')}
+$('list').onclick=()=>{panel('chat');submit(t('ui.cmd.list'))}
 function sendReview(approve){
  if(pending)dispatch(typeof reviewId==='string'?'focus_review':'review',{id:reviewId,approve})
 }
 $('confirm').onclick=()=>sendReview(true)
 $('cancel').onclick=()=>sendReview(false)
-$('clear').onclick=()=>submit('清除')
+$('clear').onclick=()=>submit(t('ui.cmd.clear'))
 $('send').onclick=()=>{const text=$('entry').value.trim();if(text){submit(text);$('entry').value='';$('entry').style.height=''}}
 $('entry').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(72,e.target.scrollHeight)+'px'}
 $('entry').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('send').click()}}
-document.onkeydown=e=>{if(e.key==='Escape'&&!e.isComposing){if(busy||pending||draft||responsePending)dispatch('stop');else panel()}}
+document.onkeydown=e=>{if(e.key==='Escape'&&!e.isComposing){if(!$('petMenu').hidden||quickOpen){closeQuickOverlay();shape()}else if(busy||pending||draft||responsePending)dispatch('stop');else panel()}}
 dispatch('ready')

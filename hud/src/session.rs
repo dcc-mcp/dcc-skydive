@@ -27,7 +27,8 @@ impl Fence {
         let gate = self.0.lock().unwrap();
         ensure!(
             gate.mode() == dcc_skydive::Mode::Control && gate.generation() == self.1,
-            "已停止，未发送后续操作"
+            "{}",
+            tr!("computer.session_stopped")
         );
         Ok(())
     }
@@ -69,9 +70,7 @@ impl Session {
                     "provider=dcc-cua runtime={VERSION} pid={} hwnd={}",
                     host.target.pid, host.target.window_id
                 );
-                emit(
-                    json!({"op":"bound","binding":label,"message":"已绑定窗口，请说出或输入指令"}),
-                );
+                emit(json!({"op":"bound","binding":label,"message":tr!("computer.session_bound")}));
             }
             let mut machine = Machine {
                 scope,
@@ -92,6 +91,9 @@ impl Session {
                 match machine.run(&mut host, intent, &caption).await {
                     Ok(mut result) => {
                         result["op"] = json!("result");
+                        if !result["mutated"].is_boolean() {
+                            result["mutated"] = json!(false);
+                        }
                         result["elapsed"] = json!(start.elapsed().as_millis());
                         emit(result)
                     }
@@ -100,7 +102,7 @@ impl Session {
                         machine.grid = None;
                         let failed = e.is::<TransportError>();
                         emit(
-                            json!({"op":if failed{"lost"}else{"result"},"warning":true,"message":format!("{e:#}")}),
+                            json!({"op":if failed{"lost"}else{"result"},"warning":true,"mutated":false,"message":format!("{e:#}")}),
                         );
                         if failed {
                             break;
@@ -116,7 +118,7 @@ impl Session {
     pub fn submit(&self, intent: Intent, caption: String) -> Result<()> {
         self.tx
             .try_send((intent, caption))
-            .map_err(|_| anyhow::anyhow!("窗口忙或已断开，请重新选择目标"))
+            .map_err(|_| anyhow::anyhow!("{}", tr!("computer.session_busy")))
     }
 }
 
@@ -124,7 +126,7 @@ impl Session {
 struct TransportError;
 impl std::fmt::Display for TransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "窗口连接已关闭，请先核对结果")
+        f.write_str(&tr!("computer.session_closed"))
     }
 }
 impl std::error::Error for TransportError {}
@@ -168,7 +170,8 @@ impl Grid {
     fn zoom(self, n: u8) -> Result<Self> {
         ensure!(
             (1..=81).contains(&n) && self.depth < 2,
-            "请重新显示完整网格"
+            "{}",
+            tr!("computer.session_grid_zoom_first")
         );
         let [x, y, w, h] = self.visible;
         let col = i32::from((n - 1) % 9);
@@ -181,7 +184,8 @@ impl Grid {
         ];
         ensure!(
             visible[2] >= 54 && visible[3] >= 54,
-            "网格已经很小，请直接说出编号"
+            "{}",
+            tr!("computer.session_grid_too_small")
         );
         Ok(Self {
             visible,
@@ -193,13 +197,14 @@ impl Grid {
     fn pixel(self, n: u8, s: &Value) -> Result<Value> {
         ensure!(
             (1..=81).contains(&n) && self.valid(source(s)?),
-            "网格过期或窗口尺寸已改变"
+            "{}",
+            tr!("computer.session_grid_expired")
         );
         let axis = |key: &str, i: usize, cell: u8| -> Result<u64> {
             let pixels = s["coordinate_space"][key]
                 .as_u64()
                 .filter(|v| (9..100000).contains(v))
-                .context("尺寸无效")?;
+                .context(tr!("computer.session_grid_invalid_size"))?;
             let rel = f64::from(self.visible[i] - self.source[i])
                 + f64::from(self.visible[i + 2]) * f64::from(2 * cell + 1) / 18.;
             Ok((rel * pixels as f64 / f64::from(self.source[i + 2])).floor() as u64)
@@ -211,17 +216,19 @@ impl Grid {
 fn nodes(tree: &Value) -> Result<&[Value]> {
     ensure!(
         tree["root"]["accessibility_available"] == true && tree["root"]["degraded"] != true,
-        "此窗口未提供控件，需手动切换至键鼠模式"
+        "{}",
+        tr!("computer.session_control_no_tree")
     );
     Ok(tree["root"]["elements"]
         .as_array()
-        .context("未找到控件列表")?)
+        .context(tr!("computer.session_control_no_list"))?)
 }
 pub(crate) fn pick<'a>(tree: &'a Value, name: &str) -> Result<&'a Value> {
     let key = normalize(name);
     ensure!(
         !key.is_empty() && tree["root"]["truncated"] != true,
-        "控件名称为空或列表不完整"
+        "{}",
+        tr!("computer.session_control_empty")
     );
     let mut items: Vec<_> = nodes(tree)?
         .iter()
@@ -238,14 +245,19 @@ pub(crate) fn pick<'a>(tree: &'a Value, name: &str) -> Result<&'a Value> {
     }
     ensure!(
         items.len() == 1,
-        "没有唯一匹配的可用控件「{name}」，可先说“显示控件”"
+        "{}",
+        tr!("computer.session_control_no_match", name = name)
     );
     Ok(items[0])
 }
 fn rect(obj: &Value) -> Result<Rect> {
     let [x, y, w, h] =
         ["x", "y", "width", "height"].map(|k| obj[k].as_f64().unwrap_or_default().round() as i32);
-    ensure!(w > 0 && h > 0, "窗口尺寸无效");
+    ensure!(
+        w > 0 && h > 0,
+        "{}",
+        tr!("computer.session_window_size_invalid")
+    );
     Ok([x, y, w, h])
 }
 fn label_list(snapshot: &Value) -> Result<String> {
@@ -268,7 +280,11 @@ fn label_list(snapshot: &Value) -> Result<String> {
             }
         }
     }
-    ensure!(!names.is_empty(), "没有可用的命名控件");
+    ensure!(
+        !names.is_empty(),
+        "{}",
+        tr!("computer.session_control_no_palette")
+    );
     Ok(names.join(" · ").chars().take(460).collect())
 }
 
@@ -276,17 +292,22 @@ fn source(s: &Value) -> Result<Rect> {
     let rect: Rect = serde_json::from_value(s["coordinate_space"]["source_rect"].clone())?;
     ensure!(
         s["coordinate_space"]["kind"] == "exact_window_image_pixels" && rect[2] > 0 && rect[3] > 0,
-        "没有目标窗口的有效坐标"
+        "{}",
+        tr!("computer.session_invalid_coords")
     );
     Ok(rect)
 }
 fn point(n: u8, s: &Value) -> Result<Value> {
-    ensure!((1..=81).contains(&n), "网格编号范围为 1–81");
+    ensure!(
+        (1..=81).contains(&n),
+        "{}",
+        tr!("computer.session_grid_range")
+    );
     let dim = |k: &str, cell: u8| -> Result<u64> {
         let size = s["coordinate_space"][k]
             .as_u64()
             .filter(|n| *n >= 9 && *n < 100000)
-            .context("无法使用此窗口尺寸")?;
+            .context(tr!("computer.session_invalid_size"))?;
         Ok(size * (2 * cell as u64 + 1) / 18)
     };
     Ok(json!({"x":dim("width",(n-1)%9)?,"y":dim("height",(n-1)/9)?}))
@@ -299,7 +320,8 @@ fn preview(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
     if let Action::Batch(steps) = action {
         ensure!(
             (2..=8).contains(&steps.len()) && steps.iter().all(|a| a.label().is_some()),
-            "无效的多步操作"
+            "{}",
+            tr!("computer.session_batch_missing_steps")
         );
         return steps
             .iter()
@@ -311,22 +333,33 @@ fn preview(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
         let e = pick(s, name)?;
         ensure!(
             e["policy_tier"] == "task_grant" && e["process_id"].as_u64().is_some_and(|pid| pid > 0),
-            "该控件需要额外权限，请手动处理"
+            "{}",
+            tr!("computer.session_control_no_extra_perm")
         );
         ensure!(
             e["element_identity"].is_string() && e["element_token"].is_string(),
-            "缺少目标控件身份"
+            "{}",
+            tr!("computer.session_control_missing_id")
         );
         match action {
             Action::Fill(..) => ensure!(
                 e["value_pattern_available"] == true && e["value"].is_string(),
-                "此字段不支持可靠的内容回读"
+                "{}",
+                tr!("computer.session_control_no_background_fill")
             ),
             Action::Toggle(_) | Action::Check(..) => {
-                ensure!(e["checked"].is_boolean(), "此控件不支持勾选回读")
+                ensure!(
+                    e["checked"].is_boolean(),
+                    "{}",
+                    tr!("computer.session_control_no_background_check")
+                )
             }
             Action::Click(_) => {
-                ensure!(e["invoke_pattern_available"] == true, "控件不支持后台点击")
+                ensure!(
+                    e["invoke_pattern_available"] == true,
+                    "{}",
+                    tr!("computer.session_control_no_background_click")
+                )
             }
             _ => unreachable!(),
         }
@@ -342,7 +375,8 @@ fn preview(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
         if matches!(action, Action::Point(..) | Action::Drag(..)) {
             ensure!(
                 grid.is_some_and(|g| g.valid(rect)),
-                "请先说“显示网格”，再按编号操作"
+                "{}",
+                tr!("computer.input_no_grid")
             );
         }
         Ok(json!([rect, s["target"]["window_title"]]))
@@ -355,7 +389,10 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
         body["action"]["modifiers"] = json!(modifiers);
         return Ok(body);
     }
-    let coord = |index| grid.context("请先显示网格")?.pixel(index, s);
+    let coord = |index| {
+        grid.context(tr!("computer.session_grid_needed"))?
+            .pixel(index, s)
+    };
     let mut body = json!({"observation_id":s["observation_id"]});
     let mut a = json!({"action":action.name(),"intent":"DCC Buddy · user-confirmed voice command"});
     if let Some(label) = action.label() {
@@ -378,7 +415,7 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
             }
             Action::Keys(k) | Action::Sequence(k) => a["keys"] = json!(k),
             Action::Hold(keys, duration) => {
-                let (key, mods) = keys.split_last().context("按键为空")?;
+                let (key, mods) = keys.split_last().context(tr!("computer.input_no_key"))?;
                 a["keys"] = json!([key]);
                 a["modifiers"] = json!(mods);
                 a["duration_ms"] = json!(duration);
@@ -402,7 +439,11 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
                     "move" => (),
                     "right_click" => a["button"] = json!("right"),
                     "middle_click" => {
-                        ensure!(cfg!(windows), "当前平台无法核实中键点击");
+                        ensure!(
+                            cfg!(windows),
+                            "{}",
+                            tr!("computer.input_middle_click_unsupported")
+                        );
                         a["button"] = json!("middle");
                     }
                     _ => a["button"] = json!("left"),
@@ -420,6 +461,15 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
     Ok(body)
 }
 
+fn is_mutating_action(action: &Action) -> bool {
+    match action {
+        Action::Modified(_, inner) => is_mutating_action(inner),
+        Action::Point("move", _) | Action::Scroll(_) | Action::Horizontal(_) => false,
+        Action::Batch(steps) => steps.iter().any(is_mutating_action),
+        _ => true,
+    }
+}
+
 fn satisfied(action: &Action, tree: &Value) -> Result<bool> {
     Ok(match action {
         Action::Fill(name, desired) => pick(tree, name)?["value"] == *desired,
@@ -429,7 +479,11 @@ fn satisfied(action: &Action, tree: &Value) -> Result<bool> {
 }
 
 pub(crate) fn field_parameters(action: &Action, tree: &Value) -> Result<Value> {
-    ensure!(matches!(action, Action::Fill(..)), "需要唯一的文字字段");
+    ensure!(
+        matches!(action, Action::Fill(..)),
+        "{}",
+        tr!("computer.session_control_not_unique")
+    );
     preview(action, tree, None)?;
     let mut body = params(action, tree, None)?;
     body["action"]["intent"] = json!("DCC Buddy · authorized single-window field edit");
@@ -442,7 +496,8 @@ pub(crate) fn verify(action: &Action, before: &Value, after: &Value) -> Result<(
         let b = pick(after, name)?;
         ensure!(
             a["element_identity"] == b["element_identity"],
-            "目标控件已更换，请手动核对"
+            "{}",
+            tr!("computer.session_control_changed")
         );
         let valid = match action {
             Action::Fill(_, expected) => b["value"] == *expected,
@@ -451,7 +506,7 @@ pub(crate) fn verify(action: &Action, before: &Value, after: &Value) -> Result<(
             _ => false,
         };
         if valid {
-            return Ok((true, format!("已回读确认 · {name}")));
+            return Ok((true, tr!("computer.session_control_verified", name = name)));
         }
     }
     if let Action::Click(_) = action {
@@ -464,17 +519,14 @@ pub(crate) fn verify(action: &Action, before: &Value, after: &Value) -> Result<(
         {
             return Ok((
                 false,
-                format!(
-                    "已点击，窗口显示「{}」",
-                    name.chars().take(96).collect::<String>()
+                tr!(
+                    "computer.session_click_note",
+                    text = name.chars().take(96).collect::<String>()
                 ),
             ));
         }
     }
-    Ok((
-        false,
-        "已发送，尚未确认实际效果。请核对窗口，勿重复执行".into(),
-    ))
+    Ok((false, tr!("computer.session_control_uncertain")))
 }
 
 impl Machine {
@@ -484,7 +536,11 @@ impl Machine {
         op: &crate::actions::Operation,
         plan: Option<&Pending>,
     ) -> Result<Value> {
-        ensure!(self.scope == Scope::Document, "文稿操作需要独立授权");
+        ensure!(
+            self.scope == Scope::Document,
+            "{}",
+            tr!("computer.session_doc_need_grant")
+        );
         let at = Instant::now();
         let generation = self.gate.lock().unwrap().generation();
         let state = lease
@@ -493,7 +549,8 @@ impl Machine {
             .context(TransportError)?;
         ensure!(
             state["state"]["exists"] == true && state["state"]["minimized"] != true,
-            "窗口已关闭或最小化"
+            "{}",
+            tr!("computer.session_doc_minimized")
         );
         let evidence = match (op, plan) {
             // The document helper checks the same fingerprint inside the edit.
@@ -506,14 +563,23 @@ impl Machine {
             generation,
             sequence: self.seq,
         };
-        ensure!(self.gate.lock().unwrap().observe(obs), "已停止");
+        ensure!(
+            self.gate.lock().unwrap().observe(obs),
+            "{}",
+            tr!("computer.stopped")
+        );
         if let Some(plan) = plan {
             ensure!(
                 plan.at.elapsed() < Duration::from_secs(20) && evidence == plan.before,
-                "确认过期或目标已变化，未发送"
+                "{}",
+                tr!("computer.session_doc_changed")
             );
             let observed = at.elapsed();
-            ensure!(self.gate.lock().unwrap().admit(obs), "已停止");
+            ensure!(
+                self.gate.lock().unwrap().admit(obs),
+                "{}",
+                tr!("computer.stopped")
+            );
             let fence = Fence(self.gate.clone(), generation);
             let mut result = op.execute(&lease.target, &evidence, &fence).await?;
             result["timing"] = json!([observed.as_millis(), result["dispatch"], result["verify"]]);
@@ -527,7 +593,7 @@ impl Machine {
             at: Instant::now(),
             caption: caption.clone(),
         });
-        Ok(json!({"pending":true,"message":caption}))
+        Ok(json!({"pending":true,"mutated":false,"message":caption}))
     }
     async fn observe(&mut self, lease: &mut Lease) -> Result<(Value, Observation)> {
         let generation = self.gate.lock().unwrap().generation();
@@ -546,7 +612,8 @@ impl Machine {
         };
         ensure!(
             v["observation_id"].is_string() && self.gate.lock().unwrap().observe(obs),
-            "窗口观察已过期"
+            "{}",
+            tr!("computer.session_obs_expired")
         );
         Ok((v, obs))
     }
@@ -557,14 +624,14 @@ impl Machine {
             // must still observe a new control token and admit it at the gate.
             self.pending = Some(read.admit(cmd, caption)?);
             crate::timing::mark("field_baseline_matched");
-            return Ok(json!({"pending":true,"message":caption}));
+            return Ok(json!({"pending":true,"mutated":false,"message":caption}));
         }
         if matches!(cmd, Intent::Clear | Intent::Cancel) {
             self.grid = None;
-            return Ok(json!({"message":"已清除提示和待确认操作"}));
+            return Ok(json!({"mutated":false,"message":tr!("computer.session_cleared")}));
         }
         if cmd == Intent::Confirm {
-            let mut plan = pending.context("没有等待确认的操作")?;
+            let mut plan = pending.context(tr!("computer.session_confirm_missing"))?;
             let fence = Fence(self.gate.clone(), self.gate.lock().unwrap().generation());
             fence.check()?;
             if let Action::Document(op) = &plan.action {
@@ -572,7 +639,8 @@ impl Machine {
             }
             ensure!(
                 plan.at.elapsed() < Duration::from_secs(20),
-                "确认已过期，未发送"
+                "{}",
+                tr!("computer.session_confirm_expired")
             );
             if self.scope == Scope::Pointer && cfg!(windows) {
                 let fresh = lease
@@ -581,7 +649,8 @@ impl Machine {
                     .context(TransportError)?;
                 ensure!(
                     fresh["state"]["exists"] == true && fresh["state"]["minimized"] != true,
-                    "请还原目标窗口"
+                    "{}",
+                    tr!("computer.focus_window_minimized")
                 );
                 if fresh["state"]["foreground"] != true {
                     fence.check()?;
@@ -600,14 +669,15 @@ impl Machine {
             ensure!(
                 plan.at.elapsed() < Duration::from_secs(20)
                     && preview(&plan.action, &s, self.grid)? == plan.before,
-                "确认已过期或窗口已变化，操作未发送"
+                "{}",
+                tr!("computer.session_confirm_expired_or_changed")
             );
             if let Action::Batch(ref steps) = plan.action {
                 return self.batch(lease, steps, &plan.before, s, obs).await;
             }
             if satisfied(&plan.action, &s)? {
                 return Ok(
-                    json!({"verified":true,"message":"已回读确认，当前状态已符合要求，未重复操作"}),
+                    json!({"verified":true,"mutated":false,"message":tr!("computer.session_already_satisfied")}),
                 );
             }
             let body = params(&plan.action, &s, self.grid)?;
@@ -616,7 +686,11 @@ impl Machine {
                 None => None,
             };
             self.grid = None;
-            ensure!(self.gate.lock().unwrap().admit(obs), "已停止，操作未发送");
+            ensure!(
+                self.gate.lock().unwrap().admit(obs),
+                "{}",
+                tr!("computer.session_stopped")
+            );
             let start = Instant::now();
             crate::timing::mark("dispatch_requested");
             let receipt = lease
@@ -625,8 +699,10 @@ impl Machine {
                 .context(TransportError)?;
             ensure!(
                 receipt["success"] == true && receipt["status"] == "succeeded",
-                "执行结果不确定，请手动核对"
+                "{}",
+                tr!("computer.session_result_uncertain")
             );
+            let mutated = is_mutating_action(&plan.action);
             crate::timing::mark("dispatch_ack");
             let dispatch = start.elapsed();
             let read = Instant::now();
@@ -634,7 +710,7 @@ impl Machine {
                 Some(ready) => ready.observe().await,
                 None => self.observe(lease).await.map(|(tree, _)| tree),
             }
-            .context("已发出操作，回读失败。请手动核对")?;
+            .context(tr!("computer.session_read_failed"))?;
             fence.check()?;
             if self.scope == Scope::Field {
                 field_read::validate(&plan.action, &after, lease.target.pid)?;
@@ -644,7 +720,7 @@ impl Machine {
                 crate::timing::mark("control_readback_verified");
             }
             return Ok(
-                json!({"message":message,"verified":verified,"warning":!verified,"action":plan.caption,
+                json!({"message":message,"verified":verified,"mutated":mutated,"warning":!verified,"action":plan.caption,
                 "timing":[observed.as_millis(),dispatch.as_millis(),read.elapsed().as_millis()]}),
             );
         }
@@ -653,24 +729,35 @@ impl Machine {
             Intent::Act(a) if matches!(self.scope, Scope::Field | Scope::Form) => {
                 ensure!(
                     FieldRead::scope(a)? == self.scope,
-                    "本次请求与控件授权不一致"
+                    "{}",
+                    tr!("computer.session_control_restricted")
                 );
             }
             Intent::Act(a) => {
                 ensure!(
                     self.scope != Scope::Guide,
-                    "当前为指导模式，请先明确授权控制"
+                    "{}",
+                    tr!("computer.session_guide_mode")
                 );
                 ensure!(
                     (self.scope == Scope::Controls) == a.semantic(),
-                    "请为此指令选择匹配的模式（控件或键鼠）"
+                    "{}",
+                    tr!("computer.session_control_wrong_mode")
                 );
             }
             Intent::List | Intent::Locate(_) => {
-                ensure!(self.scope != Scope::Pointer, "查找控件需使用指导或控件模式")
+                ensure!(
+                    self.scope != Scope::Pointer,
+                    "{}",
+                    tr!("computer.session_mode_controls_needed")
+                )
             }
-            Intent::Grid | Intent::Zoom(_) => ensure!(self.scope == Scope::Pointer, "请先显示网格"),
-            _ => bail!("无效指令"),
+            Intent::Grid | Intent::Zoom(_) => ensure!(
+                self.scope == Scope::Pointer,
+                "{}",
+                tr!("computer.session_grid_needed")
+            ),
+            _ => bail!("{}", tr!("computer.session_invalid_action")),
         }
         let (s, _) = self.observe(lease).await?;
         if matches!(self.scope, Scope::Field | Scope::Form)
@@ -683,28 +770,33 @@ impl Machine {
                 let area = source(&s)?;
                 self.grid = Some(Grid::new(area));
                 Ok(
-                    json!({"message":"请说“点击四十五”或“拖动一到九”","overlay":{"rect":area,"grid":true}}),
+                    json!({"mutated":false,"message":tr!("computer.session_grid_hint"),"overlay":{"rect":area,"grid":true}}),
                 )
             }
             Intent::Zoom(n) => {
-                let grid = self.grid.context("请先说“显示网格”")?;
-                ensure!(grid.valid(source(&s)?), "窗口已变化，请重新显示网格");
+                let grid = self.grid.context(tr!("computer.session_grid_zoom_first"))?;
+                ensure!(
+                    grid.valid(source(&s)?),
+                    "{}",
+                    tr!("computer.session_grid_expired")
+                );
                 let zoomed = grid.zoom(n)?;
                 self.grid = Some(zoomed);
                 Ok(
-                    json!({"message":"已细分网格，请说要点击的新编号","overlay":{"rect":zoomed.visible,"grid":true}}),
+                    json!({"mutated":false,"message":tr!("computer.session_grid_zoom_hint"),"overlay":{"rect":zoomed.visible,"grid":true}}),
                 )
             }
-            Intent::List => Ok(json!({"message":label_list(&s)?})),
+            Intent::List => Ok(json!({"mutated":false,"message":label_list(&s)?})),
             Intent::Locate(name) => {
                 let el = pick(&s, &name)?;
                 ensure!(
                     el["bounds_coordinate_mismatch"] == false,
-                    "控件坐标不可靠，已取消指引"
+                    "{}",
+                    tr!("computer.session_locate_unreliable")
                 );
                 let area = rect(&el["bounds"])?;
                 Ok(
-                    json!({"message":format!("已标出「{name}」"),"overlay":{"rect":area,"grid":false}}),
+                    json!({"mutated":false,"message":tr!("computer.session_locate_marked", name = name),"overlay":{"rect":area,"grid":false}}),
                 )
             }
             Intent::Act(action) => {
@@ -717,7 +809,7 @@ impl Machine {
                     verifier: None,
                 });
                 Ok(
-                    json!({"pending":true,"message":format!("「{caption}」 · 请在 20 秒内说“确认”或“取消”")}),
+                    json!({"pending":true,"mutated":false,"message":tr!("computer.session_confirm_prompt", caption = caption)}),
                 )
             }
             _ => unreachable!(),
@@ -734,24 +826,29 @@ impl Machine {
     ) -> Result<Value> {
         let started = Instant::now();
         let mut results = Vec::new();
+        let mut mutated = false;
         for (i, step) in steps.iter().enumerate() {
             if self.scope == Scope::Form {
                 field_read::validate(step, &tree, host.target.pid)?;
             }
             ensure!(
                 preview(step, &tree, None)? == before[i],
-                "第 {} 步前控件已变化，后续步骤已取消",
-                i + 1
+                "{}",
+                tr!("computer.session_batch_changed", step = i + 1)
             );
             if satisfied(step, &tree)? {
-                results.push(format!(
-                    "已回读确认 · {} 已符合要求，未重复操作",
-                    step.label().unwrap_or_default()
+                results.push(tr!(
+                    "computer.session_batch_saved",
+                    label = step.label().unwrap_or_default()
                 ));
                 continue;
             }
             let body = params(step, &tree, None)?;
-            ensure!(self.gate.lock().unwrap().admit(obs), "已停止");
+            ensure!(
+                self.gate.lock().unwrap().admit(obs),
+                "{}",
+                tr!("computer.stopped")
+            );
             crate::timing::mark("dispatch_requested");
             let response = host
                 .call("execute_action", body)
@@ -759,9 +856,12 @@ impl Machine {
                 .context(TransportError)?;
             ensure!(
                 response["success"] == true && response["status"] == "succeeded",
-                "第 {} 步结果不明，已停止",
-                i + 1
+                "{}",
+                tr!("computer.session_batch_result_uncertain", step = i + 1)
             );
+            if is_mutating_action(step) {
+                mutated = true;
+            }
             crate::timing::mark("dispatch_ack");
             let (after, next) = self.observe(host).await?;
             if self.scope == Scope::Form {
@@ -774,7 +874,7 @@ impl Machine {
             results.push(message);
             if !ok {
                 return Ok(
-                    json!({"message":format!("{} · 后续操作已停止",results.join(" / ")),"warning":true,"verified":false}),
+                    json!({"message":tr!("computer.session_batch_stopped", results = results.join(" / ")),"warning":true,"mutated":mutated,"verified":false}),
                 );
             }
             (tree, obs) = (after, next);
@@ -786,19 +886,21 @@ impl Machine {
                 field_read::validate(step, &tree, host.target.pid)?;
                 ensure!(
                     preview(step, &tree, None)?[0] == before[index][0],
-                    "最终控件身份已变化，请核对窗口"
+                    "{}",
+                    tr!("computer.session_batch_unknown_id")
                 );
             }
             if matches!(step, Action::Fill(..) | Action::Check(..)) {
                 ensure!(
                     satisfied(step, &tree)?,
-                    "最终状态有变化，未验证全部步骤，请核对窗口"
+                    "{}",
+                    tr!("computer.session_batch_changed_final")
                 );
             }
         }
         crate::timing::mark("form_readback_verified");
         Ok(
-            json!({"message":results.join(" / "),"verified":true,"batch_ms":started.elapsed().as_millis()}),
+            json!({"message":results.join(" / "),"verified":true,"mutated":mutated,"batch_ms":started.elapsed().as_millis()}),
         )
     }
 }
@@ -902,5 +1004,22 @@ mod tests {
         assert!(pick(&s, "ok").is_err());
         s["root"]["truncated"] = json!(true);
         assert!(pick(&s, "ok").is_err());
+    }
+    #[test]
+    fn non_mutating_actions_are_classified_separately_from_edits() {
+        assert!(!is_mutating_action(&Action::Point("move", 10)));
+        assert!(!is_mutating_action(&Action::Scroll(-3)));
+        assert!(!is_mutating_action(&Action::Horizontal(2)));
+        assert!(!is_mutating_action(&Action::Modified(
+            vec!["Shift".into()],
+            Box::new(Action::Scroll(1))
+        )));
+        assert!(is_mutating_action(&Action::Fill(
+            "Title".into(),
+            "A".into()
+        )));
+        assert!(is_mutating_action(&Action::Check("Grid".into(), true)));
+        assert!(is_mutating_action(&Action::Click("OK".into())));
+        assert!(is_mutating_action(&Action::Point("click", 10)));
     }
 }

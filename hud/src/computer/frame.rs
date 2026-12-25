@@ -24,6 +24,7 @@ static AUTO_WEAK_NETWORK: AtomicBool = AtomicBool::new(false);
 pub(crate) enum JpegProfile {
     Standard,
     WeakNetwork,
+    FastRoi,
 }
 
 impl JpegProfile {
@@ -40,8 +41,9 @@ impl JpegProfile {
     }
     fn limits(self) -> (u32, &'static [u8], usize) {
         match self {
-            Self::Standard => (1600, &[78, 62, 46], 450_000),
-            Self::WeakNetwork => (1280, &[70, 54, 42], 220_000),
+            Self::Standard => (1280, &[68, 54, 42], 220_000),
+            Self::WeakNetwork => (1024, &[60, 48, 38], 140_000),
+            Self::FastRoi => (640, &[58, 46, 36], 60_000),
         }
     }
 }
@@ -66,6 +68,53 @@ pub(super) struct Frame {
     image: Arc<DynamicImage>,
 }
 
+/// Active Coarse-to-Fine Region-of-Interest crop (`0..999` normalized window space).
+/// Maps VLM coordinates predicted on the native-resolution zoomed crop back to
+/// normalized `0..999` full-window coordinates without losing sub-pixel accuracy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RoiCrop {
+    pub norm: [u16; 4],
+}
+
+impl RoiCrop {
+    pub fn is_full_window(&self) -> bool {
+        self.norm[0] <= 5 && self.norm[1] <= 5 && self.norm[2] >= 994 && self.norm[3] >= 994
+    }
+
+    pub fn map_point(&self, [lx, ly]: [u16; 2]) -> [u16; 2] {
+        let [x1, y1, x2, y2] = self.norm;
+        let span_x = u32::from(x2.saturating_sub(x1)).max(1);
+        let span_y = u32::from(y2.saturating_sub(y1)).max(1);
+        let gx = u32::from(x1) + (u32::from(lx.min(999)) * span_x + 500) / 1000;
+        let gy = u32::from(y1) + (u32::from(ly.min(999)) * span_y + 500) / 1000;
+        [gx.min(999) as u16, gy.min(999) as u16]
+    }
+
+    pub fn unmap_step(&self, step: &mut super::input::Step) {
+        use super::input::Step;
+        match step {
+            Step::Move { point }
+            | Step::MiddleClick { point }
+            | Step::Click { point, .. }
+            | Step::DoubleClick { point }
+            | Step::RightClick { point }
+            | Step::Scroll { point, .. } => {
+                *point = self.map_point(*point);
+            }
+            Step::Drag { from, to, .. } => {
+                *from = self.map_point(*from);
+                *to = self.map_point(*to);
+            }
+            Step::Zoom { rect } | Step::LockRoi { rect } => {
+                let p1 = self.map_point([rect[0], rect[1]]);
+                let p2 = self.map_point([rect[2], rect[3]]);
+                *rect = [p1[0], p1[1], p2[0].max(p1[0] + 1), p2[1].max(p1[1] + 1)];
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Frame {
     pub async fn read(lease: &mut Lease) -> Result<Self> {
         let state = lease.frame().await?;
@@ -87,7 +136,8 @@ impl Frame {
                 && post["observation_id"].is_string()
                 && post["observation_id"] != previous.id
                 && post["observation_id"] == post["observation"]["observation_id"],
-            "动作后画面与窗口或观察编号不匹配，已暂停"
+            "{}",
+            tr!("computer.frame_mismatch")
         );
         post["target"] = post["observation"].clone();
         post["frame_png"] = receipt["frame_png"].take();
@@ -95,43 +145,54 @@ impl Frame {
         crate::timing::mark("post_frame_received");
         if !previous.changed(&image) {
             // Some applications paint only after returning from the input.
-            // Re-observe once without ever replaying the command.
+            // Give the target one frame to repaint before re-observing once.
+            tokio::time::sleep(Duration::from_millis(25)).await;
             return Self::read(lease).await;
         }
         Ok(image)
     }
     async fn decode_state(target: &Target, mut state: Value) -> Result<Self> {
-        ensure!(target.matches(&state["target"]), "目标窗口已变化");
+        ensure!(
+            target.matches(&state["target"]),
+            "{}",
+            tr!("computer.frame_window_changed")
+        );
         match state
             .pointer("/desktop_lease/fingerprint/foreground")
             .and_then(Value::as_bool)
         {
             Some(true) => (),
-            Some(false) => return Err(crate::cua::FocusLeft.into()),
-            None => anyhow::bail!("无法验证目标窗口焦点，已停止"),
+            Some(false) => return Err(crate::cua::FocusLeft::default().into()),
+            None => anyhow::bail!("{}", tr!("computer.frame_focus_left")),
         }
         let geometry = &state["coordinate_space"];
         ensure!(
             geometry["kind"] == "exact_window_image_pixels",
-            "未取得窗口坐标"
+            "{}",
+            tr!("computer.frame_coord_missing")
         );
-        let width = geometry["width"].as_u64().context("窗口宽度无效")?;
-        let height = geometry["height"].as_u64().context("窗口高度无效")?;
+        let width = geometry["width"]
+            .as_u64()
+            .context(tr!("computer.frame_width_invalid"))?;
+        let height = geometry["height"]
+            .as_u64()
+            .context(tr!("computer.frame_height_invalid"))?;
         ensure!(
             width >= 128
                 && height >= 80
                 && width <= 8192
                 && height <= 8192
                 && width * height <= 34_000_000,
-            "当前窗口尺寸不支持视觉操作"
+            "{}",
+            tr!("computer.frame_size_unsupported")
         );
         let rect = serde_json::from_value(geometry["source_rect"].clone())?;
         let id = state["observation_id"]
             .as_str()
-            .context("缺少画面编号")?
+            .context(tr!("computer.frame_id_missing"))?
             .to_owned();
         let Value::String(encoded) = state["frame_png"].take() else {
-            anyhow::bail!("未取得 DCC-CUA 窗口画面")
+            anyhow::bail!("{}", tr!("computer.frame_image_missing"))
         };
         let size = [width as u32, height as u32];
         let image = tokio::task::spawn_blocking(move || decode(&encoded, size)).await??;
@@ -139,7 +200,7 @@ impl Frame {
             id,
             title: state["target"]["window_title"]
                 .as_str()
-                .context("窗口标识不完整")?
+                .context(tr!("computer.frame_title_incomplete"))?
                 .to_owned(),
             size,
             rect,
@@ -157,6 +218,31 @@ impl Frame {
         let size = self.size;
         tokio::task::spawn_blocking(move || encode_jpeg(&image, size, profile))
     }
+    /// Crop `[x1, y1, x2, y2]` (`0..999` normalized window coordinates) directly
+    /// from the full-resolution in-memory RGBA buffer at 1:1 native detail.
+    pub fn spawn_roi_jpeg(
+        &self,
+        roi: RoiCrop,
+        profile: JpegProfile,
+    ) -> tokio::task::JoinHandle<Result<String>> {
+        let image = Arc::clone(&self.image);
+        let [w, h] = self.size;
+        tokio::task::spawn_blocking(move || {
+            let [x1, y1, x2, y2] = roi.norm;
+            let px1 =
+                ((u64::from(x1) * u64::from(w)) / 1000).min(u64::from(w.saturating_sub(2))) as u32;
+            let py1 =
+                ((u64::from(y1) * u64::from(h)) / 1000).min(u64::from(h.saturating_sub(2))) as u32;
+            let px2 = ((u64::from(x2) * u64::from(w)).div_ceil(1000))
+                .clamp(u64::from(px1 + 2), u64::from(w)) as u32;
+            let py2 = ((u64::from(y2) * u64::from(h)).div_ceil(1000))
+                .clamp(u64::from(py1 + 2), u64::from(h)) as u32;
+            let cw = px2 - px1;
+            let ch = py2 - py1;
+            let cropped = image.crop_imm(px1, py1, cw, ch);
+            encode_jpeg(&cropped, [cw, ch], profile)
+        })
+    }
     pub fn same_surface(&self, other: &Self) -> bool {
         self.same_window(other) && !self.changed(other)
     }
@@ -173,7 +259,7 @@ impl Frame {
                 && started.elapsed() < std::time::Duration::from_millis(450);
             if waiting {
                 crate::timing::mark("awaiting_first_repaint");
-                tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
             }
             let next = Self::read(lease).await?;
             if !prior.same_surface(&next) {
@@ -182,6 +268,23 @@ impl Frame {
                 return Ok(next);
             }
             prior = next;
+        }
+        Ok(prior)
+    }
+    /// Short animation-settle loop for locked ROI fast-loops (40 ms polls up
+    /// to 260 ms) so slide/merge transitions settle before capturing.
+    pub(super) async fn settled_fast(lease: &mut Lease, before: Option<&Self>) -> Result<Self> {
+        let _ = before;
+        let started = std::time::Instant::now();
+        let mut prior = Self::read(lease).await?;
+        while started.elapsed() < Duration::from_millis(260) {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let next = Self::read(lease).await?;
+            let changed = adjacent_frame_changed(&prior, &next, 1024);
+            prior = next;
+            if !changed {
+                return Ok(prior);
+            }
         }
         Ok(prior)
     }
@@ -194,7 +297,7 @@ impl Frame {
     /// Recheck locally first, still requiring an exact match for admission.
     pub async fn refresh(&self, lease: &mut Lease) -> Result<Self> {
         let mut next = Self::read(lease).await?;
-        for _ in 0..2 {
+        for _ in 0..1 {
             if self.same_surface(&next)
                 || self.size != next.size
                 || self.image.color() != next.image.color()
@@ -209,7 +312,7 @@ impl Frame {
                 break;
             }
             crate::timing::mark("rechecking_minor_change");
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             next = Self::read(lease).await?;
         }
         Ok(next)
@@ -219,6 +322,12 @@ impl Frame {
 /// Exact byte-difference check with 4 KiB block skipping so `memcmp`/SIMD skips
 /// unchanged spans of 4K (33 MB) frames in sub-millisecond time while yielding
 /// the identical count boundary as byte-by-byte comparison.
+fn adjacent_frame_changed(prior: &Frame, next: &Frame, threshold: usize) -> bool {
+    prior.size != next.size
+        || prior.image.color() != next.image.color()
+        || diff_bytes_exceeds(prior.image.as_bytes(), next.image.as_bytes(), threshold)
+}
+
 fn diff_bytes_exceeds(a: &[u8], b: &[u8], limit: usize) -> bool {
     const CHUNK: usize = 4096;
     let mut diff = 0usize;
@@ -281,7 +390,7 @@ fn encode_jpeg(image: &DynamicImage, size: [u32; 2], profile: JpegProfile) -> Re
     if let Some(bytes) = smallest {
         return Ok(STANDARD.encode(bytes));
     }
-    anyhow::bail!("当前画面超过模型输入限制，未上传")
+    anyhow::bail!("{}", tr!("computer.frame_encode_too_large"))
 }
 
 #[inline]
@@ -359,17 +468,20 @@ fn decode(raw: &str, size: [u32; 2]) -> Result<DynamicImage> {
     let png = STANDARD.decode(raw)?;
     ensure!(
         png.len() >= 24 && png.len() <= 32 * 1024 * 1024,
-        "无效窗口帧"
+        "{}",
+        tr!("computer.frame_invalid")
     );
     let reader = image::ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
     ensure!(
         reader.into_dimensions()? == (size[0], size[1]),
-        "编码画面尺寸不匹配"
+        "{}",
+        tr!("computer.frame_size_mismatch")
     );
     let image = image::load_from_memory_with_format(&png, ImageFormat::Png)?;
     ensure!(
         has_sufficient_detail(&image, size),
-        "窗口仍为空白或未就绪，未发送画面或操作"
+        "{}",
+        tr!("computer.frame_blank")
     );
     Ok(image)
 }
@@ -506,5 +618,67 @@ mod tests {
         }
         let detailed_img = DynamicImage::ImageRgba8(detailed);
         assert!(has_sufficient_detail(&detailed_img, [3840, 2160]));
+    }
+
+    #[test]
+    fn fast_roi_profile_stays_compact_and_roi_maps_roundtrip() {
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(960, 720, |x, y| {
+            let cell = ((x / 240) * 4 + (y / 180)) as u8;
+            let border = x % 240 < 6 || y % 180 < 6;
+            if border {
+                image::Rgba([40, 44, 52, 255])
+            } else {
+                image::Rgba([
+                    cell.wrapping_mul(37).wrapping_add(80),
+                    cell.wrapping_mul(23).wrapping_add(100),
+                    cell.wrapping_mul(53).wrapping_add(60),
+                    255,
+                ])
+            }
+        }));
+        let b64 = encode_jpeg(&img, [960, 720], JpegProfile::FastRoi).unwrap();
+        let weak = encode_jpeg(&img, [960, 720], JpegProfile::WeakNetwork).unwrap();
+        let decoded_len = (b64.len() * 3) / 4;
+        assert!(
+            decoded_len <= 60_000,
+            "FastRoi JPEG exceeded 60 KB: {decoded_len}"
+        );
+        assert!(decoded_len < (weak.len() * 3) / 4);
+        let roi = RoiCrop {
+            norm: [200, 150, 800, 850],
+        };
+        assert_eq!(roi.map_point([0, 0]), [200, 150]);
+        assert_eq!(roi.map_point([500, 500]), [500, 500]);
+        assert_eq!(roi.map_point([999, 999]), [799, 849]);
+    }
+
+    #[test]
+    fn adjacent_frame_changed_handles_caret_jitter_and_real_motion() {
+        let make = |byte: u8| Frame {
+            id: "obs-1".into(),
+            title: "Test".into(),
+            size: [64, 64],
+            rect: [0, 0, 64, 64],
+            image: Arc::new(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                64,
+                64,
+                image::Rgba([byte, byte, byte, 255]),
+            ))),
+        };
+        let a = make(10);
+        let mut jitter_img = image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 10, 10, 255]));
+        for x in 0..8 {
+            jitter_img.put_pixel(x, 0, image::Rgba([200, 200, 200, 255]));
+        }
+        let jitter = Frame {
+            id: "obs-2".into(),
+            title: "Test".into(),
+            size: [64, 64],
+            rect: [0, 0, 64, 64],
+            image: Arc::new(DynamicImage::ImageRgba8(jitter_img)),
+        };
+        assert!(!adjacent_frame_changed(&a, &jitter, 1024));
+        let b = make(90);
+        assert!(adjacent_frame_changed(&a, &b, 1024));
     }
 }

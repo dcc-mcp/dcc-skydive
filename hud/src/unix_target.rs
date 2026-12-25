@@ -4,6 +4,9 @@ use tao::{
     window::Window,
 };
 
+pub fn set_capture_excluded(_window: &Window, _excluded: bool) -> bool {
+    false
+}
 pub fn configure_overlay(window: &Window) {
     window
         .set_ignore_cursor_events(true)
@@ -17,8 +20,47 @@ pub fn overlay(window: &Window, rect: Option<[i32; 4]>) {
     }
     window.set_visible(rect.is_some());
 }
+pub fn ensure_topmost(window: &Window) {
+    window.set_always_on_top(true);
+}
+pub fn rejoin_topmost(window: &Window) {
+    window.set_always_on_top(true);
+}
 pub fn show_without_activation(window: &Window) {
     window.set_visible(true);
+    ensure_topmost(window);
+}
+pub fn cursor_position() -> Option<(i32, i32)> {
+    None
+}
+pub fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        pid != 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+pub fn retire_previous_standalone(_title: &str) -> Vec<u32> {
+    Vec::new()
+}
+pub fn consume_retire_flag(_window: &Window) -> bool {
+    false
+}
+pub fn alt_f4_down() -> bool {
+    false
+}
+pub fn foreground_hwnd() -> Option<u64> {
+    None
+}
+pub fn foreground_is_self() -> bool {
+    false
+}
+pub fn foreground_is_shell() -> bool {
+    false
 }
 pub fn yield_pointer(window: &Window, active: bool) {
     window.set_always_on_top(!active);

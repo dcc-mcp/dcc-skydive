@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.3",
   "scripts": {
-    "test": "node --test sounds.test.mjs responseGate.test.mjs",
+    "test": "node --test sounds.test.mjs responseGate.test.mjs audioBuffer.test.mjs localSpeech.test.mjs",
     "build": "esbuild main.tsx --bundle --jsx=automatic --minify --legal-comments=external --outfile=../assets/selector.js"
   },
   "dependencies": {

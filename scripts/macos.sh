@@ -106,7 +106,7 @@ bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
 helpers="$app/Contents/Helpers"
 mkdir -p "$bin" "$helpers" "$resources/model" "$resources/notices"
-cp target/release/dcc-buddy-voice "$bin/"
+cp target/release/dcc-skydive "$bin/"
 cp -L "$SHERPA_ONNX_LIB_DIR/"*.dylib "$bin/"
 cp notices/*.txt hud/assets/selector.js.LEGAL.txt "$resources/notices/"
 cp README.md LICENSE "$resources/"
@@ -126,12 +126,12 @@ done
 codesign --force -s - "$app"
 codesign --verify --deep --strict "$app"
 (cd "$app/Contents" && shasum -a 256 -c Resources/notices/native-components.sha256)
-otool -L "$bin/dcc-buddy-voice"
-otool -l "$bin/dcc-buddy-voice" | grep 'path @executable_path (offset'
+otool -L "$bin/dcc-skydive"
+otool -l "$bin/dcc-skydive" | grep 'path @executable_path (offset'
 "$helpers/dcc-cua" --version
 "$bin/cuemesh" --version
 "$bin/dccmcp" --version
-env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$bin/dcc-buddy-voice" --check-bundle
-archive="dcc-buddy-voice-$version-macos-$arch.zip"
+env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$bin/dcc-skydive" --check-bundle
+archive="dcc-skydive-$version-macos-$arch.zip"
 ditto -c -k --keepParent "$app" "dist/$archive"
 (cd dist && shasum -a 256 "$archive" > "SHA256SUMS-mac-$arch")

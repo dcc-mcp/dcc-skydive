@@ -28,10 +28,18 @@ impl Operation {
     pub fn caption(&self) -> String {
         match self {
             Self::Model { name, parts } => {
-                format!("在 Blender 新建 {name} · {} 个部件", parts.len())
+                tr!(
+                    "computer.actions_caption_model",
+                    name = name,
+                    count = parts.len()
+                )
             }
             Self::Font { scope, font } => {
-                format!("把 PowerPoint {}的字体改为 {font}", scope.label())
+                tr!(
+                    "computer.actions_caption_font",
+                    scope = scope.label(),
+                    font = font
+                )
             }
         }
     }
@@ -44,13 +52,15 @@ impl Operation {
                         && name
                             .chars()
                             .all(|c| c.is_alphanumeric() || " _-".contains(c)),
-                    "无效的模型名称"
+                    "{}",
+                    tr!("computer.actions_invalid_model_name")
                 );
                 ensure!(
                     !parts.is_empty()
                         && parts.len() <= 32
                         && parts.iter().all(blender::Part::valid),
-                    "模型超出单次建模范围，请减少部件或缩小尺寸"
+                    "{}",
+                    tr!("computer.actions_model_out_of_range")
                 );
             }
             Self::Font { font, .. } => ensure!(
@@ -59,7 +69,8 @@ impl Operation {
                     && font
                         .chars()
                         .all(|c| c.is_alphanumeric() || " -".contains(c)),
-                "字体名无效"
+                "{}",
+                tr!("computer.actions_invalid_font")
             ),
         }
         Ok(())

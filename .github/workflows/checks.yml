@@ -227,7 +227,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
-          base="dcc-buddy-voice-${BASH_REMATCH[1]}-windows-x64"
+          base="dcc-skydive-${BASH_REMATCH[1]}-windows-x64"
           test -s "$base.zip" && test -s "$base.msi"
           sha256sum -c SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
@@ -268,7 +268,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
-          name="dcc-buddy-voice-${BASH_REMATCH[1]}-linux-x64.tar.gz"
+          name="dcc-skydive-${BASH_REMATCH[1]}-linux-x64.tar.gz"
           test "$(sha256sum "$name")" = "$(cat SHA256SUMS-linux-x64)"
           test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
@@ -299,7 +299,7 @@ jobs:
           set -euo pipefail
           [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
           version="${BASH_REMATCH[1]}"
-          base="dcc-buddy-voice-$version"
+          base="dcc-skydive-$version"
           test -s "$base-windows-x64.msi" && test -s "$base-windows-x64.zip"
           test -s "$base-macos-arm64.zip" && test -s "$base-macos-x64.zip"
           test -s "$base-linux-x64.tar.gz"

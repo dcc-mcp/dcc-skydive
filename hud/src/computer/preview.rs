@@ -17,6 +17,7 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
 pub struct Preview {
     binding: Binding,
+    strict: bool,
     transfer: oneshot::Sender<()>,
     task: JoinHandle<Result<Option<Prepared>>>,
 }
@@ -63,12 +64,21 @@ fn field_hint(words: &str) -> Option<Action> {
 }
 impl Preview {
     pub fn begin(binding: Binding, emit: Emit) -> Self {
+        Self::start_inner(binding, true, emit)
+    }
+    /// Speculatively warm the foreground window's live capture feed while the
+    /// user speaks. If the final command targets a different window, the warm
+    /// lease is cleanly discarded without error.
+    pub fn begin_speculative(binding: Binding, emit: Emit) -> Self {
+        Self::start_inner(binding, false, emit)
+    }
+    fn start_inner(binding: Binding, strict: bool, emit: Emit) -> Self {
         let (transfer, mut request) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut windows = cua::matching_windows(Some(binding)).await?;
             let target = windows
                 .pop()
-                .ok_or_else(|| anyhow::anyhow!("已限定的窗口不可见"))?;
+                .ok_or_else(|| anyhow::anyhow!("{}", tr!("computer.preview_window_invisible")))?;
             decision::allowed_application(&target.app_name)?;
             let Some(ready) = claimed(&mut request) else {
                 return Ok(None);
@@ -97,6 +107,7 @@ impl Preview {
         });
         Self {
             binding,
+            strict,
             transfer,
             task,
         }
@@ -111,6 +122,7 @@ impl Preview {
             return self;
         };
         let binding = self.binding;
+        let strict = self.strict;
         let (transfer, mut request) = oneshot::channel();
         let task = tokio::spawn(async move {
             let Some(mut initial) = self.finish().await? else {
@@ -141,11 +153,12 @@ impl Preview {
             }
             read.lease.stop().await?;
             timing::mark("field_preview_released");
-            ensure!(accepted.is_ok(), "字段预读已过期，未执行");
+            ensure!(accepted.is_ok(), "{}", tr!("computer.preview_expired"));
             Ok(None)
         });
         Self {
             binding,
+            strict,
             transfer,
             task,
         }
@@ -156,16 +169,30 @@ impl Preview {
         self.task.await?
     }
     async fn checked(self, target: &Target) -> Result<Option<Prepared>> {
-        ensure!(
-            self.binding == (target.pid, target.window_id),
-            "窗口预读与授权目标不同"
-        );
-        let Some(mut prepared) = self.finish().await? else {
+        if self.binding != (target.pid, target.window_id) {
+            if !self.strict {
+                drop(self.transfer);
+                if let Ok(Ok(Some(mut prepared))) = self.task.await {
+                    let _ = prepared.lease().stop().await;
+                }
+                return Ok(None);
+            }
+            anyhow::bail!("{}", tr!("computer.preview_mismatch"));
+        }
+        let strict = self.strict;
+        let Some(mut prepared) = (match self.finish().await {
+            Ok(v) => v,
+            Err(_) if !strict => return Ok(None),
+            Err(e) => return Err(e),
+        }) else {
             return Ok(None);
         };
         if !prepared.lease().target.same_window(target) {
-            prepared.lease().stop().await?;
-            anyhow::bail!("预读期间窗口已变化，未发送画面或操作");
+            let _ = prepared.lease().stop().await;
+            if !strict {
+                return Ok(None);
+            }
+            anyhow::bail!("{}", tr!("computer.preview_target_changed"));
         }
         Ok(Some(prepared))
     }

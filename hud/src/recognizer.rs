@@ -15,6 +15,21 @@ pub struct Transcript {
     pub complete: bool,
 }
 
+pub const REQUIRED_FILES: &[&str] = &[
+    "encoder.int8.onnx",
+    "decoder.onnx",
+    "joiner.int8.onnx",
+    "tokens.txt",
+];
+
+pub fn missing_files(dir: &Path) -> Vec<&'static str> {
+    REQUIRED_FILES
+        .iter()
+        .copied()
+        .filter(|name| !dir.join(name).is_file())
+        .collect()
+}
+
 pub fn model_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("executable location");
     #[cfg(target_os = "macos")]
@@ -34,24 +49,28 @@ impl Recognizer {
     pub fn load(dir: &Path) -> Result<Self> {
         let file = |name: &str| -> Result<Option<String>> {
             let p = dir.join(name);
-            ensure!(p.is_file(), "语音模型不完整，请重新解压发行包（{name}）");
+            ensure!(
+                p.is_file(),
+                "{}",
+                tr!("voice.recognizer.model_incomplete", name = name)
+            );
             Ok(Some(p.to_str().context("Invalid model path")?.to_owned()))
         };
         let mut cfg = OnlineRecognizerConfig {
             enable_endpoint: true,
-            rule1_min_trailing_silence: 2.4,
-            rule2_min_trailing_silence: 0.65,
+            rule1_min_trailing_silence: 2.8,
+            rule2_min_trailing_silence: 1.05,
             rule3_min_utterance_length: 32.0,
             decoding_method: Some("greedy_search".into()),
             ..Default::default()
         };
-        cfg.model_config.transducer.encoder = file("encoder.int8.onnx")?;
-        cfg.model_config.transducer.decoder = file("decoder.onnx")?;
-        cfg.model_config.transducer.joiner = file("joiner.int8.onnx")?;
-        cfg.model_config.tokens = file("tokens.txt")?;
+        cfg.model_config.transducer.encoder = file(REQUIRED_FILES[0])?;
+        cfg.model_config.transducer.decoder = file(REQUIRED_FILES[1])?;
+        cfg.model_config.transducer.joiner = file(REQUIRED_FILES[2])?;
+        cfg.model_config.tokens = file(REQUIRED_FILES[3])?;
         cfg.model_config.num_threads = 2;
         cfg.model_config.provider = Some("cpu".into());
-        let model = OnlineRecognizer::create(&cfg).context("语音模型加载失败")?;
+        let model = OnlineRecognizer::create(&cfg).context(tr!("voice.recognizer.load_failed"))?;
         let stream = model.create_stream();
         Ok(Self {
             stream,
@@ -65,7 +84,8 @@ impl Recognizer {
         self.samples += pcm.len();
         ensure!(
             self.samples < rate as usize * 30,
-            "单次口令过长，已放弃本次输入"
+            "{}",
+            tr!("voice.recognizer.command_too_long")
         );
         self.stream.accept_waveform(rate as i32, pcm);
         if !self.model.is_ready(&self.stream) {
@@ -77,7 +97,7 @@ impl Recognizer {
         let text = self
             .model
             .get_result(&self.stream)
-            .context("解码失败")?
+            .context(tr!("voice.recognizer.decode_failed"))?
             .text
             .trim()
             .to_owned();
@@ -97,11 +117,12 @@ impl Recognizer {
     /// Replay the same streaming decoder for a user-selected mono WAV. No dispatch here.
     pub fn transcribe(&mut self, wav: &Path) -> Result<Vec<String>> {
         let wave = Wave::read(wav.to_str().context("Invalid WAV path")?)
-            .context("需要单声道 PCM WAV 文件")?;
+            .context(tr!("voice.recognizer.wav_format"))?;
         let rate = wave.sample_rate() as u32;
         ensure!(
             (8000..=RATE).contains(&rate) && wave.samples().len() < rate as usize * 30,
-            "仅接受 30 秒以内的语音"
+            "{}",
+            tr!("voice.recognizer.wav_length")
         );
         self.reset();
         self.stream
@@ -132,7 +153,7 @@ impl Recognizer {
         let tail = self
             .model
             .get_result(&self.stream)
-            .context("语音收尾失败")?;
+            .context(tr!("voice.recognizer.finish_failed"))?;
         let text = tail.text.trim();
         Ok((!text.is_empty()).then(|| text.to_owned()))
     }
@@ -140,6 +161,27 @@ impl Recognizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_files_checks_every_required_model_artifact() {
+        let dir = std::env::temp_dir().join(format!(
+            "dcc-buddy-asr-check-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(missing_files(&dir), REQUIRED_FILES);
+        std::fs::write(dir.join("tokens.txt"), b"ok").unwrap();
+        assert_eq!(
+            missing_files(&dir),
+            vec!["encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"]
+        );
+        for name in REQUIRED_FILES {
+            std::fs::write(dir.join(name), b"ok").unwrap();
+        }
+        assert!(missing_files(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "needs the pinned X-ASR files and local SAPI speech fixtures"]
     fn speech_via_real_decoder() {

@@ -42,16 +42,14 @@ impl Review {
         let (tx, rx) = oneshot::channel();
         {
             let mut slot = self.0.lock().unwrap();
-            ensure!(slot.is_none(), "已有待核对的窗口");
+            ensure!(slot.is_none(), "{}", tr!("computer.focus_review_pending"));
             *slot = Some(Pending {
                 id: id.clone(),
                 answer: tx,
             });
         }
         timing::mark("focus_review_started");
-        emit(
-            json!({"op":"focus_review","id":id,"message":"焦点已切换。上一步可能部分生效。要回到原窗口复核吗？"}),
-        );
+        emit(json!({"op":"focus_review","id":id,"message":tr!("computer.focus_review_prompt")}));
         let approved = tokio::select! {
             biased;
             _=mode.changed()=>false,
@@ -65,7 +63,7 @@ impl Review {
         } else {
             "focus_review_declined"
         });
-        ensure!(approved, "未继续执行。请核对已发出的操作。");
+        ensure!(approved, "{}", tr!("computer.focus_review_declined"));
         running(mode)
     }
 }

@@ -124,7 +124,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "client": "dcc-buddy-cli",
                 "client_version": env!("CARGO_PKG_VERSION"),
                 "mode": "cli",
-                "voice": "dcc-buddy-voice.exe",
+                "voice": "dcc-skydive.exe",
                 "capture": "disabled",
 
                 "capability_gaps": [
@@ -221,7 +221,7 @@ fn receipt(
         "agent_id": agent_id,
         "text": text,
         "run": run,
-        "voice": "dcc-buddy-voice.exe",
+        "voice": "dcc-skydive.exe",
         "capture": "disabled",
     })
 }
