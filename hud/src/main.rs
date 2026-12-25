@@ -858,7 +858,7 @@ impl App {
             || self.pending
             || self.planning.is_some()
             || self.consent.waiting()
-            || self.remote
+            || (self.remote && !self.computer_active())
             || self.closing.is_some()
         {
             return;
@@ -1803,11 +1803,21 @@ impl App {
                         if let Some(extra) = &self.computer_updates
                             && self.files.is_empty()
                         {
-                            if !computer::accepts_update(
-                                value["proposal"].as_str().unwrap_or_default(),
-                            ) {
-                                self.withdraw(true, true);
-                                self.warn("补充指令需要澄清，已暂停后续操作。");
+                            let proposal = value["proposal"].as_str().unwrap_or_default();
+                            if !computer::accepts_update(proposal) {
+                                // Not an amendment of the running task: keep it
+                                // running and answer or queue what was said.
+                                extra.release();
+                                self.live_goal.clear();
+                                match computer::interjection(proposal) {
+                                    computer::Interjection::Reply(text) => {
+                                        self.show(json!({"op":"assistant","message":text}));
+                                    }
+                                    computer::Interjection::Task(goal) => {
+                                        self.enqueue_task(goal);
+                                    }
+                                    computer::Interjection::Ignore => {}
+                                }
                                 return Ok(());
                             }
                             return extra.accept(&std::mem::take(&mut self.live_goal));
