@@ -37,14 +37,12 @@ pub enum Goal {
     VisualCall { text: String, route: String },
 }
 fn decode(raw: &str) -> Result<Proposal> {
-    ensure!(raw.len() <= 16384, "计划超过限制");
-    let raw = raw.trim();
-    let raw = raw
-        .strip_prefix("```json")
-        .and_then(|v| v.strip_suffix("```"))
-        .unwrap_or(raw)
-        .trim();
-    serde_json::from_str(raw).context("没有得到可核对的计划，未执行。请换一种说法")
+    let cleaned = crate::computer::compact::strip_think_and_fence(raw)?;
+    let slice = match (cleaned.find('{'), cleaned.rfind('}')) {
+        (Some(s), Some(e)) if e >= s => &cleaned[s..=e],
+        _ => cleaned.as_str(),
+    };
+    serde_json::from_str(slice).context("没有得到可核对的计划，未执行。请换一种说法")
 }
 pub enum Decision {
     Route(
@@ -55,6 +53,7 @@ pub enum Decision {
         Option<Box<crate::session::FieldRead>>,
     ),
     Reply(String),
+    Ignored,
     NeedsModel(String, Routing),
     Computer(crate::computer::Outcome),
 }
@@ -611,13 +610,59 @@ pub(crate) async fn ask(
     ask_stream(agent, prompt, image, mode, emit, None::<fn(&str) -> bool>).await
 }
 
+/// Fast full-duplex router query running on `Conversation::router_session` so
+/// mid-execution speech classification never queues behind an active VLM turn.
+pub(crate) async fn ask_router(
+    agent: &Conversation,
+    prompt: &str,
+    mode: &mut watch::Receiver<Mode>,
+    emit: &Emit,
+) -> Result<String> {
+    let (client, session) = tokio::select! {
+        biased;
+        _=mode.changed()=>bail!("已停止，未提交调度"),
+        res=agent.attach_router(emit)=>res.map_err(|err| {
+            let short = crate::diag::preview(&format!("{err:#}"), 120);
+            anyhow::anyhow!("未能连接智能调度（{short}）")
+        })?,
+    };
+    let mut opts = agent.choice.run_options();
+    if opts["effort"].is_null() && agent.choice.agent == "codex" {
+        opts["effort"] = json!("low");
+    }
+    let run = client
+        .scoped_run(&session, prompt, Some(voice_text_context()), opts)
+        .await
+        .map_err(|err| {
+            let short = crate::diag::preview(&format!("{err:#}"), 130);
+            anyhow::anyhow!(
+                "运行器「{}」未接收本轮调度（{short}），可在底部一键切换 Claude / Codex",
+                agent.choice.agent
+            )
+        })?;
+    let id = dcc_skydive::cuemesh::checked_id(run["id"].as_str().context("未收到调度任务回执")?)?;
+    ensure!(run["session_id"] == session, "调度会话不匹配");
+    await_run_output(
+        &client,
+        &session,
+        id,
+        &agent.choice.agent,
+        Duration::from_secs(18),
+        Duration::from_secs(26),
+        mode,
+        emit,
+        None::<fn(&str) -> bool>,
+    )
+    .await
+}
+
 pub(crate) async fn ask_stream<F>(
     agent: &Conversation,
     prompt: &str,
     image: Option<&str>,
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
-    mut early_line: Option<F>,
+    early_line: Option<F>,
 ) -> Result<String>
 where
     F: FnMut(&str) -> bool,
@@ -647,30 +692,75 @@ where
         crate::timing::mark("frame_attached");
         Some(voice_context(&id))
     } else {
-        None
+        Some(voice_text_context())
     };
     ensure!(!mode.has_changed().unwrap_or(true), "已停止");
     let run = client
         .scoped_run(&session, prompt, context, agent.choice.run_options())
         .await
-        .context("运行器未接收此轮计划，未下发操作。请核对所选模型和 CueMesh 版本")?;
+        .map_err(|err| {
+            let short = crate::diag::preview(&format!("{err:#}"), 130);
+            anyhow::anyhow!(
+                "运行器「{}」未接收此轮计划（{short}），可在底部一键切换其他模型或运行器",
+                agent.choice.agent
+            )
+        })?;
     let id = dcc_skydive::cuemesh::checked_id(run["id"].as_str().context("未收到计划任务回执")?)?;
     crate::timing::mark("run_accepted");
     ensure!(run["session_id"] == session, "会话不匹配");
+    await_run_output(
+        &client,
+        &session,
+        id,
+        &agent.choice.agent,
+        Duration::from_secs(28),
+        Duration::from_secs(65),
+        mode,
+        emit,
+        early_line,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_run_output<F>(
+    client: &dcc_skydive::cuemesh::Client,
+    session: &str,
+    id: &str,
+    agent_name: &str,
+    first_delta_timeout: Duration,
+    total_timeout: Duration,
+    mode: &mut watch::Receiver<Mode>,
+    emit: &Emit,
+    mut early_line: Option<F>,
+) -> Result<String>
+where
+    F: FnMut(&str) -> bool,
+{
     let started = Instant::now();
 
     // Stream real-time token deltas over CueMesh SSE (`/api/v1/runs/{id}/events`)
-    // instead of blind HTTP polling. When `early_line` is supplied, return the
-    // very instant a validated compact action line finishes with `\n`.
+    // instead of blind HTTP polling. Enforces a fast `first_delta_timeout` so an
+    // unauthenticated or hung CLI runtime never locks the voice loop for 3 minutes.
     if let Ok(mut response) = client.run_events(id, -1).await {
         let mut sse = SseBuffer::default();
         let mut streamed = String::new();
         let mut first_delta = false;
-        let deadline = Duration::from_secs(180);
         'sse: loop {
-            let remaining = deadline.saturating_sub(started.elapsed());
+            let cap = if first_delta {
+                total_timeout
+            } else {
+                first_delta_timeout
+            };
+            let remaining = cap.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 let _ = client.cancel_run(id).await;
+                if !first_delta {
+                    bail!(
+                        "运行器「{agent_name}」超过 {} 秒无响应（可能尚未登录或不支持视觉输入），已自动取消；可在底部一键切回 Claude / Codex",
+                        first_delta_timeout.as_secs()
+                    );
+                }
                 bail!("计划超时，未执行窗口操作");
             }
             tokio::select! {
@@ -683,10 +773,15 @@ where
                 chunk=tokio::time::timeout(remaining, response.chunk())=>{
                     let Ok(chunk_res) = chunk else {
                         let _ = client.cancel_run(id).await;
+                        if !first_delta {
+                            bail!(
+                                "运行器「{agent_name}」超过 {} 秒无响应（可能尚未登录或不支持视觉输入），已自动取消；可在底部一键切回 Claude / Codex",
+                                first_delta_timeout.as_secs()
+                            );
+                        }
                         bail!("计划超时，未执行窗口操作");
                     };
                     let Ok(Some(bytes)) = chunk_res else {
-                        // Stream closed cleanly or transiently; verify final state below.
                         break 'sse;
                     };
                     for (ev_type, data_raw) in sse.push(&bytes) {
@@ -704,7 +799,7 @@ where
                                         crate::timing::mark("stream_first_delta");
                                     }
                                     streamed.push_str(delta);
-                                    if streamed.len() > 16384 {
+                                    if streamed.len() > 32768 {
                                         let _ = client.cancel_run(id).await;
                                         bail!("计划过长");
                                     }
@@ -729,7 +824,7 @@ where
                                 crate::timing::mark("agent_plan_received");
                                 let trimmed = streamed.trim();
                                 if data["needs_reconciliation"] != true && !trimmed.is_empty() {
-                                    ensure!(trimmed.len() <= 16384, "计划过长");
+                                    ensure!(trimmed.len() <= 32768, "计划过长");
                                     return Ok(trimmed.to_owned());
                                 }
                                 break 'sse;
@@ -749,8 +844,6 @@ where
         }
     }
 
-    // Fallback or post-close verification when SSE ended without a terminal event
-    // (or against an older CueMesh build without `/api/v1/runs/{id}/events`).
     let mut consecutive_errors = 0u32;
     loop {
         let wait = poll_delay(started.elapsed(), consecutive_errors);
@@ -780,7 +873,7 @@ where
                     Err(err)
                         if is_transient_poll_error(&err)
                             && consecutive_errors < MAX_TRANSIENT_POLL_RETRIES
-                            && started.elapsed() < Duration::from_secs(180) =>
+                            && started.elapsed() < total_timeout =>
                     {
                         consecutive_errors += 1;
                         crate::timing::mark("poll_transient_retry");
@@ -792,13 +885,13 @@ where
                 if r["status"]=="completed"{
                     crate::timing::mark("agent_plan_received");
                     let raw=r["output"].as_str().context("运行器未返回计划")?.trim();
-                    ensure!(raw.len()<=16384,"计划过长");
+                    ensure!(raw.len()<=32768,"计划过长");
                     return Ok(raw.to_owned())
                 }
-                ensure!(matches!(r["status"].as_str(),Some("pending"|"queued"|"running")),"运行器不可用或任务需要批准，请在 CueMesh 核对");
-                if started.elapsed()>=Duration::from_secs(180){
+                ensure!(matches!(r["status"].as_str(),Some("pending"|"queued"|"running")),"运行器「{agent_name}」不可用或任务需要批准，请在 CueMesh 核对或切换模型");
+                if started.elapsed()>=total_timeout{
                     let _=client.cancel_run(id).await;
-                    bail!("计划超时，未执行窗口操作");
+                    bail!("运行器「{agent_name}」响应超时，已取消窗口操作；可切换至更快的模型");
                 }
             }
         }
@@ -809,6 +902,10 @@ fn voice_context(reference: &str) -> Value {
     // CueMesh accepts the voice product as a source. A desktop program is
     // not itself a registered DCC host or a separate context kind.
     json!({"kind":"voice","app":"dcc-buddy","attrs":{"reference_image_id":reference}})
+}
+
+fn voice_text_context() -> Value {
+    json!({"kind":"voice","app":"dcc-buddy"})
 }
 
 #[derive(Default, Clone, Copy)]
@@ -857,7 +954,8 @@ pub async fn resolve(
         }
         Goal::VisualCall { .. } => bail!("电脑操作未开启"),
     };
-    if let Some(name) = launch_name(&text) {
+    let offline_rules = crate::host::local_only() || from_file;
+    if offline_rules && let Some(name) = launch_name(&text) {
         if only.is_none()
             && !from_file
             && let Some(opened) = launch_exact(&name, &mode).await?
@@ -872,11 +970,11 @@ pub async fn resolve(
     }
     let (name, cmd, caption) = if let Some(parsed) = intent::parse(&text) {
         (String::new(), parsed, text.clone())
-    } else if let Some(parsed) = crate::mandarin::controls(&text) {
+    } else if offline_rules && let Some(parsed) = crate::mandarin::controls(&text) {
         crate::timing::mark("local_form_plan");
         parsed
     } else {
-        let plan = if let Some(p) = local(&text) {
+        let plan = if offline_rules && let Some(p) = local(&text) {
             p
         } else {
             if !allow_model {

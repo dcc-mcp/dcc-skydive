@@ -8,6 +8,7 @@ mod cua;
 mod decision;
 mod desktop_peer;
 mod diag;
+mod duplex;
 mod helium;
 mod host;
 mod hotkeys;
@@ -36,7 +37,7 @@ use crate::{
     intent::Intent,
     voice::{Mode, Source, Voice},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -162,6 +163,7 @@ enum Lane {
     Window(u64),
     Plan(u64),
     Undo(u64),
+    Duplex(u64),
 }
 enum EventMsg {
     Ui(Command),
@@ -228,6 +230,7 @@ struct App {
     journal: rollback::ActionJournal,
     partial_warmed_at: Option<Instant>,
     undo_epoch: u64,
+    duplex_epoch: u64,
 }
 
 impl App {
@@ -685,26 +688,77 @@ impl App {
             self.reset();
             return Ok(());
         }
-        if self.busy
-            && let Some(extra) = &self.computer_updates
-        {
-            ensure!(
-                !file || (self.armed_fixture && self.only.is_some()),
-                "请先授权这条补充录音"
-            );
-            self.armed_fixture = false;
-            // During an edit, use the final local words as an amendment in
-            // the existing turn. Never submit a second audio task in parallel.
-            extra.add(text)?;
-            self.show(json!({"op":"armed","value":false}));
-            timing::mark("visual_goal_updated");
+        if self.busy {
+            if file {
+                if let Some(extra) = &self.computer_updates {
+                    ensure!(
+                        self.armed_fixture && self.only.is_some(),
+                        "请先授权这条补充录音"
+                    );
+                    self.armed_fixture = false;
+                    extra.add(text)?;
+                    self.show(json!({"op":"armed","value":false}));
+                    timing::mark("visual_goal_updated");
+                    self.show(json!({"op":"user","text":text}));
+                    self.show(
+                        json!({"op":"computer_status","message":"已保留补充要求，正在重新判断下一步"}),
+                    );
+                    return Ok(());
+                }
+                bail!("上一步仍在处理，此指令没有排队");
+            }
+            if self.consent.locked() {
+                bail!("上一步仍在处理，此指令没有排队");
+            }
+            if duplex::is_pure_breath_filler(text) {
+                return Ok(());
+            }
             self.show(json!({"op":"user","text":text}));
-            self.show(
-                json!({"op":"computer_status","message":"已保留补充要求，正在重新判断下一步"}),
-            );
+            self.show(json!({"op":"status","transient":true,"message":"正在理解你的插话意图…"}));
+            self.duplex_epoch += 1;
+            let d_epoch = self.duplex_epoch;
+            let emit = self.callback(Lane::Duplex(d_epoch));
+            let agent = self.agent.clone();
+            let utterance = text.to_owned();
+            let active_app = self
+                .target
+                .as_ref()
+                .map(|t| t.app_name.clone())
+                .unwrap_or_default();
+            let active_goal = self.visual_goal.clone().unwrap_or_default();
+            let (_tx, mut rx) = tokio::sync::watch::channel(Mode::Listen);
+            tokio::spawn(async move {
+                let windows = duplex::snapshot_windows_fast().await;
+                let active_brief = Some(duplex::ActiveTaskBrief {
+                    app: active_app,
+                    goal: active_goal,
+                });
+                match duplex::classify_turn(
+                    &agent,
+                    &utterance,
+                    &windows,
+                    active_brief,
+                    &mut rx,
+                    &emit,
+                )
+                .await
+                {
+                    Ok(decision) => emit(json!({
+                        "op": "duplex_mid_turn",
+                        "ok": true,
+                        "decision": decision,
+                        "raw": utterance,
+                    })),
+                    Err(err) => emit(json!({
+                        "op": "duplex_mid_turn",
+                        "ok": false,
+                        "error": format!("{err:#}"),
+                        "raw": utterance,
+                    })),
+                }
+            });
             return Ok(());
         }
-        ensure!(!self.busy, "上一步仍在处理，此指令没有排队");
         ensure!(
             !file || cmd != Some(Intent::Confirm),
             "录音不能确认操作，请检查后手动确认"
@@ -855,9 +909,8 @@ impl App {
                     .await
                 } else {
                     let mut rx = rx;
-                    computer::run(goal, routing, &agent, updates, &mut rx, &speak, preview)
+                    computer::run_decision(goal, routing, &agent, updates, &mut rx, &speak, preview)
                         .await
-                        .map(decision::Decision::Computer)
                 }
             } else {
                 decision::resolve(goal, routing, agent, rx, &speak).await
@@ -1000,6 +1053,10 @@ impl App {
                 self.bound = false;
                 self.target = None;
                 match other {
+                    Ok(decision::Decision::Ignored) => {
+                        self.clear();
+                        self.show(json!({"op":"ignored"}));
+                    }
                     Ok(decision::Decision::Reply(message)) => {
                         self.clear();
                         if !self.hidden_for_input {
@@ -1009,7 +1066,7 @@ impl App {
                     }
                     Err(e) => {
                         timing::mark("plan_failed");
-                        let err_text = e.to_string();
+                        let err_text = format!("{e:#}");
                         diag::record(
                             "plan.failed",
                             json!({"error": diag::preview(&err_text, 160)}),
@@ -1301,17 +1358,19 @@ impl App {
                 let mut next_prefs = self.prefs.clone();
                 let next_choice = if agent == helium::AGENT {
                     helium::choice()
-                } else {
-                    let mut c = if next_prefs.choice.agent == agent {
-                        next_prefs.choice.clone()
-                    } else {
-                        host::Choice {
-                            agent,
-                            ..Default::default()
-                        }
-                    };
+                } else if next_prefs.choice.agent == agent {
+                    let mut c = next_prefs.choice.clone();
                     c.model = model;
                     c
+                } else {
+                    // Clear runtime-specific effort/tier when switching across
+                    // agents so incompatible options never reject scoped_run.
+                    host::Choice {
+                        agent,
+                        model,
+                        effort: String::new(),
+                        tier: String::new(),
+                    }
                 };
                 next_prefs.choice = next_choice;
                 if next_prefs.speech == preferences::Speech::Helium
@@ -1481,6 +1540,7 @@ impl App {
                 return Ok(());
             }
             Lane::Undo(id) if id != self.undo_epoch => return Ok(()),
+            Lane::Duplex(id) if id != self.duplex_epoch || !self.busy => return Ok(()),
             _ => (),
         }
         match op {
@@ -1795,6 +1855,92 @@ impl App {
                 self.voice_kind = "";
                 self.voice = None;
                 self.remote = false;
+            }
+            "duplex_mid_turn" => {
+                if value["ok"] != true {
+                    let err_msg = value["error"]
+                        .as_str()
+                        .unwrap_or("插话语义判断超时，继续原任务");
+                    self.show(json!({"op":"warning","message":err_msg}));
+                    return Ok(());
+                }
+                let Ok(cls) =
+                    serde_json::from_value::<duplex::TurnDecision>(value["decision"].clone())
+                else {
+                    return Ok(());
+                };
+                match cls.kind {
+                    duplex::DuplexKind::Ignore => {
+                        self.show(json!({
+                            "op": "status",
+                            "transient": true,
+                            "message": "已识别为旁白，继续执行当前任务",
+                        }));
+                    }
+                    duplex::DuplexKind::Reply => {
+                        let msg = if cls.reply.is_empty() {
+                            cls.goal
+                        } else {
+                            cls.reply
+                        };
+                        if !msg.is_empty() {
+                            self.show(json!({"op":"assistant","message":msg}));
+                        }
+                    }
+                    duplex::DuplexKind::Stop => {
+                        self.withdraw(false, true);
+                    }
+                    duplex::DuplexKind::Undo => {
+                        self.withdraw(false, false);
+                        let followup = (!cls.goal.is_empty()).then_some(cls.goal);
+                        self.trigger_undo(cls.undo_steps.max(1), followup)?;
+                    }
+                    duplex::DuplexKind::Amend => {
+                        let addition = if cls.goal.is_empty() {
+                            value["raw"].as_str().unwrap_or_default().to_owned()
+                        } else {
+                            cls.goal
+                        };
+                        if let Some(extra) = &self.computer_updates
+                            && !addition.trim().is_empty()
+                        {
+                            let _ = extra.add(&addition);
+                            timing::mark("visual_goal_updated");
+                            self.show(json!({
+                                "op": "computer_status",
+                                "message": format!("已合并补充要求：{}", diag::preview(&addition, 42)),
+                            }));
+                        }
+                    }
+                    duplex::DuplexKind::SwitchTask | duplex::DuplexKind::Execute => {
+                        let new_goal = if cls.goal.is_empty() {
+                            value["raw"].as_str().unwrap_or_default().to_owned()
+                        } else {
+                            cls.goal
+                        };
+                        if !new_goal.trim().is_empty() {
+                            self.revoke_for_replacement(false);
+                            timing::mark("replacement_received");
+                            if self.prefs.direct && (self.prefs.computer || self.prefs.share_text) {
+                                let routing = decision::Routing {
+                                    known: None,
+                                    only: self.only,
+                                    allow_model: !self.consent.locked(),
+                                    from_file: false,
+                                    replacement: false,
+                                };
+                                self.plan_with_permission(
+                                    decision::Goal::Text(new_goal),
+                                    routing,
+                                    self.prefs.computer,
+                                );
+                            } else {
+                                return self.offer_replacement(&new_goal, false);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
             }
             "undo_done" => {
                 self.busy = false;
@@ -2197,6 +2343,7 @@ fn main() -> Result<()> {
         journal: rollback::ActionJournal::default(),
         partial_warmed_at: None,
         undo_epoch: 0,
+        duplex_epoch: 0,
     };
     event_loop.run(move |event, _, flow| {
         let result = match event {

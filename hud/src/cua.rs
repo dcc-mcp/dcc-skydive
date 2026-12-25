@@ -654,6 +654,14 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
             };
             bail!("{hint}，已停止。请核对窗口中的实际结果，不会重复输入。")
         }
+        if reason.contains("exceeds current process")
+            || reason.contains("likely elevated")
+            || reason.contains("UIPI")
+        {
+            bail!(
+                "目标窗口以管理员权限运行（UIPI 隔离），当前普通权限进程无法注入输入；请用普通权限运行目标应用，或以相同权限启动"
+            );
+        }
         bail!(
             "DCC-CUA · {}",
             reason
@@ -770,7 +778,14 @@ impl Lease {
             // guards, and skip transporting PNGs when only metadata is used.
             args["response_projection"] = json!("structured_only");
         }
-        let v = self.request("dcc_cua_task_call", args).await?;
+        let call_fut = self.request("dcc_cua_task_call", args);
+        let v = if method == "accessibility_snapshot" {
+            timeout(Duration::from_millis(1500), call_fut)
+                .await
+                .context("语义控件快照超过 1.5 秒上限，已自动降级为纯视觉操控")??
+        } else {
+            call_fut.await?
+        };
         let proof = &v["task_context"];
         ensure!(
             proof["task_id"] == self.id

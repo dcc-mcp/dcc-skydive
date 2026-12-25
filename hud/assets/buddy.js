@@ -24,7 +24,11 @@ function icon(button,name){
  svg.innerHTML=icons[name];button.querySelector('svg')?.remove();button.prepend(svg)
 }
 document.querySelectorAll('[data-icon]').forEach(b=>{if(!b.textContent.trim())b.ariaLabel=b.title;icon(b,b.dataset.icon)})
-const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fields}))
+const dispatch=(op,fields={})=>{
+ const payload={op,...fields}
+ window.__BUDDY_TELEMETRY__?.record('out',payload)
+ window.ipc.postMessage(JSON.stringify(payload))
+}
 
 let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=false, exchange=''
 let busy=false, pending=false, online=false, localOnly=false, speaking=false, localSpeaking=false
@@ -112,7 +116,7 @@ document.addEventListener('click',e=>{
  if(!button||button.disabled||['mic','speaker','voice','hangup','stop','call','sounds','editor'].includes(button.id))return
  sound(button.id==='cancel'||button.id==='dismiss'?'mic-off':'pin-drop')
 },true)
-let target='', limit=null, choice={}, catalog, requested='', hotkeys={}, messagePart=null
+let target='', rawBinding='', limit=null, choice={}, catalog, requested='', hotkeys={}, messagePart=null, transientBubble=null
 let responsePending=false, noticeTimer, approvalTimer, outputTimer, transcript, following=true
 let previousShape='', scheduled=false
 const logs=[], notices=[]
@@ -273,11 +277,52 @@ $('timeline').addEventListener('scroll',()=>{
  const t=$('timeline')
  following=t.scrollHeight-t.scrollTop-t.clientHeight<28
 })
+function clearTransientLog(){
+ transientBubble?.remove()
+ transientBubble=null
+}
+function transientLog(text){
+ if(!text)return
+ $('intro').hidden=true
+ if(!transientBubble||!transientBubble.isConnected){
+   transientBubble=document.createElement('div')
+   transientBubble.className='bubble note transient'
+   $('timeline').append(transientBubble)
+ }
+ transientBubble.textContent=text
+ transientBubble.dataset.rawText=text
+ if(following)$('timeline').scrollTop=$('timeline').scrollHeight
+}
+function formatRouteText(){
+ if(!rawBinding){$('route').textContent='';$('route').title='';$('route').dataset.rawBinding='';return}
+ $('route').title=rawBinding
+ $('route').dataset.rawBinding=rawBinding
+ if(page==='settings'){
+   $('route').textContent=rawBinding
+ }else{
+   const appLabel=target?target.split(' · ')[0]:(rawBinding.includes('CueMesh')?rawBinding:'已绑定目标窗口')
+   $('route').textContent=rawBinding.startsWith('provider=')?'当前目标 · '+appLabel:rawBinding
+ }
+}
 function log(text,style='',notify=true){
  if(!text)return
  $('intro').hidden=true
+ clearTransientLog()
+ const permanent=logs.at(-1)
+ if(permanent&&permanent.isConnected&&permanent.dataset.rawText===text&&permanent.dataset.rawStyle===style){
+   const nextCount=(Number(permanent.dataset.repeatCount||'1')||1)+1
+   permanent.dataset.repeatCount=String(nextCount)
+   permanent.textContent=text
+   const badge=document.createElement('span')
+   badge.className='repeatBadge'
+   badge.textContent='×'+nextCount
+   permanent.append(badge)
+   if(following)$('timeline').scrollTop=$('timeline').scrollHeight
+   return permanent
+ }
  const el=document.createElement('div')
  el.className='bubble '+style;el.textContent=text
+ el.dataset.rawText=text;el.dataset.rawStyle=style;el.dataset.repeatCount='1'
  $('timeline').append(el);logs.push(el)
  if(logs.length>180)logs.shift().remove()
  if(following)$('timeline').scrollTop=$('timeline').scrollHeight
@@ -291,6 +336,12 @@ function log(text,style='',notify=true){
 }
 function notice(text='',style='',ms=4200){
  clearTimeout(noticeTimer)
+ if(text&&page==='chat'&&$('clear').hidden&&!canUndo){
+   transientLog(text)
+   $('notice').hidden=true
+   shape()
+   return
+ }
  $('notice').hidden=!text
  $('summary').textContent=text;$('summary').className='grow '+style
  if(text&&ms>0)noticeTimer=setTimeout(()=>{if($('clear').hidden)notice()},ms)
@@ -350,7 +401,8 @@ function updateBuddyVisual(){
    else if(effectiveMood==='speak')pillText='小模正在回复'
    else if(partialPreview&&page!=='chat')pillText='正在听 · '+partialPreview
  }
- const showPill=!!pillText
+ // Single-Island UI invariant: never stack #buddyStatus below #island, #sheet, or #notice!
+ const showPill=!!pillText&&$('island').hidden&&$('sheet').hidden&&$('notice').hidden
  $('buddyStatus').hidden=!showPill
  if(showPill){
    $('buddyStatus').dataset.mood=effectiveMood||'listen'
@@ -363,13 +415,15 @@ function updatePhase(){
  if(!enabled)return
  let state='listen',text=kind==='ptt'?'按住说话':kind==='rtc'?'Codex 通话':localOnly?'仅本机 · 在听':prefs.speech==='helium'?'Helium 原声':'本机在听'
  if(!listening){state='process';text=kind==='rtc'?'正在连接':'准备语音'}
- else if((speaking||localSpeaking)&&!silent){state='speak';text=kind==='sample'?'样本播放':(localSpeaking&&activeStep?shortStep(activeStep,14):'正在说话')}
+ else if((speaking||localSpeaking)&&!silent){state='speak';text=kind==='sample'?'样本播放':(localSpeaking&&activeStep?shortStep(activeStep,16):'正在说话')}
  else if(kind==='sample'){text=sampleOutput?(silent?'样本已静音':'样本停顿'):'样本输入'}
  else if(pending&&typeof reviewId==='string'){state='mute';text='等待核对'}
- else if(busy&&target){state='act';text=activeStep?shortStep(activeStep,14):'正在操控'}
- else if(busy||responsePending){state='process';text=activeStep?shortStep(activeStep,14):'正在分析'}
+ else if(busy&&target){state='act';text=activeStep?shortStep(activeStep,16):'操控 '+shortStep(target.split(' · ')[0],12)}
+ else if(busy||responsePending){state='process';text=activeStep?shortStep(activeStep,16):'正在理解…'}
  else if(muted){state='mute';text='麦克风已静音'}
  else if(pending||draft)text='等待确认'
+ else if(partialPreview&&page!=='chat')text=shortStep(partialPreview,16)
+ else if(activeMood==='done'&&activeStep)text=shortStep(activeStep,16)
  else if(localOnly&&localHint)text='仅支持本机指令'
  $('island').dataset.state=state
  if($('phase').textContent!==text)$('phase').textContent=text
@@ -418,6 +472,7 @@ function refresh(){
  $('interrupt').disabled=!localSpeaking&&(kind!=='rtc'||!listening)
  $('limit').disabled=blocked||!target||!!limit
  $('scope').textContent=limit?'仅此窗口 · PID '+limit[0]+' / HWND '+limit[1]:target||'自动定位应用，修改前会核对目标。'
+ formatRouteText()
  $('route').hidden=!$('route').textContent||!['chat','settings'].includes(page)
  const isLocalAgent=['ollama','lm-studio','vllm','llama-cpp'].includes(choice.agent)
  const agentPrefix=choice.agent==='claude-code'?'Claude':choice.agent==='codex'?'Codex':choice.agent===heliumAgent?'Helium':(isLocalAgent?(choice.agent+' [本地]'):(choice.agent||'Codex'))
@@ -611,6 +666,7 @@ function key(action){
  }
 }
 window.receive=e=>{
+ window.__BUDDY_TELEMETRY__?.record('in',e)
  if(e.op==='rtc_caption'){showLiveCaption(e.text);return}
  if(e.op==='tts_barge_in'){stopLocalSpeech();return}
  if(e.op.startsWith('rtc_')){window.buddyPeer(e);return}
@@ -679,15 +735,15 @@ window.receive=e=>{
    case 'binding':busy=true;target=e.name+' · '+e.pid;setMood('act','正在连接 '+e.name);break
    case 'computer_bound':{
      busy=true;target=e.name+' · '+e.pid;cancelPendingAck()
-     $('route').textContent=e.binding;$('route').title=e.binding
+     rawBinding=e.binding||'';formatRouteText()
      const bound=window.buddySpeechStyle?window.buddySpeechStyle.bound(e.name):{spoken:'',pill:'操控 '+e.name+' 中'}
      setMood('act',bound.pill)
      if(bound.spoken)say(bound.spoken,{priority:'normal',minGapMs:2800})
-     log('仅操作 '+target,'note',false)
+     transientLog('已锁定窗口 · '+e.name)
      break
    }
    case 'preview_binding':
-     $('route').textContent=e.binding;$('route').title=e.binding
+     rawBinding=e.binding||'';formatRouteText()
      break
    case 'focus_review':
      approval(msg,e.id);cancelPendingAck()
@@ -701,10 +757,10 @@ window.receive=e=>{
    case 'computer_status':
      setMood('act',msg)
      if(msg&&window.buddySpeechStyle?.shouldSpeakComputerStatus(msg))say(msg,{priority:'low',minGapMs:4500})
-     if(page==='chat')log(msg,'note',false)
-     else notice(msg,'',3600)
+     if(page==='chat')transientLog(msg)
+     else if($('island').hidden)notice(msg,'',3200)
      break
-   case 'bound':$('route').textContent=e.binding;$('route').title=e.binding;break
+   case 'bound':rawBinding=e.binding||'';formatRouteText();break
    case 'starting':
      kind=e.kind;listening=muted=speaking=sampleOutput=false;stopLocalSpeech();resetOrb()
      if(kind==='rtc'){startRing();setMood('think','正在拨号连接…');notice('正在拨号连接…','',0)}
@@ -782,12 +838,21 @@ window.receive=e=>{
      sayDelayedAck(ack.spoken,240,{minGapMs:2600})
      break
    }
-   case 'status':if(page!=='chat'||!busy)notice(msg);else log(msg,'note',false);break
+   case 'status':
+     if(e.transient||busy){
+       if(page==='chat')transientLog(msg)
+       else if($('island').hidden)notice(msg,'',2600)
+     }else if(page!=='chat')notice(msg)
+     else log(msg,'note',false)
+     break
+   case 'ignored':
+     armed=false;busy=false;cancelPendingAck();clearTransientLog();setMood('','')
+     break
    case 'quiet':responsePending=false;stopLocalSpeech();resetOrb();notice(msg);break
    case 'result':
-     armed=false;localHint=false
+     armed=false;localHint=false;clearTransientLog()
      if(typeof e.can_undo==='boolean')canUndo=e.can_undo
-     if(e.unbound){target='';$('route').textContent=''}
+     if(e.unbound){target='';rawBinding='';formatRouteText()}
      busy=false;approval(e.pending?msg:'',e.review_id)
      $('clear').hidden=!e.overlay
      if(e.pending){
@@ -800,37 +865,39 @@ window.receive=e=>{
         setMood(e.warning?'error':'done',donePrefix+shortStep(msg,22),4600)
         say(msg,{priority:'high'})
         log(e.visual?msg+' · '+e.actions+' 次操作':msg,e.warning?'warn':(e.verified||e.undone)?'good':'')
-        if(page!=='chat'||e.overlay||e.undone)notice(msg,e.warning?'warn':(e.verified||e.undone)?'good':'',e.overlay?0:4200)
+        if(page!=='chat'||e.overlay)notice(msg,e.warning?'warn':(e.verified||e.undone)?'good':'',e.overlay?0:4200)
         else notice()
      }
      break
    case 'lost':case 'warning':
      setMood('error',shortStep(msg,26),4600)
      say(msg,{priority:'high',minGapMs:3000})
-     notice(msg,'warn',6400);log(msg,'warn')
+     if(page!=='chat')notice(msg,'warn',6400)
+     log(msg,'warn')
      if(page==='modelsPanel')$('catalogStatus').textContent=msg
      break
    case 'plan_failed':
-     armed=false
+     armed=false;clearTransientLog()
      if(typeof e.can_undo==='boolean')canUndo=e.can_undo
-     target='';$('route').textContent=''
+     target='';rawBinding='';formatRouteText()
      busy=false;approval()
      setMood('error','已暂停 · '+shortStep(msg,22),5200)
      say(msg,{priority:'high'})
-     notice(msg,'warn',6200);log(msg,'warn');break
+     if(page!=='chat')notice(msg,'warn',6200)
+     log(msg,'warn');break
    case 'ended':
-     clearPartialPreview();stopRing();stopLocalSpeech();setMood('','')
+     clearPartialPreview();clearTransientLog();stopRing();stopLocalSpeech();setMood('','')
      if(['mic','rtc','ptt'].includes(kind)&&listening)sound(kind==='rtc'?'call-end':'mic-off')
      if(kind==='file'&&!busy&&!localHint)notice()
      kind='';listening=muted=speaking=localSpeaking=responsePending=sampleOutput=false;resetOrb()
      clearTimeout(outputTimer);transcript?.remove();transcript=null;messagePart=null
-     if(e.error){notice(e.error,'warn',6800);log(e.error,'warn')}
+     if(e.error){if(page!=='chat')notice(e.error,'warn',6800);log(e.error,'warn')}
      break
    case 'stopped':
-     clearPartialPreview();stopRing();stopLocalSpeech()
+     clearPartialPreview();clearTransientLog();stopRing();stopLocalSpeech()
      if(busy||pending||draft||responsePending)sound('mic-off')
      armed=false;localHint=false;consent();resetOrb()
-     target='';busy=responsePending=false;approval();$('route').textContent='';$('clear').hidden=true
+     target='';rawBinding='';formatRouteText();busy=responsePending=false;approval();$('clear').hidden=true
      transcript?.remove();transcript=null
      {const status=(e.paused?'已暂停后续操作':'已停止后续操作')+(e.uncertain?'，已发出的操作待核实':'')
       const spokenStop=window.buddySpeechStyle?window.buddySpeechStyle.stopped(!!e.paused,!!e.uncertain):status
@@ -841,11 +908,11 @@ window.receive=e=>{
      break
    case 'released':if(!e.ok)log('窗口授权释放未获确认，请核对','warn');break
    case 'backend':log(msg,'note');break
-   case 'agent':target='';$('route').textContent=e.pid?'CueMesh · DCC 进程 '+e.pid:'CueMesh · 未绑定应用';break
+   case 'agent':target='';rawBinding=e.pid?'CueMesh · DCC 进程 '+e.pid:'CueMesh · 未绑定应用';formatRouteText();break
    case 'session':$('session').textContent='会话 '+e.id;break
    case 'new_session':
-     sound('pin-drop');armed=false;canUndo=false;clearPartialPreview()
-     localHint=false;consent()
+     sound('pin-drop');armed=false;canUndo=false;clearPartialPreview();clearTransientLog()
+     localHint=false;consent();target='';rawBinding='';formatRouteText()
      for(const item of logs)item.remove()
      logs.length=notices.length=0;messagePart=null;limit=e.only||null
      $('session').textContent='';$('intro').hidden=false;$('entry').value=''

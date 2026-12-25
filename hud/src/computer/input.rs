@@ -49,6 +49,9 @@ pub(super) enum Step {
     ExchangePath {
         part: super::exchange::PathPart,
     },
+    Zoom {
+        rect: [u16; 4],
+    },
     Wait,
     Done {
         evidence: String,
@@ -74,6 +77,8 @@ pub(super) struct Next {
     pub purpose: String,
     pub risk: Risk,
     pub step: Step,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -129,7 +134,12 @@ impl Next {
             purpose,
             risk,
             step,
+            note: None,
         }
+    }
+    pub(super) fn with_note(mut self, note: Option<String>) -> Self {
+        self.note = note.filter(|s| !s.trim().is_empty());
+        self
     }
     pub fn routine(&self) -> bool {
         matches!(self.risk, Risk::Routine)

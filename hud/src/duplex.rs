@@ -1,0 +1,220 @@
+//! LLM-native Full-Duplex Semantic Turn Router (`duplex`).
+//!
+//! Replaces brittle hardcoded keyword/prefix routing and blind mid-turn string
+//! concatenation with context-grounded LLM semantic classification. Given live
+//! open desktop windows and any active in-flight task, the LLM corrects ASR
+//! homophones, filters ambient side-talk/fragments ("所以我", "好我知道了"),
+//! distinguishes same-app amendments from cross-app task switches ("帮我访问
+//! GitHub 看今天热点项目"), and answers conversational questions directly.
+
+use crate::{
+    Emit,
+    cua::{self, Target},
+    decision,
+    live_call::Conversation,
+    voice::Mode,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::watch;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WindowBrief {
+    pub app: String,
+    pub title: String,
+    pub foreground: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ActiveTaskBrief {
+    pub app: String,
+    pub goal: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplexKind {
+    /// Incomplete ASR fragment ("所以我"), filler, or bystander side-talk ("好我知道了").
+    Ignore,
+    /// Pure question or conversational reply without hijacking any desktop window.
+    Reply,
+    /// Refine/amend the currently running task on the same target window.
+    Amend,
+    /// Switch to a different application or start an unrelated new task mid-flight.
+    SwitchTask,
+    /// Execute a desktop or browser UI task (idle -> active).
+    #[default]
+    Execute,
+    /// Natural spoken rollback ("算了把刚才那步退回去").
+    Undo,
+    /// Natural spoken pause or stop ("先停一下别点了").
+    Stop,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct TurnDecision {
+    #[serde(default)]
+    pub kind: DuplexKind,
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub launch: bool,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default = "default_undo_steps")]
+    pub undo_steps: usize,
+}
+
+fn default_undo_steps() -> usize {
+    1
+}
+
+const DUPLEX_PROMPT: &str = r#"COMPUTER_USE_DUPLEX_ROUTER. You are DCC Buddy's full-duplex voice & desktop semantic scheduler. No tools, shell, code, or markdown commentary. Return ONLY one single-line JSON object:
+{"kind":"execute"|"amend"|"switch_task"|"reply"|"ignore"|"undo"|"stop","app":"target application display name or empty for current foreground window","launch":false,"goal":"ASR-corrected complete actionable goal in user's language","reply":"short natural answer or clarification if kind is reply","undo_steps":1}
+
+Rules:
+1. ASR Homophone & App Correction: Speech transcripts often contain homophones or clipped English names (e.g. "打开本"/"打开 BLEND" -> "Blender", "玛雅" -> "Maya", "胡迪尼" -> "Houdini", "沙箱" -> "Windows Sandbox"). Cross-reference `open_windows` to infer the intended app and write the clean, corrected full instruction in `goal` while preserving ALL user numbers, literal text, and sub-steps.
+2. Implicit Browser / App Selection: If the user asks to visit a website, search GitHub/web, or check online info (e.g. "帮我访问 GitHub 看今天热点项目") and a browser (`Google Chrome` / `Microsoft Edge`) appears in `open_windows` (or needs opening), set `app` to that browser ("chrome" or "msedge") and `launch: true` only if no browser is open—NEVER leave a web task bound to an unrelated 3D DCC window like Blender!
+3. Side-Talk & Incomplete Fragment Filtering (`"kind":"ignore"`): If the transcript is an incomplete trailing conjunction/hesitation with no actionable intent (e.g. "所以我", "然后呢", "呃那个", "主要区别") OR ambient side-talk/backchannel clearly spoken to another person or acknowledging something ("好我知道了我知道了", "嗯对我们后面再统一规划"), return `"kind":"ignore"`.
+4. Mid-Execution Full-Duplex Routing (when `active_task` is non-null):
+   - `"ignore"`: bystander chatter or backchannel; do NOT disturb `active_task`.
+   - `"amend"`: refines or adds parameters to `active_task` inside the SAME application (e.g. "改成五个红色的", "半径调小一点"). Put the concise amendment in `goal`.
+   - `"switch_task"`: asks for a DIFFERENT application or a brand-new unrelated task (e.g. `active_task` is Blender, user says "再帮我打开 Windows 沙箱" or "帮我访问 GitHub 看今天热点项目"). Put the new target app in `app`, `launch` bool, and full new goal in `goal`.
+   - `"undo"`: asks to undo/revert previous operation(s); set `undo_steps` (1..5) and optional replacement task in `goal`.
+   - `"stop"`: asks to stop, pause, or cancel the current execution.
+   - `"reply"`: asks a pure conversational question; put a brief spoken answer in `reply`.
+5. Idle Routing (when `active_task` is null): use `"execute"` for actionable UI/app tasks (set `launch: true` ONLY when user asked to open/start an app or when opening a browser for an explicit web visit and none is open), `"reply"` for pure questions or genuinely ambiguous requests, `"undo"`, `"stop"`, or `"ignore"` for meaningless 1-3 word filler fragments."#;
+
+pub fn summarize_windows(windows: &[Target]) -> Vec<WindowBrief> {
+    windows
+        .iter()
+        .take(18)
+        .map(|w| WindowBrief {
+            app: w.app_name.clone(),
+            title: w.title.chars().take(72).collect(),
+            foreground: w.is_foreground,
+        })
+        .collect()
+}
+
+/// Strip optional `<think>...</think>` blocks and markdown code fences before JSON decode.
+pub fn parse_router_json(raw: &str) -> Result<TurnDecision> {
+    let cleaned = crate::computer::compact::strip_think_and_fence(raw)?;
+    ensure!(cleaned.len() <= 16384, "调度结果过长");
+    // Locate outermost `{ ... }` in case a model emitted a leading label.
+    let json_slice = match (cleaned.find('{'), cleaned.rfind('}')) {
+        (Some(start), Some(end)) if end >= start => &cleaned[start..=end],
+        _ => cleaned.as_str(),
+    };
+    let mut parsed: TurnDecision =
+        serde_json::from_str(json_slice).context("调度模型未返回有效的语义路由 JSON")?;
+    parsed.app = parsed.app.trim().to_owned();
+    parsed.goal = parsed.goal.trim().to_owned();
+    parsed.reply = parsed.reply.trim().to_owned();
+    parsed.undo_steps = parsed.undo_steps.clamp(1, 5);
+    Ok(parsed)
+}
+
+/// Fast local guard ONLY for obvious single-token acoustic noise / pure filler
+/// syllables ("呃", "嗯", "啊") so pure mic breaths never cost an LLM call.
+/// All real phrases ("所以我", "打开本", etc.) go to the LLM with full context.
+pub fn is_pure_breath_filler(text: &str) -> bool {
+    let trimmed = text
+        .trim()
+        .trim_matches(['。', '，', ',', '.', '！', '!', '？', '?', '…', ' ']);
+    matches!(
+        trimmed,
+        "" | "呃" | "嗯" | "啊" | "哦" | "额" | "唔" | "uh" | "um"
+    )
+}
+
+pub async fn classify_turn(
+    agent: &Conversation,
+    raw_utterance: &str,
+    windows: &[Target],
+    active_task: Option<ActiveTaskBrief>,
+    mode: &mut watch::Receiver<Mode>,
+    emit: &Emit,
+) -> Result<TurnDecision> {
+    if is_pure_breath_filler(raw_utterance) {
+        return Ok(TurnDecision {
+            kind: DuplexKind::Ignore,
+            ..Default::default()
+        });
+    }
+    let payload = json!({
+        "transcript": raw_utterance,
+        "active_task": active_task,
+        "open_windows": summarize_windows(windows),
+    });
+    let prompt = format!("{DUPLEX_PROMPT}\nInput: {payload}");
+    let raw = decision::ask_router(agent, &prompt, mode, emit).await?;
+    let decision = parse_router_json(&raw)?;
+    crate::diag::record(
+        "duplex.classified",
+        json!({
+            "kind": decision.kind,
+            "app": decision.app,
+            "launch": decision.launch,
+            "raw": crate::diag::preview(raw_utterance, 72),
+            "normalized_goal": crate::diag::preview(&decision.goal, 96),
+        }),
+    );
+    Ok(decision)
+}
+
+pub async fn snapshot_windows_fast() -> Vec<Target> {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(900),
+        cua::matching_windows(None),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_router_decisions_and_strips_think_blocks() {
+        let raw = r#"<think>
+The user said "呃帮我打开本创建十个随机的小球". In open_windows we see blender.exe.
+"本" is an ASR homophone for Blender.
+</think>
+```json
+{"kind":"execute","app":"Blender","launch":true,"goal":"打开 Blender 创建十个随机的小球","reply":""}
+```"#;
+        let d = parse_router_json(raw).unwrap();
+        assert_eq!(d.kind, DuplexKind::Execute);
+        assert_eq!(d.app, "Blender");
+        assert!(d.launch);
+        assert_eq!(d.goal, "打开 Blender 创建十个随机的小球");
+
+        let side =
+            parse_router_json(r#"{"kind":"ignore","app":"","launch":false,"goal":"","reply":""}"#)
+                .unwrap();
+        assert_eq!(side.kind, DuplexKind::Ignore);
+
+        let switch = parse_router_json(
+            r#"{"kind":"switch_task","app":"chrome","launch":false,"goal":"在 Chrome 中访问 GitHub 查看今日热点项目"}"#,
+        )
+        .unwrap();
+        assert_eq!(switch.kind, DuplexKind::SwitchTask);
+        assert_eq!(switch.app, "chrome");
+        assert_eq!(switch.goal, "在 Chrome 中访问 GitHub 查看今日热点项目");
+    }
+
+    #[test]
+    fn pure_breath_filler_only_matches_single_hesitation_syllables() {
+        assert!(is_pure_breath_filler("呃。"));
+        assert!(is_pure_breath_filler("嗯"));
+        assert!(!is_pure_breath_filler("所以我"));
+        assert!(!is_pure_breath_filler("打开本"));
+    }
+}

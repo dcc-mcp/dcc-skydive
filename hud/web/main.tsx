@@ -4,7 +4,10 @@ import { playUiSound } from './desktop/uiSounds'
 import { playConnectedChime, startDialTone, stopDialTone } from './dialTone'
 import { LocalVoiceSpeaker } from './localSpeech'
 import { SpeechStyle } from './speechStyle'
+import { installBuddyAuditHooks } from './uiAudit'
 import { handleVoicePeer } from './voicePeer'
+
+installBuddyAuditHooks()
 
 window.playBuddySound = playUiSound
 window.startBuddyRing = startDialTone

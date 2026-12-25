@@ -66,6 +66,53 @@ pub(super) struct Frame {
     image: Arc<DynamicImage>,
 }
 
+/// Active Coarse-to-Fine Region-of-Interest crop (`0..999` normalized window space).
+/// Maps VLM coordinates predicted on the native-resolution zoomed crop back to
+/// normalized `0..999` full-window coordinates without losing sub-pixel accuracy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RoiCrop {
+    pub norm: [u16; 4],
+}
+
+impl RoiCrop {
+    pub fn is_full_window(&self) -> bool {
+        self.norm[0] <= 5 && self.norm[1] <= 5 && self.norm[2] >= 994 && self.norm[3] >= 994
+    }
+
+    pub fn map_point(&self, [lx, ly]: [u16; 2]) -> [u16; 2] {
+        let [x1, y1, x2, y2] = self.norm;
+        let span_x = u32::from(x2.saturating_sub(x1)).max(1);
+        let span_y = u32::from(y2.saturating_sub(y1)).max(1);
+        let gx = u32::from(x1) + (u32::from(lx.min(999)) * span_x + 500) / 1000;
+        let gy = u32::from(y1) + (u32::from(ly.min(999)) * span_y + 500) / 1000;
+        [gx.min(999) as u16, gy.min(999) as u16]
+    }
+
+    pub fn unmap_step(&self, step: &mut super::input::Step) {
+        use super::input::Step;
+        match step {
+            Step::Move { point }
+            | Step::MiddleClick { point }
+            | Step::Click { point, .. }
+            | Step::DoubleClick { point }
+            | Step::RightClick { point }
+            | Step::Scroll { point, .. } => {
+                *point = self.map_point(*point);
+            }
+            Step::Drag { from, to, .. } => {
+                *from = self.map_point(*from);
+                *to = self.map_point(*to);
+            }
+            Step::Zoom { rect } => {
+                let p1 = self.map_point([rect[0], rect[1]]);
+                let p2 = self.map_point([rect[2], rect[3]]);
+                *rect = [p1[0], p1[1], p2[0].max(p1[0] + 1), p2[1].max(p1[1] + 1)];
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Frame {
     pub async fn read(lease: &mut Lease) -> Result<Self> {
         let state = lease.frame().await?;
@@ -156,6 +203,31 @@ impl Frame {
         let image = Arc::clone(&self.image);
         let size = self.size;
         tokio::task::spawn_blocking(move || encode_jpeg(&image, size, profile))
+    }
+    /// Crop `[x1, y1, x2, y2]` (`0..999` normalized window coordinates) directly
+    /// from the full-resolution in-memory RGBA buffer at 1:1 native detail.
+    pub fn spawn_roi_jpeg(
+        &self,
+        roi: RoiCrop,
+        profile: JpegProfile,
+    ) -> tokio::task::JoinHandle<Result<String>> {
+        let image = Arc::clone(&self.image);
+        let [w, h] = self.size;
+        tokio::task::spawn_blocking(move || {
+            let [x1, y1, x2, y2] = roi.norm;
+            let px1 =
+                ((u64::from(x1) * u64::from(w)) / 1000).min(u64::from(w.saturating_sub(2))) as u32;
+            let py1 =
+                ((u64::from(y1) * u64::from(h)) / 1000).min(u64::from(h.saturating_sub(2))) as u32;
+            let px2 = ((u64::from(x2) * u64::from(w)).div_ceil(1000))
+                .clamp(u64::from(px1 + 2), u64::from(w)) as u32;
+            let py2 = ((u64::from(y2) * u64::from(h)).div_ceil(1000))
+                .clamp(u64::from(py1 + 2), u64::from(h)) as u32;
+            let cw = px2 - px1;
+            let ch = py2 - py1;
+            let cropped = image.crop_imm(px1, py1, cw, ch);
+            encode_jpeg(&cropped, [cw, ch], profile)
+        })
     }
     pub fn same_surface(&self, other: &Self) -> bool {
         self.same_window(other) && !self.changed(other)

@@ -29,6 +29,7 @@ pub struct Conversation {
     pub computer: bool,
     contract: Arc<Mutex<Option<(String, crate::host::Choice)>>>,
     session: Arc<Mutex<Option<BoundSession>>>,
+    router_session: Arc<Mutex<Option<BoundSession>>>,
     fresh: bool,
 }
 struct BoundSession {
@@ -131,6 +132,7 @@ impl Conversation {
     pub fn new_chat(&mut self) {
         self.contract = Arc::default();
         self.session = Arc::default();
+        self.router_session = Arc::default();
         self.audio_session = Default::default();
         self.fresh = true;
     }
@@ -143,6 +145,7 @@ impl Conversation {
             // preserved and the next turn incurs zero session-creation stall.
             if agent_changed {
                 self.session = Arc::default();
+                self.router_session = Arc::default();
                 self.audio_session = Default::default();
             }
         }
@@ -160,7 +163,45 @@ impl Conversation {
         tokio::spawn(async move {
             let silent: Emit = Arc::new(|_| {});
             let _ = clone.attach(None, &silent).await;
+            let _ = clone.attach_router(&silent).await;
         });
+    }
+
+    /// Dedicated lightweight session for full-duplex semantic turn routing so
+    /// mid-execution speech classification never blocks behind an active VLM turn.
+    pub async fn attach_router(&self, emit: &Emit) -> Result<(Client, String)> {
+        if crate::helium::selected(&self.choice) {
+            let (client, id, _) = self.attach(None, emit).await?;
+            return Ok((client, id));
+        }
+        let mut slot = self.router_session.lock().await;
+        let client = match slot.as_ref() {
+            Some(active) => active.client.clone(),
+            None => self.host.connect().await?,
+        };
+        let identity = client.handshake().await?;
+        let account = format!(
+            "{}:{}",
+            identity.account.account_id, identity.account.subject_id
+        );
+        if let Some(active) = slot.as_ref() {
+            ensure!(active.account == account, "账号已改变，请重启应用");
+            return Ok((client, active.id.clone()));
+        }
+        let agent = self.choice.agent.clone();
+        crate::host::wait_for_agent(&client, &agent, emit).await?;
+        let session = client.open_session(None, &agent).await?;
+        ensure!(
+            session.agent_id.is_empty() || session.agent_id == agent,
+            "调度会话属于其他运行器"
+        );
+        checked_id(&session.id)?;
+        *slot = Some(BoundSession {
+            id: session.id.clone(),
+            account,
+            client: client.clone(),
+        });
+        Ok((client, session.id))
     }
     pub async fn attach(
         &self,

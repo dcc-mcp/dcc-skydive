@@ -71,8 +71,8 @@ small{color:var(--quiet);display:block;font-size:var(--dcc-type-12);line-height:
 #island #hangup:hover{background:#b62941;color:#fff}
 #stop svg{fill:currentColor;width:14px}
 #unread{position:absolute;top:6px;right:7px;background:#4a9efa;width:6px;height:6px;border-radius:50%;box-shadow:0 0 0 1px #fffd}
-#island{display:flex;width:260px;height:44px;border-radius:24px;align-items:center;gap:2px;padding:4px 6px 4px 11px;background:rgba(24,28,36,.81);animation:reveal var(--dcc-enter) var(--dcc-ease)}
-#phase{white-space:nowrap;font-size:13px;margin:0 4px}
+#island{display:flex;width:288px;height:44px;border-radius:24px;align-items:center;gap:2px;padding:4px 6px 4px 11px;background:rgba(24,28,36,.86);border:1px solid rgba(255,255,255,.08);animation:reveal var(--dcc-enter) var(--dcc-ease)}
+#phase{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px;margin:0 4px}
 #island svg{stroke-width:1.65;width:17px;height:17px}
 #orb{--energy:0;--x:56%;--y:86%;--angle:0deg;--orb-top:#234fc8;--orb-mid:#638ef8;flex:none;position:relative;overflow:hidden;border-radius:50%;height:27px;width:27px;background:linear-gradient(160deg,var(--orb-top) 13%,var(--orb-mid) 61%,#e6edff);transform:scale(calc(.88 + .15 * var(--energy)));isolation:isolate}
 #orb:before,#orb:after,#orb i{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none}
@@ -93,6 +93,8 @@ header strong{padding-left:4px;font-size:15px}
 #intro strong{color:var(--dcc-text);font-size:16px}
 .bubble{margin:6px 0 12px;white-space:pre-wrap}
 .bubble.mine{width:fit-content;margin-left:auto;max-width:94%;background:#ffffff0e;border-radius:14px 14px 3px 14px;padding:6px 11px}
+.bubble.transient{opacity:.78;font-style:normal}
+.bubble .repeatBadge{display:inline-block;margin-left:6px;padding:0 6px;border-radius:999px;font-size:10.5px;background:#ffffff17;color:var(--dcc-text)}
 .note{color:var(--quiet);font-size:12px}
 .warn,#conflict{color:var(--dcc-warning)}
 .good{color:var(--dcc-success)}
@@ -122,6 +124,7 @@ header strong{padding-left:4px;font-size:15px}
 #menuExit{color:#fca5a5}
 #route{display:block;flex:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:11px/16px Consolas,monospace;user-select:text}
 #settings,#modelsPanel,#keys{padding:4px;display:flex;flex-direction:column;gap:10px}
+#keys{flex:1;min-height:0}
 #settings>*,#modelsPanel>*,#keys>*{flex:none}
 #keys input{width:166px;font:13px/20px Consolas,monospace}
 #keys label{justify-content:space-between}

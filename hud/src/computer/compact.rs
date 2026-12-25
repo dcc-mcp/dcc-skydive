@@ -29,37 +29,68 @@ scroll x y lines [mods] "purpose"  (e.g. -3)
 key W "purpose" | key "Ctrl+Z" "purpose"  (single key or chord)
 type "literal text or number" "purpose"
 field "exact label" "before" "new value" "purpose"  (single ordinary edit box; never secrets/code)
+zoom x1 y1 x2 y2 "purpose"  (crop & magnify a dense toolbar/Outliner/panel region 0..999 at full native resolution before clicking tiny icons)
 wait ["purpose"]  (loading only)
 reply "brief answer to a side question while continuing the active task"
 ask "specific question or blocker"
 done "short visible evidence of the complete goal in user's language"  (only when fully verified on this image)
-Optional burst: chain 2-4 deterministic routine GUI steps on ONE line separated by " ; " (e.g. R click 400 220 "focus" ; R key "Ctrl+A" "select" ; R type "10" "enter" ; R key Return "confirm"). Never mix V/B/ask/done/reply/field/nums in a burst.
+Optional working memory: append `note "progress summary"` at the end of a line (e.g. `note "2/10 spheres placed"`) to track multi-step progress.
+Optional burst: chain 2-4 deterministic routine GUI steps on ONE line separated by " ; " (e.g. R click 400 220 "focus" ; R key "Ctrl+A" "select" ; R type "10" "enter" ; R key Return "confirm"). Never mix V/B/ask/done/reply/field/nums/zoom in a burst.
 In 3D DCC viewports (Blender/Maya/Houdini), never rely on modal G/R/S + mouse move; use deterministic axis+numeric bursts (e.g. R key G "move" ; R key X "X axis" ; R type "2.5" "offset" ; R key Return "confirm") or edit Transform number fields directly."#;
 
-/// Strip a single optional markdown code fence around the model reply.
-pub(super) fn strip_fence(raw: &str) -> Result<&str> {
-    let raw = raw.trim();
-    ensure!(raw.len() <= MAX_BYTES, "视觉步骤过长，未执行");
-    let raw = raw
+/// Remove all `<think>...</think>` reasoning blocks (and any trailing unclosed
+/// `<think>` draft at end-of-stream) plus optional markdown code fences.
+pub(crate) fn strip_think_and_fence(raw: &str) -> Result<String> {
+    ensure!(raw.len() <= MAX_BYTES * 2, "视觉步骤过长，未执行");
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find("<think>") {
+        cleaned.push_str(&rest[..open]);
+        let after_open = &rest[open + "<think>".len()..];
+        match after_open.find("</think>") {
+            Some(close) => rest = &after_open[close + "</think>".len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    cleaned.push_str(rest);
+    let trimmed = cleaned.trim();
+    ensure!(trimmed.len() <= MAX_BYTES, "视觉步骤过长，未执行");
+    let unfenced = trimmed
         .strip_prefix("```json")
-        .or_else(|| raw.strip_prefix("```ril"))
-        .or_else(|| raw.strip_prefix("```"))
-        .and_then(|rest| rest.strip_suffix("```"))
-        .unwrap_or(raw)
+        .or_else(|| trimmed.strip_prefix("```ril"))
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|body| body.strip_suffix("```").unwrap_or(body))
+        .unwrap_or(trimmed)
         .trim();
-    Ok(raw)
+    Ok(unfenced.to_owned())
 }
 
-/// Extract the first completed non-empty line from a streaming reply buffer.
-/// Returns `None` until a terminating `\n` arrives so the streaming SSE client
-/// can validate and dispatch as soon as line 1 finishes without waiting for
-/// trailing commentary or run teardown.
+/// Strip a single optional markdown code fence (and any `<think>` draft) around the model reply.
+pub(super) fn strip_fence(raw: &str) -> Result<String> {
+    strip_think_and_fence(raw)
+}
+
+/// Extract the first completed non-empty action line from a streaming reply buffer,
+/// skipping `<think>...</think>` drafts cleanly. While an unclosed `<think>` tag is
+/// still streaming, returns `None` until `</think>` arrives.
 pub(crate) fn complete_first_line(buffer: &str) -> Option<&str> {
     let mut rest = buffer;
+    while let Some(open) = rest.find("<think>") {
+        let head = rest[..open].trim();
+        if !head.is_empty() && head.contains('\n') {
+            break;
+        }
+        let after_open = &rest[open + "<think>".len()..];
+        let close = after_open.find("</think>")?;
+        rest = &after_open[close + "</think>".len()..];
+    }
     loop {
         let (line, tail) = rest.split_once('\n')?;
         let trimmed = line.trim_end_matches('\r').trim();
-        if !trimmed.is_empty() && !trimmed.starts_with("```") {
+        if !trimmed.is_empty() && !trimmed.starts_with("```") && !trimmed.starts_with("<think>") {
             return Some(trimmed);
         }
         rest = tail;
@@ -122,12 +153,15 @@ fn burst_step_allowed(next: &Next) -> bool {
 
 /// Parse a single compact/JSON step OR a bounded 2-4 step single-line routine burst.
 pub(super) fn parse_plan(raw: &str) -> Result<Vec<Next>> {
-    let text = strip_fence(raw)?;
+    let owned = strip_fence(raw)?;
+    let text = owned.as_str();
     if text.starts_with('{') {
         return Ok(vec![
             serde_json::from_str(text).context("模型没有返回有效的界面步骤，已停止")?,
         ]);
     }
+    // If a reasoning model emitted commentary lines after a valid action line,
+    // accept only when single-line or take no multi-action ambiguity.
     ensure!(
         !text.is_empty() && text.len() <= MAX_BYTES,
         "模型没有返回有效的界面步骤，已停止"
@@ -166,7 +200,8 @@ pub(super) fn parse_plan(raw: &str) -> Result<Vec<Next>> {
 /// Parse either a legacy JSON `Next` payload or the compact single-line format.
 #[allow(dead_code)]
 pub(super) fn parse_next(raw: &str) -> Result<Next> {
-    let text = strip_fence(raw)?;
+    let owned = strip_fence(raw)?;
+    let text = owned.as_str();
     if text.starts_with('{') {
         return serde_json::from_str(text).context("模型没有返回有效的界面步骤，已停止");
     }
@@ -330,6 +365,21 @@ pub(super) fn parse_line(raw: &str) -> Result<Next> {
             let purpose = cur.read_purpose()?;
             (Step::ExchangePath { part }, purpose)
         }
+        "zoom" | "roi" => {
+            let [x1, y1] = cur.read_point()?;
+            let [x2, y2] = cur.read_point()?;
+            ensure!(
+                x2 > x1 && y2 > y1 && (x2 - x1) >= 40 && (y2 - y1) >= 40,
+                "局部放大区域过小或坐标顺序无效"
+            );
+            let purpose = cur.read_purpose()?;
+            (
+                Step::Zoom {
+                    rect: [x1, y1, x2, y2],
+                },
+                purpose,
+            )
+        }
         "wait" => {
             cur.skip_ws();
             let purpose = if cur.is_empty() {
@@ -363,8 +413,17 @@ pub(super) fn parse_line(raw: &str) -> Result<Next> {
         other => bail!("未知动作指令: {other}"),
     };
     cur.skip_ws();
+    let note = if cur.peek_unquoted_token() == Some("note") {
+        let _ = cur.read_token()?;
+        let n = cur.read_json_string().context("note 缺少双引号内容")?;
+        ensure!(n.chars().count() <= 160, "note 笔记过长");
+        Some(n)
+    } else {
+        None
+    };
+    cur.skip_ws();
     ensure!(cur.is_empty(), "极简步骤有多余内容，未执行");
-    Ok(Next::new(requested_app, purpose, risk, step))
+    Ok(Next::new(requested_app, purpose, risk, step).with_note(note))
 }
 
 fn check_no_control(s: &str) -> Result<()> {
@@ -733,6 +792,28 @@ mod tests {
         let done = parse_next(r#"R done "已完成两个字段编辑""#).unwrap();
         assert!(
             matches!(done.step, Step::Done { ref evidence } if evidence == "已完成两个字段编辑")
+        );
+
+        let zoomed = parse_next(
+            r#"<think>Inspecting dense Outliner icons first.</think>
+@"Blender" R zoom 780 120 990 420 "放大 Outliner 图层区" note "准备定位第二个球体""#,
+        )
+        .unwrap();
+        assert!(matches!(
+            zoomed.step,
+            Step::Zoom {
+                rect: [780, 120, 990, 420]
+            }
+        ));
+        assert_eq!(zoomed.note.as_deref(), Some("准备定位第二个球体"));
+        assert_eq!(
+            complete_first_line("<think>\nplanning...\n"),
+            None,
+            "must wait while <think> block is unclosed"
+        );
+        assert_eq!(
+            complete_first_line("<think>\nplanning...\n</think>\nR click 100 200 \"点击\"\n"),
+            Some("R click 100 200 \"点击\""),
         );
 
         let ask = parse_next(r#"V ask "目标窗口不对，请确认""#).unwrap();

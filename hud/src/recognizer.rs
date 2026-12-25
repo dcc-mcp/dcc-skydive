@@ -39,8 +39,8 @@ impl Recognizer {
         };
         let mut cfg = OnlineRecognizerConfig {
             enable_endpoint: true,
-            rule1_min_trailing_silence: 2.4,
-            rule2_min_trailing_silence: 0.65,
+            rule1_min_trailing_silence: 2.8,
+            rule2_min_trailing_silence: 1.05,
             rule3_min_utterance_length: 32.0,
             decoding_method: Some("greedy_search".into()),
             ..Default::default()

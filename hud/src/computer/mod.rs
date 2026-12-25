@@ -300,15 +300,12 @@ impl Updates {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
-    let raw = raw.trim();
-    ensure!(raw.len() <= 16384, "视觉步骤过长，未执行");
-    let raw = raw
-        .strip_prefix("```json")
-        .or_else(|| raw.strip_prefix("```"))
-        .and_then(|r| r.strip_suffix("```"))
-        .unwrap_or(raw)
-        .trim();
-    serde_json::from_str(raw).context("模型没有返回有效的界面步骤，已停止")
+    let cleaned = compact::strip_think_and_fence(raw)?;
+    let slice = match (cleaned.find('{'), cleaned.rfind('}')) {
+        (Some(s), Some(e)) if e >= s => &cleaned[s..=e],
+        _ => cleaned.as_str(),
+    };
+    serde_json::from_str(slice).context("模型没有返回有效的界面步骤，已停止")
 }
 fn running(mode: &watch::Receiver<Mode>) -> Result<()> {
     ensure!(
@@ -367,6 +364,7 @@ fn hud_step_meta(step: &Step) -> HudStepMeta {
         Step::SetField(_) => ("填写字段", None, None, None, None),
         Step::NumericFields(_) => ("数值参数", None, None, None, None),
         Step::ExchangePath { .. } => ("路径", None, None, None, None),
+        Step::Zoom { .. } => ("局部放大", None, None, None, None),
         _ => ("步骤", None, None, None, None),
     }
 }
@@ -446,6 +444,7 @@ fn cursor_moved_by_user(anchor: Option<(i32, i32)>) -> bool {
         >= HUMAN_CURSOR_TAKEOVER_PX * HUMAN_CURSOR_TAKEOVER_PX
 }
 
+#[cfg(test)]
 const KNOWN_FAST_APPS: &[(&str, &str)] = &[
     ("blender", "blender"),
     ("布兰德", "blender"),
@@ -478,6 +477,7 @@ const KNOWN_FAST_APPS: &[(&str, &str)] = &[
     ("画图", "mspaint"),
 ];
 
+#[cfg(test)]
 fn match_known_app_prefix(rest: &str) -> Option<&'static str> {
     let lower = rest.trim_start().to_lowercase();
     for &(alias, canonical) in KNOWN_FAST_APPS {
@@ -496,6 +496,7 @@ fn match_known_app_prefix(rest: &str) -> Option<&'static str> {
     None
 }
 
+#[cfg(test)]
 fn looks_like_pure_question(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.ends_with(['?', '？']) {
@@ -520,6 +521,7 @@ fn looks_like_pure_question(text: &str) -> bool {
 /// Deterministic `< 5 ms` local app router that bypasses the extra `ROUTE` LLM
 /// round-trip whenever the user explicitly names a known app to open/control or
 /// directs an unambiguous action at the current foreground window.
+#[cfg(test)]
 fn fast_route_local(
     goal: &str,
     windows: &[Target],
@@ -652,6 +654,12 @@ struct Turn<'a> {
     goal: String,
     exchange: Option<exchange::Stage>,
 }
+enum SelectRoute {
+    Target(Target, Option<u32>),
+    Reply(String),
+    Ignored,
+}
+
 impl Turn<'_> {
     async fn think(&mut self, prompt: &str, frame: Option<&str>) -> Result<String> {
         running(self.mode)?;
@@ -684,7 +692,7 @@ impl Turn<'_> {
         )
         .await
     }
-    async fn select(&mut self, input: Goal, routing: Routing) -> Result<(Target, Option<u32>)> {
+    async fn select(&mut self, input: Goal, routing: Routing) -> Result<SelectRoute> {
         let mut windows_prefetched: Option<Vec<Target>> = None;
         let mut dest = match input {
             // On an explicitly scoped window, audio and first observation
@@ -715,15 +723,20 @@ impl Turn<'_> {
             Goal::VisualCall { text, route } => {
                 let dest: Destination = parse(&route)?;
                 ensure!(
-                    !dest.goal.trim().is_empty() || !dest.ask.trim().is_empty(),
+                    !dest.goal.trim().is_empty() || !dest.ask.is_empty(),
                     "实时决定缺少请求，未操作窗口"
                 );
-                self.goal = text;
+                // Preserve the LLM's ASR-corrected goal whenever provided.
+                self.goal = if dest.goal.trim().is_empty() {
+                    text
+                } else {
+                    dest.goal.clone()
+                };
                 dest
             }
             Goal::Text(text) | Goal::Live(text) => {
-                self.goal = text;
                 if routing.only.is_some() {
+                    self.goal = text;
                     Destination {
                         controls: Vec::new(),
                         edit: None,
@@ -733,32 +746,58 @@ impl Turn<'_> {
                         ask: String::new(),
                     }
                 } else {
+                    // True LLM-native Full-Duplex Semantic Turn Router grounded in
+                    // live open desktop windows: fixes ASR homophones ("打开本" -> Blender),
+                    // routes web intents ("访问 GitHub") to open browsers instead of
+                    // staying trapped on Blender, and silently filters incomplete
+                    // speech fragments / bystander side-talk ("所以我", "好我知道了").
                     let existing = cua::matching_windows(None).await.unwrap_or_default();
-                    let fg = existing
-                        .iter()
-                        .find(|w| w.is_foreground)
-                        .map(|t| (t.pid, t.window_id))
-                        .or(routing.known);
-                    if let Some(fast) = fast_route_local(&self.goal, &existing, fg) {
-                        timing::mark("fast_route_local_hit");
-                        crate::diag::record(
-                            "computer.fast_route",
-                            json!({"app": fast.app, "launch": fast.launch}),
-                        );
-                        windows_prefetched = Some(existing);
-                        fast
-                    } else {
-                        let prompt = format!(
-                            "{ROUTE}\nUser request: {}",
-                            serde_json::to_string(&self.goal)?
-                        );
-                        parse(&self.think(&prompt, None).await?)?
+                    let classified = crate::duplex::classify_turn(
+                        self.agent, &text, &existing, None, self.mode, self.emit,
+                    )
+                    .await?;
+                    match classified.kind {
+                        crate::duplex::DuplexKind::Ignore => return Ok(SelectRoute::Ignored),
+                        crate::duplex::DuplexKind::Stop => bail!("已按你的口令停止"),
+                        crate::duplex::DuplexKind::Reply => {
+                            let msg = if classified.reply.is_empty() {
+                                classified.goal
+                            } else {
+                                classified.reply
+                            };
+                            return Ok(SelectRoute::Reply(if msg.is_empty() {
+                                "我在，需要操作哪个窗口直接告诉我。".into()
+                            } else {
+                                msg
+                            }));
+                        }
+                        crate::duplex::DuplexKind::Undo => {
+                            bail!("请直接说“撤回”或点击底部「↶ 撤回」回退上一步")
+                        }
+                        crate::duplex::DuplexKind::Execute
+                        | crate::duplex::DuplexKind::Amend
+                        | crate::duplex::DuplexKind::SwitchTask => {
+                            self.goal = if classified.goal.is_empty() {
+                                text
+                            } else {
+                                classified.goal.clone()
+                            };
+                            windows_prefetched = Some(existing);
+                            Destination {
+                                controls: Vec::new(),
+                                edit: None,
+                                app: classified.app,
+                                launch: classified.launch,
+                                goal: self.goal.clone(),
+                                ask: String::new(),
+                            }
+                        }
                     }
                 }
             }
         };
         if !dest.ask.is_empty() {
-            bail!("{}", dest.ask)
+            return Ok(SelectRoute::Reply(dest.ask));
         }
         ensure!(
             !self.goal.trim().is_empty() && self.goal.len() <= 4096,
@@ -787,14 +826,14 @@ impl Turn<'_> {
                     "请求超出了指定应用"
                 )
             }
-            return Ok((w, None));
+            return Ok(SelectRoute::Target(w, None));
         }
         dest.app = dest.app.trim().to_owned();
         if !dest.app.is_empty() {
             decision::allowed_application(&dest.app)?;
         }
         match decision::choose(&windows, &dest.app, current) {
-            Ok(w) => return Ok((w.clone(), None)),
+            Ok(w) => return Ok(SelectRoute::Target(w.clone(), None)),
             Err(err) if dest.app.is_empty() || !dest.launch || routing.from_file => {
                 return Err(err);
             }
@@ -815,7 +854,10 @@ impl Turn<'_> {
         status(self.emit, "正在打开应用，后续任务已保留");
         let pid = cua::launch_for_task(&app).await?;
         timing::mark("launched");
-        Ok((self.wait_window(pid, None).await?, Some(pid)))
+        Ok(SelectRoute::Target(
+            self.wait_window(pid, None).await?,
+            Some(pid),
+        ))
     }
     async fn wait_window(&mut self, pid: u32, previous: Option<u64>) -> Result<Target> {
         let started = Instant::now();
@@ -873,6 +915,7 @@ impl Turn<'_> {
         let mut previous: Option<Frame> = None;
         let mut after_input: Option<Frame> = None;
         let mut cached_jpeg: Option<(frame::JpegProfile, String)> = None;
+        let mut active_roi: Option<frame::RoiCrop> = None;
         let mut changed = false;
         let mut unchanged = 0;
         let mut consecutive_replies = 0u8;
@@ -975,7 +1018,9 @@ impl Turn<'_> {
                 cached_jpeg = None;
             }
             let profile = frame::JpegProfile::current();
-            let jpeg_task = if reuse_cached_jpeg
+            let jpeg_task = if let Some(roi) = active_roi {
+                Some(frame.spawn_roi_jpeg(roi, profile))
+            } else if reuse_cached_jpeg
                 && cached_jpeg
                     .as_ref()
                     .is_some_and(|(cached_profile, _)| *cached_profile == profile)
@@ -994,6 +1039,12 @@ impl Turn<'_> {
                 serde_json::to_string(&self.goal)?,
                 serde_json::to_string(history.as_slice())?
             );
+            if let Some(roi) = active_roi {
+                let [x1, y1, x2, y2] = roi.norm;
+                prompt.push_str(&format!(
+                    "\nACTIVE_ZOOM_ROI: [{x1},{y1}..{x2},{y2}]. The attached image is a 1:1 native-resolution zoomed crop of that region; output 0..999 coordinates relative to this zoomed image (the host maps them back to full-window pixels automatically), or use `R zoom 0 0 999 999 \"返回全景\"` to zoom out."
+                ));
+            }
             if *actions == 0 {
                 prompt.push_str("\nPrefix this line with @\"literal app name\" (or @\"\" if unspecified) from the user's goal. If it differs from this window, ask instead of acting.");
                 if self.opening_wave.is_some() {
@@ -1025,7 +1076,9 @@ impl Turn<'_> {
             let jpeg = match jpeg_task {
                 Some(handle) => {
                     let encoded = handle.await??;
-                    cached_jpeg = Some((profile, encoded.clone()));
+                    if active_roi.is_none() {
+                        cached_jpeg = Some((profile, encoded.clone()));
+                    }
                     encoded
                 }
                 None => cached_jpeg.as_ref().expect("checked cache hit").1.clone(),
@@ -1033,12 +1086,21 @@ impl Turn<'_> {
             timing::mark("frame_ready");
             let reply = self.think_step(&prompt, Some(&jpeg)).await?;
             let mut plan = compact::parse_plan(&reply)?;
+            if let Some(roi) = active_roi {
+                for item in &mut plan {
+                    roi.unmap_step(&mut item.step);
+                }
+            }
             let burst_tail = if plan.len() > 1 {
                 plan.split_off(1)
             } else {
                 Vec::new()
             };
             let next = plan.into_iter().next().context("模型未返回有效步骤")?;
+            let turn_note = next
+                .note
+                .clone()
+                .or_else(|| burst_tail.iter().rev().find_map(|s| s.note.clone()));
             running(self.mode)?;
             if self.updates.merge(&mut self.goal) {
                 history.push(
@@ -1112,6 +1174,29 @@ impl Turn<'_> {
                 ensure!(changed, "未能从目标窗口回读变化，需核对实际结果");
                 return Ok((format!("画面复核 · {evidence}"), true));
             }
+            if let Step::Zoom { rect } = next.step {
+                let roi = frame::RoiCrop { norm: rect };
+                if roi.is_full_window() {
+                    active_roi = None;
+                    history.push(format!("Step {i}: Returned to full window view."));
+                } else {
+                    active_roi = Some(roi);
+                    crate::diag::record("computer.roi_zoom", json!({"rect": rect}));
+                    status(self.emit, &format!("局部高清放大 · {}", next.purpose));
+                    history.push(format!(
+                        "Step {i}: Zoomed into ROI [{},{}..{},{}] ({}).",
+                        rect[0], rect[1], rect[2], rect[3], next.purpose
+                    ));
+                }
+                if let Some(ref memo) = turn_note {
+                    history.push(format!("[Working memory: {memo}]"));
+                }
+                // Reuse the exact same in-memory frame without triggering an unchanged penalty!
+                prev_was_reply = true;
+                after_input = Some(frame);
+                continue;
+            }
+            active_roi = None;
             if matches!(next.step, Step::Wait) {
                 sleep(Duration::from_millis(550)).await;
                 continue;
@@ -1355,7 +1440,16 @@ impl Turn<'_> {
                 } else {
                     compact::summarize_action(&action)
                 };
-                history.push(format!("Step {i}: {}. {}", step_item.purpose, recorded));
+                if let Some(ref memo) = turn_note
+                    && sub_idx + 1 == burst_len
+                {
+                    history.push(format!(
+                        "Step {i}: {}. {} [Note: {memo}]",
+                        step_item.purpose, recorded
+                    ));
+                } else {
+                    history.push(format!("Step {i}: {}. {}", step_item.purpose, recorded));
+                }
                 if sub_idx + 1 < burst_len {
                     if let Some(next_frame) = post {
                         if fresh.changed(&next_frame) {
@@ -1377,7 +1471,7 @@ impl Turn<'_> {
         bail!("已达到 {limit} 步操作上限，结果待核实")
     }
 }
-pub async fn run(
+pub async fn run_decision(
     goal: Goal,
     routing: Routing,
     agent: &Conversation,
@@ -1385,7 +1479,7 @@ pub async fn run(
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
     mut preview: Option<Preview>,
-) -> Result<Outcome> {
+) -> Result<decision::Decision> {
     ensure!(!crate::host::local_only(), "仅限本机，不发送窗口画面");
     let mut turn = Turn {
         agent,
@@ -1398,8 +1492,12 @@ pub async fn run(
         goal: String::new(),
         exchange: None,
     };
-    status(emit, "正在确定应用和完整目标");
-    let (mut target, mut started) = turn.select(goal, routing).await?;
+    status(emit, "正在理解意图与目标窗口");
+    let (mut target, mut started) = match turn.select(goal, routing).await? {
+        SelectRoute::Ignored => return Ok(decision::Decision::Ignored),
+        SelectRoute::Reply(reply) => return Ok(decision::Decision::Reply(reply)),
+        SelectRoute::Target(t, s) => (t, s),
+    };
     let mut actions = 0;
     loop {
         running(turn.mode)?;
@@ -1440,12 +1538,12 @@ pub async fn run(
             }
         }
         let (message, observed) = result?;
-        return Ok(Outcome {
+        return Ok(decision::Decision::Computer(Outcome {
             target,
             message,
             observed,
             actions,
-        });
+        }));
     }
 }
 
