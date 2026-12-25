@@ -1,5 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
 mod actions;
 mod audio_io;
 mod computer;
@@ -64,6 +66,17 @@ use {tao::platform::unix::WindowExtUnix, wry::WebViewBuilderExtUnix};
 
 type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 const TOKENS: &str = include_str!("../assets/tokens.css");
+
+/// Catalog for the active locale plus the shared page helper, injected into
+/// every HUD page before any other script runs.
+fn i18n_script() -> String {
+    // Keep catalog text from closing the surrounding script element.
+    let catalog = i18n::catalog_json().replace("</", "<\\/");
+    format!(
+        "window.__I18N__={catalog};\n{}",
+        include_str!("../assets/i18n.js")
+    )
+}
 const WIDTH: f64 = 396.;
 const OPEN: f64 = 592.;
 #[derive(Deserialize)]
@@ -2345,7 +2358,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     let guide = guide.with_skip_taskbar(true);
     let guide = guide
-        .with_title("DCC Buddy · 指引")
+        .with_title(tr!("common.window.guide"))
         .with_decorations(false)
         .with_visible(false)
         .with_transparent(true)
@@ -2354,6 +2367,10 @@ fn main() -> Result<()> {
         .build(&event_loop)?;
     platform::configure_overlay(&guide);
     let ipc = proxy.clone();
+    i18n::set_locale(i18n::detect(
+        preferences::Preferences::stored_language().as_deref(),
+    ));
+    let i18n_script = i18n_script();
     let html = include_str!("../assets/hud.html")
         .replace("__BUDDY__", include_str!("../assets/buddy.js"))
         .replace("__STYLES__", include_str!("../assets/island.css"))
@@ -2366,7 +2383,8 @@ fn main() -> Result<()> {
         .replace(
             "__ICON__",
             &STANDARD.encode(include_bytes!("../assets/app-64.png")),
-        );
+        )
+        .replace("__I18N__", &i18n_script);
     let mut web_context = WebContext::new(webview_data_dir());
     let hud = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_html(html)
@@ -2386,7 +2404,11 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     let hud = hud.build_gtk(panel.default_vbox().context("缺少 GTK 窗口容器")?)?;
     let overlay = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_html(include_str!("../assets/overlay.html").replace("__TOKENS__", TOKENS))
+        .with_html(
+            include_str!("../assets/overlay.html")
+                .replace("__TOKENS__", TOKENS)
+                .replace("__I18N__", &i18n_script),
+        )
         .with_transparent(true)
         .with_devtools(false);
     #[cfg(not(target_os = "linux"))]

@@ -35,6 +35,8 @@ pub struct Preferences {
     pub call_control: bool,
     pub share_text: bool,
     pub sounds: bool,
+    /// UI language: "auto" follows the OS, otherwise a supported locale tag.
+    pub language: String,
     pub choice: Choice,
 }
 impl Default for Preferences {
@@ -47,6 +49,7 @@ impl Default for Preferences {
             call_control: false,
             share_text: false,
             sounds: true,
+            language: "auto".into(),
             choice: Choice::initial(),
         }
     }
@@ -54,6 +57,12 @@ impl Default for Preferences {
 impl Preferences {
     fn path() -> Result<PathBuf> {
         Ok(crate::hotkeys::settings_dir()?.join("voice.json"))
+    }
+    /// Read only the saved UI language, before the full preferences load.
+    pub fn stored_language() -> Option<String> {
+        let raw = fs::read(Self::path().ok()?).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        value["language"].as_str().map(str::to_owned)
     }
     pub fn load(desktop: Option<&crate::host::Desktop>, locked: bool) -> Self {
         let choice = desktop.map(|ctx| ctx.choice.clone()).or_else(|| {
@@ -126,6 +135,11 @@ impl Preferences {
         self.computer || (self.call_control && self.speech == Speech::Codex && self.direct)
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.language == "auto" || crate::i18n::SUPPORTED.contains(&self.language.as_str()),
+            "unsupported language {}",
+            self.language
+        );
         ensure!(!self.computer || self.direct, "电脑操作需要开启直接执行");
         ensure!(
             !self.call_control || (self.direct && self.speech == Speech::Codex && !self.computer),

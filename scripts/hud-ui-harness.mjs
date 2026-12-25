@@ -37,6 +37,7 @@ function parseArgs(argv) {
     steps: 45,
     seed: 20261225,
     failOnError: false,
+    locale: 'zh-CN',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -46,6 +47,7 @@ function parseArgs(argv) {
     else if (a === '--steps' && argv[i + 1]) opts.steps = Math.max(5, Number(argv[++i]) || 45);
     else if (a === '--seed' && argv[i + 1]) opts.seed = Number(argv[++i]) >>> 0;
     else if (a === '--fail-on-error') opts.failOnError = true;
+    else if (a === '--locale' && argv[i + 1]) opts.locale = argv[++i];
   }
   return opts;
 }
@@ -79,7 +81,25 @@ function findBrowserExe() {
   throw new Error('No Chrome/Chromium/Edge executable found for headless CDP HUD harness');
 }
 
-function buildHudHarnessHtml() {
+/** Same catalog + page helper the host injects (`i18n_script` in main.rs). */
+function buildI18nScript(locale) {
+  const dir = path.join(REPO_ROOT, 'hud', 'locales');
+  const read = (lang) =>
+    fs.existsSync(path.join(dir, lang))
+      ? Object.assign(
+          {},
+          ...fs
+            .readdirSync(path.join(dir, lang))
+            .filter((f) => f.endsWith('.json'))
+            .map((f) => JSON.parse(fs.readFileSync(path.join(dir, lang, f), 'utf8'))),
+        )
+      : {};
+  const messages = { ...read('en'), ...(locale === 'en' ? {} : read(locale)) };
+  const helper = fs.readFileSync(path.join(REPO_ROOT, 'hud', 'assets', 'i18n.js'), 'utf8');
+  return `window.__I18N__=${JSON.stringify({ locale, messages }).replace(/<\//g, '<\\/')};\n${helper}`;
+}
+
+function buildHudHarnessHtml(locale = 'zh-CN') {
   const assets = path.join(REPO_ROOT, 'hud', 'assets');
   const rawHtml = fs.readFileSync(path.join(assets, 'hud.html'), 'utf8');
   const tokens = fs.readFileSync(path.join(assets, 'tokens.css'), 'utf8');
@@ -220,7 +240,8 @@ window.ipc = {
     .replace('__SELECTOR__', () => fixtureHostJs + '\n' + selector)
     .replace('__BUDDY__', () => buddy)
     .replace(/__CAT__/g, () => catB64)
-    .replace(/__ICON__/g, () => iconB64);
+    .replace(/__ICON__/g, () => iconB64)
+    .replace('__I18N__', () => buildI18nScript(locale));
 }
 
 class CdpSession {
@@ -421,7 +442,7 @@ async function main() {
     if (!target?.webSocketDebuggerUrl) throw new Error(`No page target at ${opts.cdp}`);
     pageWsUrl = target.webSocketDebuggerUrl;
   } else {
-    const html = buildHudHarnessHtml();
+    const html = buildHudHarnessHtml(opts.locale);
     server = http.createServer((_, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(html);
