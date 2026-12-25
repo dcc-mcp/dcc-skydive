@@ -26,7 +26,7 @@ where
     tokio::pin!(dial, ending);
     let stopped = || {
         stop.send_replace(Mode::Stop);
-        Err(anyhow!("拨号已取消"))
+        Err(anyhow!("{}", tr!("voice.call.cancelled")))
     };
     let answer = tokio::select! {
         biased;
@@ -45,7 +45,7 @@ where
     let ready = tokio::select! {
         biased;
         _ = &mut ending => stopped(),
-        result = planner => result.unwrap_or_else(|_| Err(anyhow!("规划初始化已中断"))),
+        result = planner => result.unwrap_or_else(|_| Err(anyhow!("{}", tr!("voice.call.planner_interrupted")))),
     };
     Ok((answer, ready))
 }

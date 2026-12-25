@@ -212,13 +212,15 @@ impl Peer {
             ensure!(
                 (url.starts_with("turn:") || url.starts_with("turns:"))
                     && !url.contains(['@', ' ', '\n', '\r']),
-                "TURN 地址不正确"
+                "{}",
+                tr!("voice.rtc.turn_url_invalid")
             );
             config = config.with_ice_servers(vec![RTCIceServer {
                 urls: vec![url],
-                username: std::env::var("DCC_BUDDY_TURN_USER").context("未配置 TURN 用户")?,
+                username: std::env::var("DCC_BUDDY_TURN_USER")
+                    .context(tr!("voice.rtc.turn_user_missing"))?,
                 credential: std::env::var("DCC_BUDDY_TURN_CREDENTIAL")
-                    .context("未配置 TURN 凭据")?,
+                    .context(tr!("voice.rtc.turn_credential_missing"))?,
             }]);
         }
         let conf = config.build();
@@ -356,14 +358,22 @@ impl Peer {
                     "replies": replies,
                 }),
             );
-            return Err(IceUnreachable(format!(
-                "RTC 未接通 · 远端 {} 条 UDP / {} 条 TCP 候选，{pairs} 条路径获选，{sent} 次检查 {replies} 次应答",
-                remote.udp, remote.tcp
+            return Err(IceUnreachable(tr!(
+                "voice.rtc.ice_unreachable",
+                udp = remote.udp,
+                tcp = remote.tcp,
+                pairs = pairs,
+                sent = sent,
+                replies = replies
             ))
             .into());
         }
         let connected = result??;
-        ensure!(*connected == State::Connected, "WebRTC 连接失败");
+        ensure!(
+            *connected == State::Connected,
+            "{}",
+            tr!("voice.rtc.connect_failed")
+        );
         Ok(())
     }
     pub fn disconnected(&self) -> bool {
