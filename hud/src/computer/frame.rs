@@ -143,7 +143,8 @@ impl Frame {
         crate::timing::mark("post_frame_received");
         if !previous.changed(&image) {
             // Some applications paint only after returning from the input.
-            // Re-observe once without ever replaying the command.
+            // Give the target one frame to repaint before re-observing once.
+            tokio::time::sleep(Duration::from_millis(25)).await;
             return Self::read(lease).await;
         }
         Ok(image)

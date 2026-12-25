@@ -38,9 +38,12 @@ struct BoundSession {
     account: String,
     client: Client,
     computer_profile: bool,
+    verified_at: Instant,
+    dirty: bool,
 }
 
 const CHIME_BLANK_FRAMES: usize = 24;
+const HANDSHAKE_TTL: Duration = Duration::from_secs(60);
 
 fn explicit_cuemesh_env() -> bool {
     [
@@ -221,8 +224,11 @@ impl Conversation {
         let clone = self.clone();
         tokio::spawn(async move {
             let silent: Emit = Arc::new(|_| {});
-            let _ = clone.attach(None, &silent).await;
-            let _ = clone.attach_router(&silent).await;
+            let _ = tokio::join!(
+                clone.attach(None, &silent),
+                clone.attach_router(&silent),
+                clone.attach_visual(&silent),
+            );
         });
     }
 
@@ -231,10 +237,43 @@ impl Conversation {
         *self.router_session.lock().await = None;
     }
 
-    /// Forget the visual Computer Use session so the next task starts with a
-    /// small, clean context without accumulated previous-app step history.
-    pub async fn drop_visual_session(&self) {
-        *self.visual_session.lock().await = None;
+    /// Reuse a clean pre-warmed visual session without cold-start latency; only
+    /// drop it when a previous visual task already consumed it.
+    pub async fn prepare_fresh_visual_session(&self) {
+        let mut slot = self.visual_session.lock().await;
+        match slot.as_mut() {
+            Some(active) if !active.dirty => active.dirty = true,
+            _ => *slot = None,
+        }
+    }
+
+    /// Replace a consumed visual session in the background so the next task
+    /// begins on an already-warm, clean context.
+    pub fn recycle_visual_session_in_background(&self) {
+        if crate::host::local_only()
+            || crate::helium::selected(&self.choice)
+            || !self.computer
+            || self.host.desktop.is_some()
+            || std::env::var_os("DCC_BUDDY_SESSION").is_some()
+        {
+            return;
+        }
+        let clone = self.clone();
+        tokio::spawn(async move {
+            let should_recycle = {
+                let mut slot = clone.visual_session.lock().await;
+                if slot.as_ref().is_some_and(|s| s.dirty) {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_recycle {
+                let silent: Emit = Arc::new(|_| {});
+                let _ = clone.attach_visual(&silent).await;
+            }
+        });
     }
 
     /// Dedicated CueMesh session for visual Computer Use steps so image turns
@@ -253,6 +292,12 @@ impl Conversation {
         let reusable = slot
             .as_ref()
             .is_some_and(|active| !want_computer || active.computer_profile);
+        if reusable
+            && let Some(active) = slot.as_ref()
+            && active.verified_at.elapsed() < HANDSHAKE_TTL
+        {
+            return Ok((active.client.clone(), active.id.clone()));
+        }
         let client = if reusable {
             slot.as_ref()
                 .expect("reusable visual session")
@@ -268,12 +313,13 @@ impl Conversation {
             "{}:{}",
             identity.account.account_id, identity.account.subject_id
         );
-        if let Some(active) = slot.as_ref().filter(|_| reusable) {
+        if let Some(active) = slot.as_mut().filter(|_| reusable) {
             ensure!(
                 active.account == account,
                 "{}",
                 tr!("voice.call.account_changed")
             );
+            active.verified_at = Instant::now();
             return Ok((client, active.id.clone()));
         }
         let agent = self.choice.agent.clone();
@@ -290,6 +336,8 @@ impl Conversation {
             account,
             client: client.clone(),
             computer_profile: want_computer,
+            verified_at: Instant::now(),
+            dirty: false,
         });
         Ok((client, session.id))
     }
@@ -302,6 +350,11 @@ impl Conversation {
             return Ok((client, id));
         }
         let mut slot = self.router_session.lock().await;
+        if let Some(active) = slot.as_ref()
+            && active.verified_at.elapsed() < HANDSHAKE_TTL
+        {
+            return Ok((active.client.clone(), active.id.clone()));
+        }
         let client = match slot.as_ref() {
             Some(active) => active.client.clone(),
             None => {
@@ -315,12 +368,13 @@ impl Conversation {
             "{}:{}",
             identity.account.account_id, identity.account.subject_id
         );
-        if let Some(active) = slot.as_ref() {
+        if let Some(active) = slot.as_mut() {
             ensure!(
                 active.account == account,
                 "{}",
                 tr!("voice.call.account_changed")
             );
+            active.verified_at = Instant::now();
             return Ok((client, active.id.clone()));
         }
         let agent = self.choice.agent.clone();
@@ -337,6 +391,8 @@ impl Conversation {
             account,
             client: client.clone(),
             computer_profile: self.computer,
+            verified_at: Instant::now(),
+            dirty: false,
         });
         Ok((client, session.id))
     }
@@ -410,6 +466,8 @@ impl Conversation {
                 account,
                 client: client.clone(),
                 computer_profile: want_computer,
+                verified_at: Instant::now(),
+                dirty: false,
             });
             session.id
         };
@@ -1183,7 +1241,10 @@ mod tests {
             r#"{"ready":true,"execute":true}"#
         ));
         assert!(!crate::computer::acknowledged("Done"));
-        assert!(crate::computer::accepts_update(r#"{"goal":"用蓝色"}"#, None));
+        assert!(crate::computer::accepts_update(
+            r#"{"goal":"用蓝色"}"#,
+            None
+        ));
         assert!(!crate::computer::accepts_update(
             r#"{"goal":"用蓝色","launch":true}"#,
             None

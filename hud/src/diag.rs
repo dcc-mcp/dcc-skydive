@@ -69,6 +69,10 @@ fn now_ms() -> u64 {
 /// Append one compact JSONL diagnostic entry. Never blocks on network or UI,
 /// and never fails the caller if disk I/O is unavailable.
 pub fn record(event: &str, data: Value) {
+    #[cfg(test)]
+    if std::env::var_os("DCC_BUDDY_DIAG_PATH").is_none() {
+        return;
+    }
     let lock = SINK.get_or_init(|| Mutex::new(log_path().and_then(|p| open_sink(&p))));
     let Ok(mut guard) = lock.lock() else {
         return;

@@ -1417,45 +1417,119 @@ impl Turn<'_> {
             }
             Err(_) => {}
         }
-        // A second process must never be used to resolve an ambiguous match.
+        // When multiple windows of the exact requested app are already open
+        // (e.g. two Chrome windows), prefer the foreground one or largest one
+        // instead of failing or launching a redundant copy.
         let name = decision::process(&dest.app);
-        ensure!(
-            !windows
+        let exact_open: Vec<&Target> = windows
+            .iter()
+            .filter(|w| decision::process(&w.app_name) == name)
+            .collect();
+        if !exact_open.is_empty() {
+            let chosen = exact_open
                 .iter()
-                .any(|w| decision::process(&w.app_name) == name
-                    || crate::intent::normalize(&w.title).contains(&name)),
-            "{}",
-            tr!("computer.app_multiple_targets")
-        );
+                .copied()
+                .find(|w| w.is_foreground)
+                .unwrap_or_else(|| {
+                    exact_open
+                        .iter()
+                        .copied()
+                        .max_by_key(|w| {
+                            w.bounds
+                                .as_ref()
+                                .map(|b| u64::from(b.width) * u64::from(b.height))
+                                .unwrap_or(0)
+                        })
+                        .expect("non-empty")
+                });
+            return Ok(SelectRoute::Target(chosen.clone(), None));
+        }
         let app = decision::installed(&dest.app).await?;
         running(self.mode)?;
         status(self.emit, &tr!("computer.app_opening"));
+        let pre_existing: std::collections::HashSet<u64> =
+            windows.iter().map(|w| w.window_id).collect();
+        let expected_proc = cua::expected_launch_proc(&app).unwrap_or(name);
         let pid = cua::launch_for_task(&app).await?;
         timing::mark("launched");
         Ok(SelectRoute::Target(
-            self.wait_window(pid, None).await?,
+            self.wait_window(pid, Some(&expected_proc), Some(&pre_existing), None)
+                .await?,
             Some(pid),
         ))
     }
-    async fn wait_window(&mut self, pid: u32, previous: Option<u64>) -> Result<Target> {
+    async fn wait_window(
+        &mut self,
+        pid: u32,
+        expected_proc: Option<&str>,
+        pre_existing: Option<&std::collections::HashSet<u64>>,
+        previous: Option<u64>,
+    ) -> Result<Target> {
         let started = Instant::now();
         let mut last = None;
         while started.elapsed() < Duration::from_secs(100) {
             running(self.mode)?;
-            let items = cua::for_process(pid).await?;
+            let items = cua::for_process(pid).await.unwrap_or_default();
             let mut candidates = items.iter().filter(|w| Some(w.window_id) != previous);
             let first = candidates.next();
             if candidates.next().is_none()
                 && let Some(w) = first
             {
-                if last == Some(w.window_id) {
+                if last == Some(w.window_id) || started.elapsed() >= Duration::from_millis(600) {
                     return Ok(w.clone());
                 }
-                last = Some(w.window_id)
+                last = Some(w.window_id);
             } else {
-                last = None
+                last = None;
+                if let Some(proc_name) = expected_proc
+                    && (!crate::platform::process_alive(pid)
+                        || started.elapsed() >= Duration::from_millis(1200))
+                    && let Ok(all) = cua::windows().await
+                {
+                    let matches: Vec<&Target> = all
+                        .iter()
+                        .filter(|w| {
+                            decision::process(&w.app_name) == proc_name
+                                && Some(w.window_id) != previous
+                        })
+                        .collect();
+                    let newly_opened = matches
+                        .iter()
+                        .copied()
+                        .find(|w| pre_existing.is_none_or(|s| !s.contains(&w.window_id)));
+                    if let Some(w) = newly_opened {
+                        return Ok(w.clone());
+                    }
+                    if !crate::platform::process_alive(pid) && !matches.is_empty() {
+                        let chosen = matches
+                            .iter()
+                            .copied()
+                            .find(|w| w.is_foreground)
+                            .unwrap_or_else(|| {
+                                matches
+                                    .iter()
+                                    .copied()
+                                    .max_by_key(|w| {
+                                        w.bounds
+                                            .as_ref()
+                                            .map(|b| u64::from(b.width) * u64::from(b.height))
+                                            .unwrap_or(0)
+                                    })
+                                    .expect("non-empty")
+                            });
+                        return Ok(chosen.clone());
+                    }
+                }
             }
-            tokio::select! {_=self.mode.changed()=>bail!("{}", tr!("computer.app_wait_stopped")),_=sleep(Duration::from_millis(430))=>{}}
+            let elapsed = started.elapsed();
+            let poll_ms = if elapsed < Duration::from_secs(3) {
+                140
+            } else if elapsed < Duration::from_secs(10) {
+                240
+            } else {
+                400
+            };
+            tokio::select! {_=self.mode.changed()=>bail!("{}", tr!("computer.app_wait_stopped")),_=sleep(Duration::from_millis(poll_ms))=>{}}
         }
         bail!("{}", tr!("computer.app_wait_failed"))
     }
@@ -2196,74 +2270,82 @@ pub async fn run_decision(
         "{}",
         tr!("computer.local_only_no_screen")
     );
-    // Start each visual task on a clean, small visual session so prior apps'
-    // step histories do not bloat context or collide with live-call turns.
-    agent.drop_visual_session().await;
-    let mut turn = Turn {
-        agent,
-        emit,
-        mode,
-        updates,
-        audio: matches!(goal, Goal::Audio { .. }),
-        opening_wave: None,
-        input_attempted: false,
-        focus_recoveries: 0,
-        goal: String::new(),
-        exchange: None,
-    };
-    status(emit, &tr!("computer.understanding"));
-    let (mut target, mut started) = match turn.select(goal, routing).await? {
-        SelectRoute::Ignored => return Ok(decision::Decision::Ignored),
-        SelectRoute::Reply(reply) => return Ok(decision::Decision::Reply(reply)),
-        SelectRoute::Target(t, s) => (t, s),
-    };
-    let mut actions = 0;
-    loop {
-        running(turn.mode)?;
-        decision::allowed_application(&target.app_name)?;
-        emit(
-            json!({"op":"computer_bound","binding":format!("provider=dcc-cua runtime={} pid={} hwnd={}",cua::VERSION,target.pid,target.window_id),"name":target.app_name,"pid":target.pid,"window":target.window_id,"bounds":target.bounds}),
-        );
-        let result = async {
-            let prepared = match preview.take() {
-                Some(p) => p.take(&target).await?,
-                None => None,
-            };
-            let (mut lease, warm) = match prepared {
-                Some(lease) => (lease, true),
-                None => (Lease::start(target.clone(), Scope::Computer).await?, false),
-            };
-            let outcome = turn.work(&mut lease, &mut actions, warm).await;
-            let stopped = lease.stop().await;
-            if stopped.is_err() {
-                emit(json!({"op":"warning","message":tr!("computer.lease_release_unconfirmed")}))
-            }
-            outcome
-        }
-        .await;
-        if result.is_err()
-            && actions == 0
-            && !turn.input_attempted
-            && let Some(pid) = started.take()
-        {
+    // Reuse a clean pre-warmed visual session without cold-start latency;
+    // recycle it in the background once this task completes.
+    agent.prepare_fresh_visual_session().await;
+    let outcome = async {
+        let mut turn = Turn {
+            agent,
+            emit,
+            mode,
+            updates,
+            audio: matches!(goal, Goal::Audio { .. }),
+            opening_wave: None,
+            input_attempted: false,
+            focus_recoveries: 0,
+            goal: String::new(),
+            exchange: None,
+        };
+        status(emit, &tr!("computer.understanding"));
+        let (mut target, mut started) = match turn.select(goal, routing).await? {
+            SelectRoute::Ignored => return Ok(decision::Decision::Ignored),
+            SelectRoute::Reply(reply) => return Ok(decision::Decision::Reply(reply)),
+            SelectRoute::Target(t, s) => (t, s),
+        };
+        let mut actions = 0;
+        loop {
             running(turn.mode)?;
-            if !cua::for_process(pid)
-                .await?
-                .iter()
-                .any(|w| w.window_id == target.window_id)
-            {
-                target = turn.wait_window(pid, Some(target.window_id)).await?;
-                continue;
+            decision::allowed_application(&target.app_name)?;
+            emit(
+                json!({"op":"computer_bound","binding":format!("provider=dcc-cua runtime={} pid={} hwnd={}",cua::VERSION,target.pid,target.window_id),"name":target.app_name,"pid":target.pid,"window":target.window_id,"bounds":target.bounds}),
+            );
+            let result = async {
+                let prepared = match preview.take() {
+                    Some(p) => p.take(&target).await?,
+                    None => None,
+                };
+                let (mut lease, warm) = match prepared {
+                    Some(lease) => (lease, true),
+                    None => (Lease::start(target.clone(), Scope::Computer).await?, false),
+                };
+                let outcome = turn.work(&mut lease, &mut actions, warm).await;
+                let stopped = lease.stop().await;
+                if stopped.is_err() {
+                    emit(json!({"op":"warning","message":tr!("computer.lease_release_unconfirmed")}))
+                }
+                outcome
             }
+            .await;
+            if result.is_err()
+                && actions == 0
+                && !turn.input_attempted
+                && let Some(pid) = started.take()
+            {
+                running(turn.mode)?;
+                if !cua::for_process(pid)
+                    .await?
+                    .iter()
+                    .any(|w| w.window_id == target.window_id)
+                {
+                    let proc_name = decision::process(&target.app_name);
+                    target = turn
+                        .wait_window(pid, Some(&proc_name), None, Some(target.window_id))
+                        .await?;
+                    continue;
+                }
+            }
+            let (message, observed) = result?;
+            return Ok(decision::Decision::Computer(Outcome {
+                target,
+                message,
+                observed,
+                actions,
+            }));
         }
-        let (message, observed) = result?;
-        return Ok(decision::Decision::Computer(Outcome {
-            target,
-            message,
-            observed,
-            actions,
-        }));
     }
+    .await;
+    agent.recycle_visual_session_in_background();
+    outcome
 }
 
 #[cfg(test)]

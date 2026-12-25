@@ -266,11 +266,26 @@ pub(crate) fn process(name: &str) -> String {
         "winword" | "microsoftword" => "word",
         "资源管理器" | "文件资源管理器" => "explorer", // i18n-allow
         "画图" => "mspaint",                           // i18n-allow
-        "谷歌浏览器" | "googlechrome" => "chrome",     // i18n-allow
-        "edge" | "microsoftedge" => "msedge",
-        "布兰德" | "布伦德" => "blender", // i18n-allow
-        "玛雅" => "maya",                 // i18n-allow
-        "胡迪尼" => "houdini",            // i18n-allow
+        "谷歌浏览器" | "谷歌" | "googlechrome" | "chrome" => "chrome", // i18n-allow
+        "edge" | "microsoftedge" | "微软浏览器" | "msedge" => "msedge", // i18n-allow
+        "微信" | "weixin" | "wechat" => "wechat",      // i18n-allow
+        "企业微信" | "wxwork" | "wecom" => "wxwork",   // i18n-allow
+        "飞书" | "feishu" | "lark" => "feishu",        // i18n-allow
+        "vscode" | "visualstudiocode" | "code" => "visualstudiocode",
+        "ue" | "ue4" | "ue5" | "unreal" | "unrealengine" => "unrealengine",
+        "虚幻" | "虚幻引擎" => "unrealengine", // i18n-allow
+        "ps" | "photoshop" | "adobephotoshop" => "photoshop",
+        "pr" | "premiere" | "premierepro" | "adobepremierepro" => "premiere",
+        "ae" | "aftereffects" | "adobeaftereffects" => "aftereffects",
+        "c4d" | "cinema4d" => "cinema4d",
+        "zb" | "zbrush" => "zbrush",
+        "obs" | "obsstudio" | "obs64" => "obsstudio",
+        "epic" | "epicgames" | "epicgameslauncher" => "epicgameslauncher",
+        "qq音乐" | "qqmusic" => "qqmusic",           // i18n-allow
+        "网易云音乐" | "cloudmusic" => "cloudmusic", // i18n-allow
+        "布兰德" | "布伦德" => "blender",            // i18n-allow
+        "玛雅" => "maya",                            // i18n-allow
+        "胡迪尼" => "houdini",                       // i18n-allow
         "3dmax" | "3dsmax" | "max" => "3dsmax",
         other => other,
     }
@@ -359,7 +374,7 @@ fn valid_app(name: &str) -> bool {
         && !name.starts_with('-')
         && name
             .chars()
-            .all(|c| c.is_alphanumeric() || " ._-()".contains(c))
+            .all(|c| c.is_alphanumeric() || " ._-()+".contains(c))
 }
 
 pub(crate) fn allowed_application(name: &str) -> Result<()> {
@@ -439,37 +454,186 @@ fn exact_application(item: &Value, name: &str) -> bool {
 pub(crate) async fn installed(name: &str) -> Result<Value> {
     allowed_application(name)?;
     let apps = cua::apps().await?;
-    select_installed(&apps, name)
+    if let Ok(found) = select_installed(&apps, name) {
+        return Ok(found);
+    }
+    let fresh = cua::apps_fresh().await?;
+    select_installed(&fresh, name)
 }
+
+fn is_uninstaller_or_helper(entry_name: &str, raw_path: &str, requested: &str) -> bool {
+    let req_lower = requested.to_lowercase();
+    if ["uninstall", "卸载", "license", "report"] // i18n-allow
+        .iter()
+        .any(|k| req_lower.contains(k))
+    {
+        return false;
+    }
+    let name_lower = entry_name.to_lowercase();
+    let path_lower = raw_path.to_lowercase();
+    name_lower.starts_with("卸载") // i18n-allow
+        || name_lower.contains("uninstall")
+        || name_lower.contains("bugreporter")
+        || name_lower.contains("report a problem")
+        || name_lower.contains("license transfer")
+        || path_lower.contains("uninstall")
+        || path_lower.contains("bugreporter")
+}
+
+fn entry_exe_stem(entry: &Value) -> Option<String> {
+    let raw = entry["launch_path"].as_str()?;
+    let exe = cua::extract_windows_exe(raw)?;
+    let stem = std::path::Path::new(&exe)
+        .file_stem()
+        .and_then(|s| s.to_str())?;
+    let trimmed = if stem.len() > "-launcher".len()
+        && stem[stem.len() - "-launcher".len()..].eq_ignore_ascii_case("-launcher")
+    {
+        &stem[..stem.len() - "-launcher".len()]
+    } else {
+        stem
+    };
+    Some(trimmed.to_owned())
+}
+
+fn canonical_launch_key(entry: &Value, launcher: &str) -> Option<String> {
+    let raw = entry.get(launcher)?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if launcher == "launch_path"
+        && let Some(exe) = cua::extract_windows_exe(raw)
+    {
+        return Some(exe.to_ascii_lowercase());
+    }
+    Some(raw.to_ascii_lowercase())
+}
+
+fn strip_vendor_prefix(lower: &str) -> Option<&str> {
+    for prefix in [
+        "adobe ",
+        "autodesk ",
+        "microsoft ",
+        "maxon ",
+        "foundry ",
+        "sidefx ",
+        "tencent ",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn rank_duplicate_desktop(entry: &Value, launcher: &str) -> (bool, bool) {
+    let Some(raw) = entry.get(launcher).and_then(Value::as_str) else {
+        return (false, false);
+    };
+    let extracted = cua::extract_windows_exe(raw);
+    let key = extracted.as_deref().unwrap_or(raw).to_ascii_lowercase();
+    let exists = extracted
+        .as_deref()
+        .is_some_and(|p| std::path::Path::new(p).is_file());
+    let standard = key.contains("\\program files") || key.contains("\\appdata\\local\\programs\\");
+    (exists, standard)
+}
+
 fn select_installed(apps: &[Value], name: &str) -> Result<Value> {
     let launcher = if cfg!(target_os = "macos") {
         "bundle_id"
     } else {
         "launch_path"
     };
-    let mut matched: Vec<_> = apps
+    let req_lower = name.trim().to_lowercase();
+    let proc_name = process(name);
+    let name_prefix = format!("{req_lower} ");
+    let proc_prefix = format!("{proc_name} ");
+    let candidates: Vec<&Value> = apps
         .iter()
         .filter(|a| {
-            a.get(launcher)
-                .and_then(Value::as_str)
-                .is_some_and(|p| !p.is_empty())
-                && exact_application(a, name)
+            canonical_launch_key(a, launcher).is_some()
+                && !is_uninstaller_or_helper(
+                    a["name"].as_str().unwrap_or_default(),
+                    a.get(launcher).and_then(Value::as_str).unwrap_or_default(),
+                    name,
+                )
         })
         .collect();
+
+    // Tier 1: exact normalized display name.
+    let mut matched: Vec<&Value> = candidates
+        .iter()
+        .copied()
+        .filter(|a| exact_application(a, name))
+        .collect();
+    // Tier 2: exact executable stem (stripping `-launcher`).
     if matched.is_empty() {
-        let lower_prefix = format!("{} ", name.to_lowercase());
-        matched = apps
+        matched = candidates
             .iter()
+            .copied()
+            .filter(|a| entry_exe_stem(a).is_some_and(|stem| process(&stem) == proc_name))
+            .collect();
+    }
+    // Tier 3: word-boundary prefix on display name.
+    if matched.is_empty() {
+        matched = candidates
+            .iter()
+            .copied()
             .filter(|a| {
-                a[launcher].is_string()
-                    && a["name"]
-                        .as_str()
-                        .is_some_and(|s| s.to_lowercase().starts_with(&lower_prefix))
+                a["name"].as_str().is_some_and(|s| {
+                    let lower = s.trim().to_lowercase();
+                    lower.starts_with(&name_prefix)
+                        || (proc_name.len() >= 3 && lower.starts_with(&proc_prefix))
+                })
             })
             .collect();
     }
-    matched.sort_by_key(|e| e[launcher].as_str());
-    matched.dedup_by_key(|e| e[launcher].as_str());
+    // Tier 4: vendor-stripped exact or word-boundary prefix.
+    if matched.is_empty() {
+        matched = candidates
+            .iter()
+            .copied()
+            .filter(|a| {
+                a["name"].as_str().is_some_and(|s| {
+                    let lower = s.trim().to_lowercase();
+                    strip_vendor_prefix(&lower).is_some_and(|stripped| {
+                        process(stripped) == proc_name
+                            || stripped.starts_with(&name_prefix)
+                            || (proc_name.len() >= 3 && stripped.starts_with(&proc_prefix))
+                    })
+                })
+            })
+            .collect();
+    }
+
+    matched.sort_by_key(|e| {
+        (
+            canonical_launch_key(e, launcher),
+            e["name"].as_str().map(str::len).unwrap_or(usize::MAX),
+        )
+    });
+    matched.dedup_by_key(|e| canonical_launch_key(e, launcher));
+
+    if matched.len() > 1 {
+        let same_name = matched
+            .iter()
+            .all(|e| e["name"].as_str().is_some_and(|s| process(s) == proc_name));
+        if same_name {
+            let desktop: Vec<&Value> = matched
+                .iter()
+                .copied()
+                .filter(|e| e["kind"] == "desktop")
+                .collect();
+            if !desktop.is_empty() {
+                matched = desktop;
+            }
+            if matched.len() > 1 {
+                matched.sort_by_key(|e| rank_duplicate_desktop(e, launcher));
+                return Ok((*matched.last().expect("non-empty")).clone());
+            }
+        }
+    }
     if matched.len() > 1
         && let Some(latest) = pick_latest_versioned(&matched, name)
     {
@@ -508,41 +672,36 @@ fn select_installed(apps: &[Value], name: &str) -> Result<Value> {
 
 /// When a user says e.g. "打开 Maya" or "打开 3ds Max" on a machine with
 /// multiple installed versions (`Maya 2020`..`Maya 2027`), select the newest
-/// numeric version automatically instead of failing. Localized variants like
-/// `3ds Max 2027 - Brazilian Portuguese` are ignored if clean versioned apps
-/// exist.
+/// numeric version automatically instead of failing. Clean unlocalized names
+/// outrank localized variants of the same version, while localized-only
+/// versions (e.g. `3ds Max 2027 - Brazilian Portuguese` vs `2024`) still
+/// resolve to the newest version.
 fn pick_latest_versioned<'a>(matched: &[&'a Value], name: &str) -> Option<&'a Value> {
     let prefix = format!("{} ", name.trim().to_lowercase());
-    let mut versioned: Vec<(Vec<u64>, &'a Value)> = Vec::new();
+    let proc_prefix = format!("{} ", process(name));
+    let extract_version = |display: &str| -> Option<(Vec<u64>, bool)> {
+        let lower = display.trim().to_lowercase();
+        let rest = lower
+            .strip_prefix(&prefix)
+            .or_else(|| lower.strip_prefix(&proc_prefix))?
+            .trim();
+        let mut tokens = rest.split_whitespace();
+        let first = tokens.next()?;
+        let ver = parse_version_tuple(first)?;
+        let is_clean = tokens.next().is_none();
+        Some((ver, is_clean))
+    };
+    let mut versioned: Vec<(Vec<u64>, bool, &'a Value)> = Vec::new();
     for &entry in matched {
-        let display = entry["name"].as_str()?.trim();
-        let lower = display.to_lowercase();
-        let suffix = lower.strip_prefix(&prefix)?.trim();
-        if let Some(ver) = parse_version_tuple(suffix) {
-            versioned.push((ver, entry));
-        }
+        let display = entry["name"].as_str()?;
+        let (ver, is_clean) = extract_version(display)?;
+        versioned.push((ver, is_clean, entry));
     }
     if versioned.is_empty() {
         return None;
     }
-    // Every other candidate must either also be a versioned variant (possibly
-    // with a language/edition suffix like `3ds Max 2027 - English`) of the
-    // same base app; never auto-pick across unrelated applications.
-    let all_same_family = matched.iter().all(|entry| {
-        entry["name"].as_str().is_some_and(|display| {
-            let lower = display.trim().to_lowercase();
-            lower
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(parse_version_tuple)
-                .is_some()
-        })
-    });
-    if !all_same_family {
-        return None;
-    }
-    versioned.sort_by(|a, b| a.0.cmp(&b.0));
-    versioned.last().map(|(_, entry)| *entry)
+    versioned.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    versioned.last().map(|(_, _, entry)| *entry)
 }
 
 fn parse_version_tuple(raw: &str) -> Option<Vec<u64>> {
@@ -710,7 +869,7 @@ pub(crate) async fn ask_router(
         })?,
     };
     let mut opts = agent.choice.run_options();
-    if opts["effort"].is_null() && agent.choice.agent == "codex" {
+    if opts["effort"].as_str() != Some("none") {
         opts["effort"] = json!("low");
     }
     let run = match submit_run(
@@ -1552,6 +1711,65 @@ mod tests {
         // Unrelated apps sharing a brand prefix must still refuse and list candidates.
         let err = select_installed(&apps, "Adobe").unwrap_err().to_string();
         assert!(err.contains("Adobe Photoshop") && err.contains("Adobe Premiere"));
+    }
+
+    #[test]
+    fn select_installed_handles_duplicates_localized_versions_aliases_and_brands() {
+        let launcher = if cfg!(target_os = "macos") {
+            "bundle_id"
+        } else {
+            "launch_path"
+        };
+        let apps = vec![
+            json!({"name": "Google Chrome", "kind": "desktop", launcher: r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --source-shortcut-location=start-menu"#}),
+            json!({"name": "Microsoft Edge", "kind": "desktop", launcher: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"}),
+            json!({"name": "Microsoft Edge", "kind": "uwp", launcher: r"shell:appsFolder\Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!App"}),
+            json!({"name": "Visual Studio Code", "kind": "desktop", launcher: r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe"}),
+            json!({"name": "Visual Studio Code", "kind": "uwp", launcher: r"shell:appsFolder\Microsoft.VisualStudioCode_8wekyb3d8bbwe!VSCode"}),
+            json!({"name": "Steam", "kind": "desktop", launcher: r"C:\Program Files (x86)\Steam\steam.exe"}),
+            json!({"name": "Steam", "kind": "desktop", launcher: r"C:\Program Files (x86)\Steam\Steam.exe"}),
+            json!({"name": "3ds Max 2024 - Brazilian Portuguese", "kind": "desktop", launcher: r#""D:\3ds Max 2024\3dsmax.exe" /Language=PTB"#}),
+            json!({"name": "3ds Max 2027 - Brazilian Portuguese", "kind": "desktop", launcher: r#""D:\3ds Max 2027\3dsmax.exe" /Language=PTB"#}),
+            json!({"name": "微信", "kind": "desktop", launcher: r#""C:\Program Files\Tencent\Weixin\Weixin.exe" --scene=startmenu"#}),
+            json!({"name": "卸载微信", "kind": "desktop", launcher: r"C:\Program Files\Tencent\Weixin\Uninstall.exe"}),
+            json!({"name": "Adobe Photoshop 2025", "kind": "desktop", launcher: r"C:\Program Files\Adobe\Photoshop 2025\Photoshop.exe"}),
+            json!({"name": "Adobe Premiere Pro 2025", "kind": "desktop", launcher: r"C:\Program Files\Adobe\Premiere\Premiere.exe"}),
+        ];
+        assert_eq!(
+            select_installed(&apps, "Chrome").unwrap()["name"],
+            "Google Chrome"
+        );
+        assert_eq!(
+            select_installed(&apps, "Google Chrome").unwrap()["name"],
+            "Google Chrome"
+        );
+        assert_eq!(
+            select_installed(&apps, "Microsoft Edge").unwrap()["kind"],
+            "desktop"
+        );
+        assert_eq!(
+            select_installed(&apps, "Visual Studio Code").unwrap()["kind"],
+            "desktop"
+        );
+        assert_eq!(select_installed(&apps, "Steam").unwrap()["name"], "Steam");
+        assert_eq!(
+            select_installed(&apps, "3ds Max").unwrap()["name"],
+            "3ds Max 2027 - Brazilian Portuguese"
+        );
+        assert_eq!(select_installed(&apps, "WeChat").unwrap()["name"], "微信");
+        assert_eq!(select_installed(&apps, "微信").unwrap()["name"], "微信");
+        assert_eq!(
+            select_installed(&apps, "Photoshop").unwrap()["name"],
+            "Adobe Photoshop 2025"
+        );
+        assert_eq!(
+            select_installed(&apps, "PS").unwrap()["name"],
+            "Adobe Photoshop 2025"
+        );
+        let brand_err = select_installed(&apps, "Adobe").unwrap_err().to_string();
+        assert!(brand_err.contains("Adobe Photoshop") && brand_err.contains("Adobe Premiere"));
+        assert!(valid_app("Notepad++"));
+        assert!(!valid_app("app.exe --run | more"));
     }
 
     #[test]

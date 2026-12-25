@@ -272,7 +272,15 @@ async fn discover(exact: Option<Binding>, pid: Option<u32>) -> Result<Vec<Target
     Ok(items)
 }
 
-pub async fn apps() -> Result<Vec<Value>> {
+type AppCatalogCache = tokio::sync::Mutex<Option<(std::time::Instant, Vec<Value>)>>;
+static APP_CATALOG_CACHE: std::sync::OnceLock<AppCatalogCache> = std::sync::OnceLock::new();
+const APP_CATALOG_TTL: Duration = Duration::from_secs(300);
+
+fn app_catalog_cache() -> &'static AppCatalogCache {
+    APP_CATALOG_CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+async fn fetch_apps_uncached() -> Result<Vec<Value>> {
     let out = timeout(
         Duration::from_secs(15),
         command()?.args(["apps", "--via", "local"]).output(),
@@ -290,6 +298,31 @@ pub async fn apps() -> Result<Vec<Value>> {
         .clone())
 }
 
+pub async fn apps() -> Result<Vec<Value>> {
+    let mut cache = app_catalog_cache().lock().await;
+    if let Some((at, list)) = cache.as_ref()
+        && at.elapsed() < APP_CATALOG_TTL
+    {
+        return Ok(list.clone());
+    }
+    let list = fetch_apps_uncached().await?;
+    *cache = Some((std::time::Instant::now(), list.clone()));
+    Ok(list)
+}
+
+pub async fn apps_fresh() -> Result<Vec<Value>> {
+    let mut cache = app_catalog_cache().lock().await;
+    let list = fetch_apps_uncached().await?;
+    *cache = Some((std::time::Instant::now(), list.clone()));
+    Ok(list)
+}
+
+pub fn warm_apps_in_background() {
+    tokio::spawn(async {
+        let _ = apps().await;
+    });
+}
+
 pub async fn activate(target: &Target) -> Result<()> {
     let out = timeout(
         Duration::from_secs(8),
@@ -305,15 +338,105 @@ pub async fn activate(target: &Target) -> Result<()> {
     )
     .await??;
     ensure!(
-        out.status.success()
-            && windows()
-                .await?
-                .iter()
-                .any(|w| w.pid == target.pid && w.window_id == target.window_id && w.is_foreground),
+        out.status.success(),
+        "{}",
+        tr!("computer.cua_activate_failed")
+    );
+    #[cfg(windows)]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            if crate::platform::foreground_hwnd() == Some(target.window_id) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+    ensure!(
+        windows()
+            .await?
+            .iter()
+            .any(|w| w.pid == target.pid && w.window_id == target.window_id && w.is_foreground),
         "{}",
         tr!("computer.cua_activate_failed")
     );
     Ok(())
+}
+
+/// Extract a clean Windows `.exe` path from Start Menu shortcut command lines
+/// (quoted paths and/or trailing arguments).
+pub(crate) fn extract_windows_exe(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+        trimmed
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let mut search_from = 0;
+        let mut found = None;
+        while let Some(rel) = lower[search_from..].find(".exe") {
+            let end = search_from + rel + 4;
+            if end == trimmed.len()
+                || trimmed[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+            {
+                found = Some(&trimmed[..end]);
+                break;
+            }
+            search_from = end;
+        }
+        found?
+    };
+    let exe = exe.trim();
+    (exe.len() >= 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe")).then(|| exe.to_owned())
+}
+
+#[cfg(windows)]
+fn resolve_direct_windows_exe(exe: &str) -> String {
+    let path = std::path::Path::new(exe);
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && stem.len() > "-launcher".len()
+        && stem[stem.len() - "-launcher".len()..].eq_ignore_ascii_case("-launcher")
+    {
+        let base = &stem[..stem.len() - "-launcher".len()];
+        let sibling = path.with_file_name(format!("{base}.exe"));
+        if std::fs::symlink_metadata(&sibling).is_ok_and(|m| m.is_file())
+            && let Some(s) = sibling.to_str()
+        {
+            return s.to_owned();
+        }
+    }
+    exe.to_owned()
+}
+
+pub(crate) fn expected_launch_proc(item: &Value) -> Option<String> {
+    #[cfg(windows)]
+    if let Some(raw) = item["launch_path"].as_str()
+        && let Some(exe) = extract_windows_exe(raw)
+        && let Some(stem) = std::path::Path::new(&exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+    {
+        let trimmed = if stem.len() > "-launcher".len()
+            && stem[stem.len() - "-launcher".len()..].eq_ignore_ascii_case("-launcher")
+        {
+            &stem[..stem.len() - "-launcher".len()]
+        } else {
+            stem
+        };
+        return Some(crate::decision::process(trimmed));
+    }
+    item["name"].as_str().map(crate::decision::process)
 }
 
 pub async fn launch(item: &Value) -> Result<()> {
@@ -329,12 +452,13 @@ pub async fn launch(item: &Value) -> Result<()> {
             .filter(|s| !s.is_empty() && !s.starts_with('-'))
             .context(tr!("computer.cua_launch_missing_bundle"))?,
     );
+    let expected = expected_launch_proc(item);
     let out = timeout(
         Duration::from_secs(18),
-        command()?.args(["launch", option, argument]).output(),
+        command()?.args(["launch", option]).arg(&argument).output(),
     )
     .await??;
-    verify_launch(out).await.map(|_| ())
+    verify_launch(out, expected.as_deref()).await.map(|_| ())
 }
 pub async fn launch_for_task(item: &Value) -> Result<u32> {
     #[cfg(target_os = "linux")]
@@ -351,7 +475,7 @@ pub async fn launch_for_task(item: &Value) -> Result<u32> {
     );
     let output = timeout(
         Duration::from_secs(24),
-        command()?.args(["launch", option, argument]).output(),
+        command()?.args(["launch", option]).arg(&argument).output(),
     )
     .await??;
     launch_receipt(&output)
@@ -497,31 +621,34 @@ fn linux_launch(item: &Value) -> Result<(&str, &str)> {
 }
 
 #[cfg(windows)]
-fn windows_launch(item: &Value) -> Result<(&str, &str)> {
+fn windows_launch(item: &Value) -> Result<(&'static str, String)> {
+    const UWP_PREFIX: &str = "shell:appsfolder\\";
     let path = item["launch_path"]
         .as_str()
-        .context(tr!("computer.cua_missing_launch_entry"))?;
-    let (option, argument) = if let Some(id) = path.strip_prefix("shell:appsFolder\\") {
+        .context(tr!("computer.cua_missing_launch_entry"))?
+        .trim();
+    if path.len() > UWP_PREFIX.len() && path[..UWP_PREFIX.len()].eq_ignore_ascii_case(UWP_PREFIX) {
+        let id = &path[UWP_PREFIX.len()..];
         ensure!(
             item["kind"] == "uwp" && !id.contains(['\\', '/', ' ']),
             "{}",
             tr!("computer.cua_launch_unsupported")
         );
-        ("--aumid", id)
-    } else {
-        let file = std::path::Path::new(path);
-        ensure!(
-            file.is_absolute()
-                && file.is_file()
-                && file
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
-            "{}",
-            tr!("computer.cua_installed_required")
-        );
-        ("--path", path)
-    };
-    Ok((option, argument))
+        return Ok(("--aumid", id.to_owned()));
+    }
+    let extracted = extract_windows_exe(path).context(tr!("computer.cua_installed_required"))?;
+    let resolved = resolve_direct_windows_exe(&extracted);
+    let file = std::path::Path::new(&resolved);
+    ensure!(
+        file.is_absolute()
+            && file.is_file()
+            && file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+        "{}",
+        tr!("computer.cua_installed_required")
+    );
+    Ok(("--path", resolved))
 }
 
 fn launch_receipt(out: &std::process::Output) -> Result<u32> {
@@ -645,10 +772,17 @@ fn launch_pid(reply: &Value, process_ok: bool) -> Result<u32> {
     };
     Ok(pid)
 }
-async fn verify_launch(out: std::process::Output) -> Result<u32> {
+async fn verify_launch(out: std::process::Output, expected_proc: Option<&str>) -> Result<u32> {
     let pid = launch_receipt(&out)?;
-    let check = timeout(
-        Duration::from_secs(20),
+    let wait_ms = if expected_proc.is_some() && !crate::platform::process_alive(pid) {
+        "500"
+    } else if expected_proc.is_some() {
+        "4000"
+    } else {
+        "16000"
+    };
+    if let Ok(Ok(check)) = timeout(
+        Duration::from_secs(12),
         command()?
             .args([
                 "wait-window",
@@ -656,22 +790,39 @@ async fn verify_launch(out: std::process::Output) -> Result<u32> {
                 &pid.to_string(),
                 "--on-screen",
                 "--timeout-ms",
-                "16000",
+                wait_ms,
             ])
             .output(),
     )
-    .await??;
-    let windows: Value = serde_json::from_slice(&check.stdout)?;
-    ensure!(
-        windows["windows"]
-            .as_array()
-            .is_some_and(|v| v.iter().any(|w| w["pid"] == pid
-                && w["is_on_screen"] == true
-                && w["title"].as_str().is_some_and(|n| !n.is_empty()))),
-        "{}",
-        tr!("computer.cua_launch_unconfirmed")
-    );
-    Ok(pid)
+    .await
+        && let Ok(windows_val) = serde_json::from_slice::<Value>(&check.stdout)
+        && windows_val["windows"].as_array().is_some_and(|v| {
+            v.iter().any(|w| {
+                w["pid"] == pid
+                    && w["is_on_screen"] == true
+                    && w["title"].as_str().is_some_and(|n| !n.is_empty())
+            })
+        })
+    {
+        return Ok(pid);
+    }
+    if let Some(proc_name) = expected_proc {
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Ok(list) = windows().await
+                && let Some(found) = list
+                    .iter()
+                    .find(|w| crate::decision::process(&w.app_name) == proc_name)
+            {
+                return Ok(found.pid);
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    bail!("{}", tr!("computer.cua_launch_unconfirmed"))
 }
 
 pub struct Lease {
@@ -955,6 +1106,41 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extract_windows_exe_handles_quoted_shortcuts_args_and_plain_paths() {
+        assert_eq!(
+            extract_windows_exe(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --source-shortcut-location=start-menu"#
+            )
+            .as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        );
+        assert_eq!(
+            extract_windows_exe(
+                r#""C:\Program Files\Tencent\Weixin\Weixin.exe" --scene=startmenu"#
+            )
+            .as_deref(),
+            Some(r"C:\Program Files\Tencent\Weixin\Weixin.exe")
+        );
+        assert_eq!(
+            extract_windows_exe(
+                r#""D:\Program Files (x86)\autodesk\3ds Max 2027\3dsmax.exe" /Language=PTB"#
+            )
+            .as_deref(),
+            Some(r"D:\Program Files (x86)\autodesk\3ds Max 2027\3dsmax.exe")
+        );
+        assert_eq!(
+            extract_windows_exe(r"C:\App\app.exe").as_deref(),
+            Some(r"C:\App\app.exe")
+        );
+        assert_eq!(
+            extract_windows_exe(r"C:\Windows\SysWOW64\msiexec.exe /x {20A53CF5}").as_deref(),
+            Some(r"C:\Windows\SysWOW64\msiexec.exe")
+        );
+        assert!(extract_windows_exe("shell:appsFolder\\App!Id").is_none());
+        assert!(extract_windows_exe("C:\\App\\readme.txt").is_none());
+        assert!(extract_windows_exe("").is_none());
+    }
     #[test]
     fn focus_fences_are_distinct_from_an_obstruction_or_a_missing_target() {
         for (code, reason, focus) in [

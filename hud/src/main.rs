@@ -1475,6 +1475,7 @@ impl App {
                     "exchange":computer::exchange::description(),"canUndo":self.journal.can_undo_for(self.only)}),
                 );
                 if !self.consent.locked() && self.files.is_empty() {
+                    cua::warm_apps_in_background();
                     if self.prefs.computer || self.prefs.share_text {
                         self.agent.warm_in_background();
                     }
@@ -2088,8 +2089,10 @@ impl App {
                                         let (d_epoch, mut rx) = self.duplex.begin();
                                         let emit = self.callback(Lane::Duplex(d_epoch));
                                         let agent = self.agent.clone();
-                                        let active_app_owned = active_app.unwrap_or_default().to_owned();
-                                        let active_goal = self.visual_goal.clone().unwrap_or_default();
+                                        let active_app_owned =
+                                            active_app.unwrap_or_default().to_owned();
+                                        let active_goal =
+                                            self.visual_goal.clone().unwrap_or_default();
                                         tokio::spawn(async move {
                                             let windows = duplex::snapshot_windows_fast().await;
                                             let active_brief = Some(duplex::ActiveTaskBrief {
