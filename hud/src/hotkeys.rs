@@ -48,7 +48,8 @@ fn parse(raw: &str) -> Result<HotKey> {
     let raw = raw.trim();
     ensure!(
         raw.len() <= 64 && !raw.chars().any(char::is_control),
-        "快捷键格式无效"
+        "{}",
+        tr!("app.hotkeys.invalid_format")
     );
     let parts: Vec<_> = raw
         .split('+')
@@ -63,10 +64,14 @@ fn parse(raw: &str) -> Result<HotKey> {
     let shortcut = parts
         .join("+")
         .parse::<HotKey>()
-        .map_err(|_| anyhow::anyhow!("无法识别快捷键 {raw}"))?;
+        .map_err(|_| anyhow::anyhow!("{}", tr!("app.hotkeys.unrecognized", raw = raw)))?;
     let modifiers = shortcut.mods;
     let count = modifiers.bits().count_ones() as usize;
-    ensure!(count + 1 == parts.len(), "修饰键重复");
+    ensure!(
+        count + 1 == parts.len(),
+        "{}",
+        tr!("app.hotkeys.duplicate_modifier")
+    );
     let hardware = matches!(
         shortcut.key,
         Code::F13
@@ -84,7 +89,8 @@ fn parse(raw: &str) -> Result<HotKey> {
     );
     ensure!(
         hardware || count >= 2,
-        "请选择至少两个修饰键，或使用 F13–F24，避免占用常用按键"
+        "{}",
+        tr!("app.hotkeys.need_two_modifiers")
     );
     let ctrl_alt = Modifiers::CONTROL | Modifiers::ALT;
     let ctrl_shift = Modifiers::CONTROL | Modifiers::SHIFT;
@@ -98,7 +104,8 @@ fn parse(raw: &str) -> Result<HotKey> {
                     shortcut.key,
                     Code::KeyS | Code::Digit3 | Code::Digit4 | Code::Digit5
                 )),
-        "{raw} 是常用系统或应用组合，请换一个"
+        "{}",
+        tr!("app.hotkeys.reserved_combo", raw = raw)
     );
     Ok(shortcut)
 }
@@ -112,7 +119,8 @@ fn proposed(bindings: &Bindings) -> Result<Registration> {
         let key = parse(text)?;
         ensure!(
             result.insert(key.id(), (action, key)).is_none(),
-            "{text} 已分配给其他操作"
+            "{}",
+            tr!("app.hotkeys.conflict_assigned", text = text)
         );
     }
     Ok(result)
@@ -120,9 +128,11 @@ fn proposed(bindings: &Bindings) -> Result<Registration> {
 
 pub(crate) fn settings_dir() -> Result<PathBuf> {
     #[cfg(windows)]
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("未找到应用数据目录")?);
+    let base = PathBuf::from(
+        std::env::var_os("LOCALAPPDATA").context(tr!("app.hotkeys.app_data_missing"))?,
+    );
     #[cfg(target_os = "macos")]
-    let base = PathBuf::from(std::env::var_os("HOME").context("未找到用户目录")?)
+    let base = PathBuf::from(std::env::var_os("HOME").context(tr!("app.hotkeys.home_missing"))?)
         .join("Library/Application Support");
     #[cfg(target_os = "linux")]
     let base = crate::host::xdg_home("XDG_CONFIG_HOME", ".config")?;
@@ -133,7 +143,9 @@ fn file() -> Result<PathBuf> {
 }
 fn write(settings: &Bindings) -> Result<()> {
     let path = file()?;
-    let folder = path.parent().context("未找到设置目录")?;
+    let folder = path
+        .parent()
+        .context(tr!("app.hotkeys.settings_dir_missing"))?;
     std::fs::create_dir_all(folder)?;
     let tmp = folder.join(format!("keys-{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(settings)?)?;
@@ -167,7 +179,7 @@ impl Hotkeys {
                 .and_then(|b| serde_json::from_slice::<Bindings>(&b).ok())
             {
                 Some(saved) => desired.extend(saved),
-                None => warning = "快捷键设置损坏，已使用默认值".into(),
+                None => warning = tr!("app.hotkeys.corrupt_defaults"),
             }
         }
         let mut active = Registration::new();
@@ -180,14 +192,15 @@ impl Hotkeys {
                         } else {
                             #[cfg(target_os = "macos")]
                             let _ = native.unregister(key);
-                            warning.push_str(&format!("{} 已被占用或不可用。", desired[&action]))
+                            warning
+                                .push_str(&tr!("app.hotkeys.in_use_prefix", key = desired[&action]))
                         }
                     }
                 }
                 Err(e) => warning = e.to_string(),
             }
         } else {
-            warning = "系统全局快捷键不可用".into();
+            warning = tr!("app.hotkeys.unavailable");
         }
         Self {
             manager,
@@ -203,10 +216,14 @@ impl Hotkeys {
         json!({"bindings":self.desired,"warning":self.warning,"available":self.manager.is_some(),"active":self.active.values().map(|(f,_)|*f).collect::<Vec<_>>()})
     }
     pub fn save(&mut self, bindings: Bindings) -> Result<()> {
-        let native = self.manager.as_ref().context("全局快捷键不可用")?;
+        let native = self
+            .manager
+            .as_ref()
+            .context(tr!("app.hotkeys.unavailable"))?;
         ensure!(
             bindings.keys().eq(defaults().keys()),
-            "快捷键清单不完整，原设置已保留"
+            "{}",
+            tr!("app.hotkeys.incomplete_list")
         );
         let proposed = proposed(&bindings)?;
         let mut acquired = Vec::new();
@@ -219,10 +236,7 @@ impl Hotkeys {
                     for k in acquired {
                         let _ = native.unregister(k);
                     }
-                    bail!(
-                        "{} 已被其他程序占用或系统不支持，原设置已保留",
-                        bindings[action]
-                    )
+                    bail!("{}", tr!("app.hotkeys.in_use_kept", key = bindings[action]))
                 }
                 acquired.push(*key);
             }
@@ -231,12 +245,12 @@ impl Hotkeys {
             for k in acquired {
                 let _ = native.unregister(k);
             }
-            return Err(e).context("无法保存快捷键，原设置已保留");
+            return Err(e).context(tr!("app.hotkeys.save_failed_kept"));
         }
         self.warning.clear();
         for (id, (_, key)) in &self.active {
             if !proposed.contains_key(id) && native.unregister(*key).is_err() {
-                self.warning = "有旧快捷键未能释放，请重新打开 DCC Buddy".into();
+                self.warning = tr!("app.hotkeys.unregister_failed");
             }
         }
         self.desired = bindings;

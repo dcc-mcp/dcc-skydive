@@ -17,10 +17,11 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{
         EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
-        GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextW,
+        GetCursorPos, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowTextW,
         GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW, SW_HIDE,
-        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetPropW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TRANSPARENT,
     },
 };
 
@@ -63,8 +64,31 @@ fn process_is_voice_exe(pid: u32) -> bool {
     }
 }
 
+/// Win32 window property placed exclusively on standalone `dcc-buddy-voice.exe`
+/// instances so `--target` / `--desktop` / `--voice-files` sessions are never
+/// retired when a new standalone window launches.
+const STANDALONE_PROP: &str = "DCCBuddy.Voice.Standalone";
+
+fn standalone_prop_utf16() -> Vec<u16> {
+    std::ffi::OsStr::new(STANDALONE_PROP)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Tag this window as a standalone voice instance.
+pub fn mark_standalone(win: &Window) {
+    let prop = standalone_prop_utf16();
+    let hwnd = win.hwnd() as _;
+    // SAFETY: `win` owns `hwnd`, `prop` is NUL-terminated UTF-16 valid for the call.
+    unsafe {
+        SetPropW(hwnd, prop.as_ptr(), 1usize as _);
+    }
+}
+
 struct WindowCollector {
     expected_title: Vec<u16>,
+    standalone_prop: Vec<u16>,
     self_pid: u32,
     matches: Vec<(HWND, u32)>,
 }
@@ -86,7 +110,11 @@ unsafe extern "system" fn collect_voice_windows(hwnd: HWND, lparam: LPARAM) -> i
     if len <= 0 || title[..len as usize] != collector.expected_title[..] {
         return 1;
     }
-    if process_is_voice_exe(pid) {
+    // Only retire windows explicitly tagged as standalone instances; never touch
+    // `--target`, `--desktop`, or `--voice-files` sessions sharing the same title.
+    // SAFETY: `collector.standalone_prop` is NUL-terminated UTF-16; read-only property probe.
+    let is_standalone = unsafe { !GetPropW(hwnd, collector.standalone_prop.as_ptr()).is_null() };
+    if is_standalone && process_is_voice_exe(pid) {
         collector.matches.push((hwnd, pid));
     }
     1
@@ -98,6 +126,7 @@ unsafe extern "system" fn collect_voice_windows(hwnd: HWND, lparam: LPARAM) -> i
 pub fn retire_previous_standalone(title: &str) -> Vec<u32> {
     let mut collector = WindowCollector {
         expected_title: std::ffi::OsStr::new(title).encode_wide().collect(),
+        standalone_prop: standalone_prop_utf16(),
         self_pid: std::process::id(),
         matches: Vec::new(),
     };

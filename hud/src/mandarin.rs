@@ -13,41 +13,43 @@ fn safe_label(s: &str) -> bool {
         && s.chars().count() <= 48
         && s.chars().all(|c| c.is_alphanumeric() || " -_".contains(c))
         && ![
-            "不要",
-            "不用",
-            "能否",
-            "不是",
-            "是否",
-            "不要再",
-            "或者",
-            "但是",
-            "并且",
-            "全部",
-            "所有",
-            "别",
-            "如果",
-            "已经",
-            "直接",
-            "取消",
-            "同时",
-            "如何",
-            "怎么",
-            "顺便",
-            "再把",
-            "除了",
-            "任意",
+            "不要",   // i18n-allow
+            "不用",   // i18n-allow
+            "能否",   // i18n-allow
+            "不是",   // i18n-allow
+            "是否",   // i18n-allow
+            "不要再", // i18n-allow
+            "或者",   // i18n-allow
+            "但是",   // i18n-allow
+            "并且",   // i18n-allow
+            "全部",   // i18n-allow
+            "所有",   // i18n-allow
+            "别",     // i18n-allow
+            "如果",   // i18n-allow
+            "已经",   // i18n-allow
+            "直接",   // i18n-allow
+            "取消",   // i18n-allow
+            "同时",   // i18n-allow
+            "如何",   // i18n-allow
+            "怎么",   // i18n-allow
+            "顺便",   // i18n-allow
+            "再把",   // i18n-allow
+            "除了",   // i18n-allow
+            "任意",   // i18n-allow
         ]
         .iter()
         .any(|q| s.contains(q))
 }
 fn split_app(s: &str) -> Option<(&str, &str)> {
-    let request = strip(s, &["请帮我", "请你", "麻烦帮我", "麻烦你", "帮我", "请"]).unwrap_or(s);
-    let rest = request.strip_prefix('在')?;
-    for sep in ["里面", "里", "中"] {
+    let request = strip(s, &["请帮我", "请你", "麻烦帮我", "麻烦你", "帮我", "请"]).unwrap_or(s); // i18n-allow
+    let rest = request.strip_prefix('在')?; // i18n-allow
+    let seps = ["里面", "里", "中"]; // i18n-allow
+    for sep in seps {
         if let Some((app, edits)) = rest.rsplit_once(sep) {
             let app = app.trim();
-            if safe_label(app) && !app.contains(['把', '将']) && app.chars().count() >= 2 {
-                return Some((app, edits.trim().trim_start_matches(['，', ',']).trim()));
+            let valid = safe_label(app) && !app.contains(['把', '将']) && app.chars().count() >= 2; // i18n-allow
+            if valid {
+                return Some((app, edits.trim().trim_start_matches(['，', ',']).trim())); // i18n-allow
             }
         }
     }
@@ -57,28 +59,28 @@ fn edit(s: &str) -> Option<Action> {
     let s = s.trim();
     if let Some(field) = strip(
         s,
-        &["打开", "勾选", "开启", "启用", "取消勾选", "关闭", "禁用"],
+        &["打开", "勾选", "开启", "启用", "取消勾选", "关闭", "禁用"], // i18n-allow
     ) {
-        let name = field.strip_suffix("复选框").unwrap_or(field).trim();
+        let name = field.strip_suffix("复选框").unwrap_or(field).trim(); // i18n-allow
         return safe_label(name).then(|| {
             Action::Check(
                 name.into(),
-                strip(s, &["取消勾选", "关闭", "禁用"]).is_none(),
+                strip(s, &["取消勾选", "关闭", "禁用"]).is_none(), // i18n-allow
             )
         });
     }
-    let rest = strip(s, &["把", "将"])?;
+    let rest = strip(s, &["把", "将"])?; // i18n-allow
     let (key, value) = [
-        "填写为",
-        "设置为",
-        "填成",
-        "填为",
-        "改成",
-        "改为",
-        "设为",
-        "写成",
-        "写为",
-        "输入为",
+        "填写为", // i18n-allow
+        "设置为", // i18n-allow
+        "填成",   // i18n-allow
+        "填为",   // i18n-allow
+        "改成",   // i18n-allow
+        "改为",   // i18n-allow
+        "设为",   // i18n-allow
+        "写成",   // i18n-allow
+        "写为",   // i18n-allow
+        "输入为", // i18n-allow
     ]
     .iter()
     .find_map(|word| rest.split_once(word))?;
@@ -86,21 +88,21 @@ fn edit(s: &str) -> Option<Action> {
     if !safe_label(key)
         || value.is_empty()
         || value.chars().count() > 128
-        || value.contains(['，', ',', '、', '；', ';'])
+        || value.contains(['，', ',', '、', '；', ';']) // i18n-allow
         || [
-            "还有",
-            "并且",
-            "同时",
-            "顺便",
-            "接着",
-            "再把",
-            "再将",
-            "并打开",
-            "再打开",
-            "不要",
-            "别再",
-            "改成",
-            "设为",
+            "还有", // i18n-allow
+            "并且", // i18n-allow
+            "同时", // i18n-allow
+            "顺便", // i18n-allow
+            "接着", // i18n-allow
+            "再把", // i18n-allow
+            "再将", // i18n-allow
+            "并打开", // i18n-allow
+            "再打开", // i18n-allow
+            "不要", // i18n-allow
+            "别再", // i18n-allow
+            "改成", // i18n-allow
+            "设为", // i18n-allow
         ]
         .iter()
         .any(|q| value.contains(q))
@@ -110,43 +112,45 @@ fn edit(s: &str) -> Option<Action> {
     Some(Action::Fill(key.into(), value.into()))
 }
 pub fn controls(raw: &str) -> Option<(String, Intent, String)> {
-    let raw = raw.trim().trim_end_matches(['。', '！', '!']);
+    let raw = raw.trim().trim_end_matches(['。', '！', '!']); // i18n-allow
+    let ends_particle = raw.ends_with(['吗', '么', '吧']); // i18n-allow
     if raw.len() > 1024
         || raw.chars().any(char::is_control)
-        || raw.contains(['?', '？'])
-        || raw.ends_with(['吗', '么', '吧'])
+        || raw.contains(['?', '？']) // i18n-allow
+        || ends_particle
     {
         return None;
     }
-    let polite = strip(raw, &["请帮我", "请你", "麻烦帮我", "麻烦你", "帮我", "请"]).unwrap_or(raw);
+    let polite = strip(raw, &["请帮我", "请你", "麻烦帮我", "麻烦你", "帮我", "请"]).unwrap_or(raw); // i18n-allow
     let (app, body) = split_app(raw).or_else(|| {
-        (polite.starts_with(['把', '将'])
-            || polite.starts_with("勾选")
-            || polite.starts_with("取消勾选"))
+        (polite.starts_with(['把', '将']) // i18n-allow
+            || polite.starts_with("勾选") // i18n-allow
+            || polite.starts_with("取消勾选")) // i18n-allow
         .then_some(("", polite))
     })?;
-    if ["powerpoint", "ppt", "幻灯片", "blender", "演示文稿"].contains(&normalize(app).as_str())
-    {
+    let excluded = ["powerpoint", "ppt", "幻灯片", "blender", "演示文稿"]; // i18n-allow
+    if excluded.contains(&normalize(app).as_str()) {
         return None;
     }
     let mut labels = HashSet::new();
     let mut actions = Vec::new();
     let mut captions = Vec::new();
     let mut single_explicit_checkbox = false;
-    for part in body.split("然后") {
-        let clause = part.trim().trim_end_matches(['，', ',']);
+    let parts = body.split("然后"); // i18n-allow
+    for part in parts {
+        let clause = part.trim().trim_end_matches(['，', ',']); // i18n-allow
         let action = edit(clause)?;
-        if actions.is_empty() && (clause.starts_with("勾选") || clause.starts_with("取消勾选"))
-        {
+        let is_checkbox = clause.starts_with("勾选") || clause.starts_with("取消勾选"); // i18n-allow
+        if actions.is_empty() && is_checkbox {
             single_explicit_checkbox = true;
         }
         if !labels.insert(normalize(action.label()?)) {
             return None;
         }
         captions.push(match &action {
-            Action::Fill(k, v) => format!("填写「{k}」为「{v}」"),
-            Action::Check(k, true) => format!("勾选「{k}」"),
-            Action::Check(k, false) => format!("取消勾选「{k}」"),
+            Action::Fill(k, v) => tr!("app.mandarin.fill", field = k, value = v),
+            Action::Check(k, true) => tr!("app.mandarin.check", field = k),
+            Action::Check(k, false) => tr!("app.mandarin.uncheck", field = k),
             _ => return None,
         });
         actions.push(action)
@@ -192,7 +196,7 @@ mod tests {
             (
                 String::new(),
                 Intent::Act(Action::Fill("标题".into(), "蓝天".into())),
-                "填写「标题」为「蓝天」".into()
+                tr!("app.mandarin.fill", field = "标题", value = "蓝天")
             )
         );
         assert_eq!(
@@ -207,7 +211,7 @@ mod tests {
             (
                 "设置".into(),
                 Intent::Act(Action::Check("自动更新".into(), false)),
-                "取消勾选「自动更新」".into()
+                tr!("app.mandarin.uncheck", field = "自动更新")
             )
         );
     }
