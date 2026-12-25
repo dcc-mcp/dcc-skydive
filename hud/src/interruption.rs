@@ -13,15 +13,106 @@ fn trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || "。！!，,、.：:".contains(c))
 }
 fn prefix(raw: &str) -> &str {
-    let s = trim(raw);
-    for word in ["OK", "好的", "好吧", "好", "小模", "请", "麻烦你", "嗯"] {
-        if s.get(..word.len())
-            .is_some_and(|v| v.eq_ignore_ascii_case(word))
-        {
-            return trim(&s[word.len()..]);
+    let mut s = trim(raw);
+    for _ in 0..4 {
+        let mut stripped = false;
+        for word in [
+            "OK",
+            "好的",
+            "好吧",
+            "好",
+            "小模",
+            "请",
+            "麻烦你",
+            "嗯",
+            "呃",
+            "额",
+            "那",
+            "帮我",
+            "可以",
+            "先",
+        ] {
+            if s.get(..word.len())
+                .is_some_and(|v| v.eq_ignore_ascii_case(word))
+            {
+                s = trim(&s[word.len()..]);
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
         }
     }
     s
+}
+
+fn is_hangup_phrase(raw: &str) -> bool {
+    let mut s = prefix(raw).replace("你你", "你");
+    for _ in 0..3 {
+        let t = trim(&s).to_owned();
+        let next = [
+            "就行了",
+            "就行",
+            "好了",
+            "好吗",
+            "吧",
+            "了",
+            "啊",
+            "呀",
+            "哦",
+        ]
+        .iter()
+        .find_map(|suf| t.strip_suffix(suf).map(trim))
+        .map(str::to_owned);
+        match next {
+            Some(v) if !v.is_empty() => s = v,
+            _ => {
+                s = t;
+                break;
+            }
+        }
+    }
+    let s = prefix(&s);
+    if s.contains("你自己退出") || s.contains("你退出") {
+        return true;
+    }
+    if matches!(
+        s,
+        "挂断"
+            | "挂电话"
+            | "挂了"
+            | "挂掉"
+            | "结束通话"
+            | "挂断通话"
+            | "关闭通话"
+            | "退出通话"
+            | "断开通话"
+            | "关闭语音"
+            | "退出语音"
+            | "结束语音"
+            | "结束对话"
+            | "你退出"
+            | "你自己退出"
+            | "你可以退出"
+            | "退出"
+            | "拜拜"
+            | "再见"
+    ) {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "hang up"
+            | "hangup"
+            | "end call"
+            | "end the call"
+            | "disconnect"
+            | "close voice"
+            | "goodbye"
+            | "bye"
+    )
 }
 fn cut_once(s: &str) -> Option<&str> {
     if let Some(rest) = [
@@ -57,7 +148,9 @@ fn cut_once(s: &str) -> Option<&str> {
     // Strip an explicit task-cancellation clause such as "取消 Maya 这个任务。"
     // up to the next clause delimiter.
     if s.starts_with("取消") {
-        let split_at = s.find(['。', '！', '!', '，', ',', '；', ';', '.']).unwrap_or(s.len());
+        let split_at = s
+            .find(['。', '！', '!', '，', ',', '；', ';', '.'])
+            .unwrap_or(s.len());
         let clause = trim(&s[..split_at]);
         if ["任务", "操作", "步骤", "这个"]
             .iter()
@@ -67,7 +160,9 @@ fn cut_once(s: &str) -> Option<&str> {
         }
     }
     if lower.starts_with("cancel ") {
-        let split_at = s.find(['。', '！', '!', '，', ',', '；', ';', '.']).unwrap_or(s.len());
+        let split_at = s
+            .find(['。', '！', '!', '，', ',', '；', ';', '.'])
+            .unwrap_or(s.len());
         let clause = trim(&lower[..split_at]);
         if clause.ends_with("task") || clause.ends_with("operation") {
             return Some(trim(&s[split_at..]));
@@ -92,7 +187,7 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
     if s.ends_with(['?', '？']) {
         return None;
     }
-    if matches!(s, "挂断" | "结束通话" | "关闭语音") {
+    if is_hangup_phrase(s) {
         return Some(Hangup);
     }
     if matches!(
@@ -108,6 +203,9 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
         return Some(Stop);
     }
     let tail = cut(s)?;
+    if is_hangup_phrase(tail) {
+        return Some(Hangup);
+    }
     let tail_lower = tail.to_ascii_lowercase();
     for word in [
         "改成",
@@ -222,6 +320,20 @@ mod tests {
         assert_eq!(parse("先停一下"), Some(Request::Pause));
         assert_eq!(parse("停止播放"), Some(Request::Quiet));
         assert_eq!(parse("挂断"), Some(Request::Hangup));
+        assert_eq!(parse("结束通话"), Some(Request::Hangup));
+        assert_eq!(parse("结束通话吧"), Some(Request::Hangup));
+        assert_eq!(parse("呃,不需要了,你你退出吧"), Some(Request::Hangup));
+        assert_eq!(parse("挂断吧"), Some(Request::Hangup));
+        assert_eq!(parse("帮我挂断通话"), Some(Request::Hangup));
+        assert_eq!(parse("你自己退出就行"), Some(Request::Hangup));
+        assert_eq!(
+            parse("不是,是你自己退出,不是退出微信"),
+            Some(Request::Hangup)
+        );
+        assert_eq!(parse("hang up"), Some(Request::Hangup));
+        assert_eq!(parse("end call"), Some(Request::Hangup));
+        assert_eq!(parse("退出微信"), None);
+        assert_eq!(parse("关闭 Maya"), None);
         assert_eq!(
             parse("算了,不需要了,取消 Maya这个任务。然后先把Maya关闭吧"),
             Some(Request::Replace("先把Maya关闭吧"))

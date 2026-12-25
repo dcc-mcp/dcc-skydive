@@ -358,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--exe",
         type=Path,
-        help="Path to dcc-buddy-voice executable (required for --doctor / --selftest)",
+        help="Path to dcc-skydive executable (required for --doctor / --selftest)",
     )
     parser.add_argument("--doctor", action="store_true", help="Run headless --doctor --json check")
     parser.add_argument(

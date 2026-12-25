@@ -43,19 +43,46 @@
       </div>
     </div>
     <div id="settings" class="scroll" hidden>
-      <label for="device" data-i18n="ui.mic.label">Microphone</label><select id="device"></select>
-      <div class="row" id="remoteTools"><button id="call" class="grow" data-icon="call" data-i18n="ui.call.label">Codex Live Call</button><button id="interrupt" data-icon="break" data-i18n="ui.interrupt">Interrupt</button></div>
-      <small id="audioHint" data-i18n="ui.audio_hint.default">Regular speech is transcribed locally. Live calls send audio to the service connected through CueMesh.</small>
-      <div class="row"><button id="configure" class="grow" data-i18n="ui.picker.default">Voice &amp; execution</button><button id="keysButton" data-i18n="ui.keys.button">Shortcuts</button></div>
-      <div class="row"><button id="direct" class="grow" aria-pressed="true" data-i18n="ui.direct.on">Direct · On</button><button id="sounds" aria-pressed="true" data-i18n="ui.sounds.on">UI sounds · On</button></div>
-      <small id="applyHint" data-i18n="ui.apply_hint.direct">Read-back form, font, and modeling edits run directly. Clicks, mouse/keyboard, and sensitive actions still confirm first.</small>
-      <div class="row"><button id="limit" class="grow" data-i18n="ui.limit.button">Limit to target</button><button id="list" data-i18n="ui.list">Show controls</button></div>
-      <small id="scope" data-i18n="ui.scope.default">Finds the app automatically and checks the target before editing.</small>
-      <div class="row"><label for="language" data-i18n="common.language.label">Language</label><select id="language" class="grow"><option value="auto" data-i18n="common.language.auto">Follow system</option><option value="en" data-i18n="common.language.en">English</option><option value="zh-CN" data-i18n="common.language.zh-CN">Simplified Chinese</option></select></div>
-      <small id="session"></small>
-      <small id="buildVersion"></small>
+      <div class="row settingsRow">
+        <span class="fieldIcon" data-icon="mic" title="Microphone" data-i18n-title="ui.mic.label"></span>
+        <select id="device" class="grow" aria-label="Microphone" data-i18n-aria-label="ui.mic.label"></select>
+        <div class="row compactTools" id="remoteTools">
+          <button id="call" class="icon toolIcon" data-icon="call" title="Codex Live Call" data-i18n-title="ui.call.title"></button>
+          <button id="interrupt" class="icon toolIcon" data-icon="break" title="Interrupt" data-i18n-title="ui.interrupt"></button>
+        </div>
+      </div>
+      <div class="iconGrid">
+        <button id="direct" class="tileBtn" aria-pressed="true" data-icon="bolt"><span id="directLabel" data-i18n="ui.direct.short_on">Direct</span></button>
+        <button id="sounds" class="tileBtn" aria-pressed="true" data-icon="volume"><span id="soundsLabel" data-i18n="ui.sounds.short">SFX</span></button>
+        <button id="keysButton" class="tileBtn" data-icon="keyboard" title="Shortcuts" data-i18n-title="ui.keys.button"><span data-i18n="ui.keys.short">Keys</span></button>
+        <button id="limit" class="tileBtn" data-icon="target" title="Limit to target" data-i18n-title="ui.limit.button"><span data-i18n="ui.limit.short">Scope</span></button>
+        <button id="list" class="tileBtn" data-icon="list" title="Show controls" data-i18n-title="ui.list"><span data-i18n="ui.list.short">Controls</span></button>
+      </div>
+      <div class="row settingsRow">
+        <span class="fieldIcon" data-icon="globe" title="Language" data-i18n-title="common.language.label"></span>
+        <select id="language" class="grow" aria-label="Language" data-i18n-aria-label="common.language.label"><option value="auto" data-i18n="common.language.auto">Follow system</option><option value="en" data-i18n="common.language.en">English</option><option value="zh-CN" data-i18n="common.language.zh-CN">Simplified Chinese</option></select>
+      </div>
+      <button id="configure" class="modelCard" title="Voice &amp; execution" data-i18n-title="ui.picker.default">
+        <div class="row modelCardTop">
+          <span class="cardIcon" data-icon="cpu"></span>
+          <div class="modelCardHead grow">
+            <strong id="modelSummaryName" data-i18n="ui.picker.default">Voice &amp; execution</strong>
+            <small id="modelSummarySub"></small>
+          </div>
+          <span class="cardChevron" data-icon="chevron"></span>
+        </div>
+        <div id="modelMetaPills" class="pillRow"></div>
+      </button>
+      <small id="scope" class="metaChip" hidden></small>
+      <div class="metaLine"><small id="session"></small><small id="buildVersion"></small></div>
+      <small id="audioHint" hidden data-i18n="ui.audio_hint.default">Regular speech is transcribed locally. Live calls send audio to the service connected through CueMesh.</small>
+      <small id="applyHint" hidden data-i18n="ui.apply_hint.direct">Read-back form, font, and modeling edits run directly. Clicks, mouse/keyboard, and sensitive actions still confirm first.</small>
     </div>
-    <div id="settingsFooter" class="row" hidden><button id="help" data-i18n="ui.help.button">Examples</button><span class="grow"></span><button id="exit" data-i18n="ui.exit">Quit DCC Buddy</button></div>
+    <div id="settingsFooter" class="row" hidden>
+      <button id="help" class="footBtn" data-icon="help" title="Examples" data-i18n-title="ui.help.button"><span data-i18n="ui.help.short">Examples</span></button>
+      <span class="grow"></span>
+      <button id="exit" class="footBtn dangerBtn" data-icon="power" title="Quit DCC Buddy" data-i18n-title="ui.exit"><span data-i18n="ui.exit.short">Quit</span></button>
+    </div>
     <div id="modelsPanel" class="scroll" hidden>
       <div id="sources" class="segments" aria-label="Voice source" data-i18n-aria-label="ui.models.sources_aria">
         <button id="inputLocal" data-route="local" data-i18n="ui.models.source_local">Local</button>
@@ -105,6 +132,12 @@
     <button id="noticeUndo" title="Undo last action" data-i18n-title="ui.undo.title" data-i18n="ui.undo.button" hidden>↶ Undo</button>
     <button class="icon" id="clear" title="Clear guide" data-i18n-title="ui.notice.clear" data-icon="close" hidden></button>
   </section>
+  <div id="execIsland" hidden role="status" aria-live="polite">
+    <div id="execOrb" aria-hidden="true"><i></i></div>
+    <button id="execText" class="grow" title="Expand panel" data-i18n-title="ui.island.expand"></button>
+    <button class="icon" id="execMic" title="Mute microphone" data-i18n-title="ui.mic.mute" data-icon="mic" hidden></button>
+    <button class="icon" id="execStop" title="Stop now" data-i18n-title="ui.label.stop" data-icon="stop"></button>
+  </div>
   <div id="island" hidden>
     <div id="orb" aria-hidden="true"><i></i></div>
     <span id="phase" role="status" aria-live="polite" class="grow"></span>

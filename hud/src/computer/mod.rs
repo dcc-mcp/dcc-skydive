@@ -40,10 +40,11 @@ use tokio::{
 pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol. // i18n-allow
 For subsequent live voice turns (voice_live_call), return ONLY one JSON object — NEVER plain text, even for status questions or acknowledgments. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. User speech is expected in Simplified Chinese (zh-CN) or English (en-US); always write ask/goal in Simplified Chinese (or English when the user speaks English). If a transcript is clearly garbled noise or an unrelated non-Chinese/non-English script with no actionable desktop goal, return {"ask":"刚才没听清，请用中文或英文再说一遍。"} instead of switching languages. Use the following routes in order. // i18n-allow
 1. If unsafe, ambiguous, a question, a status check, a password or a permission request: {"ask":"short answer or clarification"}.
-2. If the user asks for tasks on ANOTHER app or MULTIPLE apps while a task is running (or in one compound sentence), return {"mode":"enqueue","tasks":[{"app":"Blender","launch":true,"goal":"..."},{"app":"Chrome","launch":true,"goal":"..."}]} with ONE discrete per-app item per array element. Never merge different apps into one goal with app empty.
-3. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order. // i18n-allow
-4. For ONE spoken field and explicit literal value: {"app":"","goal":"verbatim transcript","edit":{"label":"exact spoken label","value":"exact new text","complete":true}}.
-5. For visual tasks, including creating and transferring objects: {"app":"spoken source application, or empty","launch":false,"goal":"entire original transcript","ask":""}. Set launch true only for explicit requests to start that app. Never discard later steps.
+2. If the user asks to end the voice call, hang up, or dismiss the assistant itself (NOT close an external desktop app): {"mode":"hangup"}.
+3. If the user asks for tasks on ANOTHER app or MULTIPLE apps while a task is running (or in one compound sentence), return {"mode":"enqueue","tasks":[{"app":"Blender","launch":true,"goal":"..."},{"app":"Chrome","launch":true,"goal":"..."}]} with ONE discrete per-app item per array element. Never merge different apps into one goal with app empty.
+4. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order. // i18n-allow
+5. For ONE spoken field and explicit literal value: {"app":"","goal":"verbatim transcript","edit":{"label":"exact spoken label","value":"exact new text","complete":true}}.
+6. For visual tasks, including creating and transferring objects: {"app":"spoken source application, or empty","launch":false,"goal":"entire original transcript","ask":""}. Set launch true only for explicit requests to start that app. Never discard later steps.
 Keep app empty unless explicitly named. For any later COMPUTER_USE screen turn follow the schema with the image. This protocol does not apply to ordinary text conversations."#;
 
 const KNOWN_APP_ALIASES: &[(&str, &str)] = &[
@@ -376,6 +377,7 @@ pub struct Updates {
     review: focus::Review,
     yield_seq: Arc<AtomicU64>,
     yield_done: Arc<AtomicU64>,
+    yield_demoted: Arc<std::sync::atomic::AtomicBool>,
     yield_notify: Arc<Notify>,
 }
 impl Default for Updates {
@@ -386,6 +388,7 @@ impl Default for Updates {
             review: focus::Review::default(),
             yield_seq: Arc::new(AtomicU64::new(0)),
             yield_done: Arc::new(AtomicU64::new(0)),
+            yield_demoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             yield_notify: Arc::new(Notify::new()),
         }
     }
@@ -394,11 +397,12 @@ impl Updates {
     pub fn next_yield_seq(&self) -> u64 {
         self.yield_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
-    pub fn acknowledge_yield(&self, seq: u64) {
+    pub fn acknowledge_yield(&self, seq: u64, did_demote: bool) {
+        self.yield_demoted.store(did_demote, Ordering::Release);
         self.yield_done.fetch_max(seq, Ordering::AcqRel);
         self.yield_notify.notify_waiters();
     }
-    async fn wait_yield_ack(&self, seq: u64) -> Result<()> {
+    async fn wait_yield_ack(&self, seq: u64) -> Result<bool> {
         let waited = tokio::time::timeout(Duration::from_millis(250), async {
             while self.yield_done.load(Ordering::Acquire) < seq {
                 let notified = self.yield_notify.notified();
@@ -414,7 +418,7 @@ impl Updates {
             crate::diag::record("computer.yield_ack_timeout", json!({"seq": seq}));
             bail!("{}", tr!("computer.yield_ack_timeout"));
         }
-        Ok(())
+        Ok(self.yield_demoted.load(Ordering::Acquire))
     }
     pub fn pending_focus(&self) -> bool {
         self.review.pending()
@@ -693,21 +697,49 @@ async fn wait_target_foreground(
     }
 }
 
+fn action_screen_point(step: &Step, rect: [i32; 4]) -> Option<[i32; 2]> {
+    if rect[2] <= 0 || rect[3] <= 0 {
+        return None;
+    }
+    let pt = match step {
+        Step::Click { point, .. }
+        | Step::DoubleClick { point }
+        | Step::RightClick { point }
+        | Step::MiddleClick { point }
+        | Step::Move { point }
+        | Step::Scroll { point, .. } => *point,
+        Step::Drag { from, .. } => *from,
+        _ => return None,
+    };
+    let x = rect[0] + ((i64::from(pt[0].min(999)) * i64::from(rect[2]) + 500) / 1000) as i32;
+    let y = rect[1] + ((i64::from(pt[1].min(999)) * i64::from(rect[3]) + 500) / 1000) as i32;
+    Some([x, y])
+}
+
 struct InputWindow<'a>(&'a Emit);
 impl<'a> InputWindow<'a> {
     /// Demote DCC Buddy's own floating window synchronously before reading a
     /// pre-input frame or dispatching mouse/keyboard input to `target_rect`.
+    /// When the top-center execution island does not overlap `action_point`
+    /// (and is capture-excluded), skip the post-demote DWM sleep completely.
     async fn acquire(
         emit: &'a Emit,
         updates: &Updates,
         target_rect: Option<[i32; 4]>,
+        action_point: Option<[i32; 2]>,
     ) -> Result<Self> {
         let seq = updates.next_yield_seq();
         let guard = Self(emit);
-        emit(json!({"op":"computer_yield","active":true,"seq":seq,"rect":target_rect}));
-        updates.wait_yield_ack(seq).await?;
+        emit(
+            json!({"op":"computer_yield","active":true,"seq":seq,"rect":target_rect,"point":action_point}),
+        );
+        let did_demote = updates.wait_yield_ack(seq).await?;
         #[cfg(windows)]
-        sleep(Duration::from_millis(16)).await;
+        if did_demote {
+            sleep(Duration::from_millis(16)).await;
+        }
+        #[cfg(not(windows))]
+        let _ = did_demote;
         Ok(guard)
     }
 }
@@ -1101,6 +1133,7 @@ enum SelectRoute {
     Target(Target, Option<u32>),
     Reply(String),
     Ignored,
+    Hangup,
 }
 
 impl Turn<'_> {
@@ -1138,6 +1171,21 @@ impl Turn<'_> {
     async fn select(&mut self, input: Goal, routing: Routing) -> Result<SelectRoute> {
         let mut windows_prefetched: Option<Vec<Target>> = None;
         let mut dest = match input {
+            // Already classified by the mid-turn duplex router: skip a second
+            // 8-20s LLM classification call when draining the task queue.
+            Goal::Routed { app, launch, text } => {
+                self.goal = text.clone();
+                Destination {
+                    controls: Vec::new(),
+                    edit: None,
+                    app,
+                    launch,
+                    goal: text,
+                    ask: String::new(),
+                    mode: String::new(),
+                    tasks: Vec::new(),
+                }
+            }
             // On an explicitly scoped window, audio and first observation
             // share one model turn. Never send that same clip again.
             Goal::Audio { wave, transcript } if routing.only.is_some() => {
@@ -1243,6 +1291,7 @@ impl Turn<'_> {
                         )
                         .await?;
                         match classified.kind {
+                            crate::duplex::DuplexKind::Hangup => return Ok(SelectRoute::Hangup),
                             crate::duplex::DuplexKind::Ignore
                             | crate::duplex::DuplexKind::Reply
                             | crate::duplex::DuplexKind::Stop => {
@@ -1317,6 +1366,7 @@ impl Turn<'_> {
                     .await?;
                     match classified.kind {
                         crate::duplex::DuplexKind::Ignore => return Ok(SelectRoute::Ignored),
+                        crate::duplex::DuplexKind::Hangup => return Ok(SelectRoute::Hangup),
                         crate::duplex::DuplexKind::Stop => {
                             bail!("{}", tr!("computer.duplex_stop"))
                         }
@@ -1368,6 +1418,9 @@ impl Turn<'_> {
                 }
             }
         };
+        if dest.mode.eq_ignore_ascii_case("hangup") {
+            return Ok(SelectRoute::Hangup);
+        }
         if !dest.ask.is_empty() {
             return Ok(SelectRoute::Reply(dest.ask));
         }
@@ -1615,7 +1668,7 @@ impl Turn<'_> {
             }
             let frame = {
                 let _clear = if self.exchange.is_some() || (after_input.is_none() && hud_started) {
-                    Some(InputWindow::acquire(self.emit, &self.updates, None).await?)
+                    Some(InputWindow::acquire(self.emit, &self.updates, None, None).await?)
                 } else {
                     None
                 };
@@ -1714,7 +1767,7 @@ impl Turn<'_> {
                 ));
             }
             if *actions == 0 {
-                prompt.push_str("\nPrefix this line with @\"literal app name\" (or @\"\" if unspecified) from the user's goal. If it differs from this window, ask instead of acting.");
+                prompt.push_str("\nPrefix this line with @\"literal app name\" (no square brackets, e.g. @\"Weixin.exe\" R click ...) or @\"\" if unspecified from the user's goal. If it differs from this window, ask instead of acting.");
                 if self.opening_wave.is_some() {
                     prompt.push_str(" The audio is the original request. The text is a tentative transcript. Preserve the full spoken task and all numbers. If the task is ambiguous, ask.");
                 }
@@ -2060,9 +2113,12 @@ impl Turn<'_> {
                 // Reasoning does not grant input. Synchronously demote our own
                 // floating HUD once per burst before replacing the observation and
                 // dispatching so dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
+                let action_pt = action_screen_point(&step_item.step, cur_rect);
                 if burst_clear.is_none() {
-                    burst_clear =
-                        Some(InputWindow::acquire(self.emit, &self.updates, Some(cur_rect)).await?);
+                    burst_clear = Some(
+                        InputWindow::acquire(self.emit, &self.updates, Some(cur_rect), action_pt)
+                            .await?,
+                    );
                 }
                 reclaim_self_focus(lease, self.mode, true).await?;
                 let can_reuse_post = sub_idx > 0
@@ -2289,10 +2345,12 @@ pub async fn run_decision(
         status(emit, &tr!("computer.understanding"));
         let (mut target, mut started) = match turn.select(goal, routing).await? {
             SelectRoute::Ignored => return Ok(decision::Decision::Ignored),
+            SelectRoute::Hangup => return Ok(decision::Decision::Hangup),
             SelectRoute::Reply(reply) => return Ok(decision::Decision::Reply(reply)),
             SelectRoute::Target(t, s) => (t, s),
         };
         let mut actions = 0;
+        let mut session_rebinds = 0u8;
         loop {
             running(turn.mode)?;
             decision::allowed_application(&target.app_name)?;
@@ -2316,6 +2374,43 @@ pub async fn run_decision(
                 outcome
             }
             .await;
+            if let Err(ref err) = result
+                && err.is::<cua::SessionInactive>()
+                && session_rebinds < 2
+            {
+                session_rebinds += 1;
+                let proc_name = decision::process(&target.app_name);
+                let old_hwnd = target.window_id;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut rebound = None;
+                while Instant::now() < deadline {
+                    running(turn.mode)?;
+                    if let Ok(list) = cua::windows().await {
+                        let same_app: Vec<&Target> = list
+                            .iter()
+                            .filter(|w| decision::process(&w.app_name) == proc_name)
+                            .collect();
+                        if let Some(found) = same_app
+                            .iter()
+                            .copied()
+                            .find(|w| w.window_id != old_hwnd)
+                            .or_else(|| same_app.first().copied())
+                        {
+                            rebound = Some(found.clone());
+                            break;
+                        }
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                }
+                if let Some(next_target) = rebound {
+                    crate::diag::record(
+                        "cua.session_rebound",
+                        json!({"app": next_target.app_name, "hwnd": next_target.window_id, "attempt": session_rebinds}),
+                    );
+                    target = next_target;
+                    continue;
+                }
+            }
             if result.is_err()
                 && actions == 0
                 && !turn.input_attempted
@@ -2512,11 +2607,11 @@ mod tests {
                 let u = ack_updates.clone();
                 tokio::spawn(async move {
                     sleep(Duration::from_millis(5)).await;
-                    u.acknowledge_yield(seq);
+                    u.acknowledge_yield(seq, true);
                 });
             }
         });
-        let guard = InputWindow::acquire(&emit, &updates, Some([10, 20, 1280, 720]))
+        let guard = InputWindow::acquire(&emit, &updates, Some([10, 20, 1280, 720]), None)
             .await
             .unwrap();
         assert_eq!(updates.yield_done.load(Ordering::Acquire), 1);
@@ -2536,7 +2631,7 @@ mod tests {
         let emit: Emit = Arc::new(move |val| {
             seen_cb.lock().unwrap().push(val);
         });
-        let result = InputWindow::acquire(&emit, &updates, Some([0, 0, 800, 600])).await;
+        let result = InputWindow::acquire(&emit, &updates, Some([0, 0, 800, 600]), None).await;
         assert!(result.is_err());
         let events = seen.lock().unwrap();
         assert_eq!(events.len(), 2);

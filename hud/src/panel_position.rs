@@ -1,6 +1,5 @@
 //! Move only our own panel when an exact desktop target would be obscured.
 //! Target and monitor rectangles must both be in physical desktop pixels.
-use crate::cua::WindowBounds;
 use tao::window::Window;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +35,16 @@ impl Rect {
             && other.y < self.y + self.height
     }
 
+    pub(super) fn contains_with_margin(self, px: i32, py: i32, margin: i64) -> bool {
+        let x = i64::from(px);
+        let y = i64::from(py);
+        x >= self.x - margin
+            && x <= self.x + self.width + margin
+            && y >= self.y - margin
+            && y <= self.y + self.height + margin
+    }
+
+    #[cfg(test)]
     fn nearest_clear_corner(self, area: Self, target: Self) -> Option<Self> {
         if !self.overlaps(target) || self.width + 48 > area.width || self.height + 120 > area.height
         {
@@ -53,40 +62,85 @@ impl Rect {
     }
 }
 
-pub(super) fn avoid(panel: &Window, bounds: &WindowBounds) -> Option<Rect> {
-    if !cfg!(windows) || bounds.width == 0 || bounds.height == 0 {
-        return None;
-    }
-    let target = Rect {
-        x: bounds.x?.into(),
-        y: bounds.y?.into(),
-        width: bounds.width.into(),
-        height: bounds.height.into(),
-    };
+/// Dock the panel at top-center of its current monitor for minimal
+/// Dynamic-Island-style execution feedback, returning the previous position.
+pub(super) fn dock_top_center(panel: &Window) -> Option<tao::dpi::PhysicalPosition<i32>> {
     let monitor = panel
         .current_monitor()
         .or_else(|| panel.primary_monitor())?;
     let origin = monitor.position();
     let size = monitor.size();
-    let area = Rect {
-        x: origin.x.into(),
-        y: origin.y.into(),
-        width: size.width.into(),
-        height: size.height.into(),
-    };
-    if let Some(next) = Rect::panel(panel)?.nearest_clear_corner(area, target) {
-        panel.set_outer_position(tao::dpi::PhysicalPosition::new(
-            i32::try_from(next.x).ok()?,
-            i32::try_from(next.y).ok()?,
-        ));
-        crate::timing::mark("panel_moved_clear");
+    let panel_size = panel.outer_size();
+    let prev = panel.outer_position().ok()?;
+    let x = origin.x + (size.width as i32 - panel_size.width as i32) / 2;
+    let y = origin.y + 8;
+    panel.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+    Some(prev)
+}
+
+/// Convert WebView logical region rects (`[x, y, w, h, r]`) into a physical
+/// desktop bounding rectangle so yield checks track the visible pill, not the
+/// invisible transparent window canvas.
+pub(super) fn shaped_bounds(panel: &Window, rects: &[[f64; 5]]) -> Option<Rect> {
+    if rects.is_empty() {
+        return None;
     }
-    Some(target)
+    let origin = panel
+        .inner_position()
+        .or_else(|_| panel.outer_position())
+        .ok()?;
+    let scale = panel.scale_factor();
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y, w, h, _] in rects {
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + w);
+        max_y = max_y.max(y + h);
+    }
+    if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    Some(Rect {
+        x: i64::from(origin.x) + (min_x * scale).round() as i64,
+        y: i64::from(origin.y) + (min_y * scale).round() as i64,
+        width: ((max_x - min_x) * scale).round() as i64,
+        height: ((max_y - min_y) * scale).round() as i64,
+    })
 }
 
 pub(super) fn needs_yield(panel: &Window, target: Option<Rect>) -> bool {
     target
         .zip(Rect::panel(panel))
+        .is_none_or(|(a, b)| a.overlaps(b))
+}
+
+/// Only demote the floating window when an action could actually collide with
+/// its visible shaped footprint. In docked top-center execution mode the panel
+/// has `WDA_EXCLUDEFROMCAPTURE`, so frame reads, keyboard steps, and pointer
+/// actions away from the pill never stall for a panel yield.
+pub(super) fn needs_yield_for_action(
+    panel: &Window,
+    shaped: Option<Rect>,
+    target: Option<Rect>,
+    action_point: Option<[i32; 2]>,
+    exec_docked: bool,
+) -> bool {
+    if exec_docked {
+        return match shaped {
+            Some(pill) => {
+                action_point.is_some_and(|[px, py]| pill.contains_with_margin(px, py, 28))
+            }
+            None => needs_yield(panel, target),
+        };
+    }
+    target
+        .zip(shaped.or_else(|| Rect::panel(panel)))
         .is_none_or(|(a, b)| a.overlaps(b))
 }
 
@@ -125,5 +179,19 @@ mod tests {
             prior.nearest_clear_corner(external, target).unwrap().x,
             -2336
         );
+    }
+
+    #[test]
+    fn top_center_island_only_yields_for_points_near_pill() {
+        let pill = Rect {
+            x: 820,
+            y: 14,
+            width: 280,
+            height: 44,
+        };
+        assert!(pill.contains_with_margin(960, 36, 28));
+        assert!(pill.contains_with_margin(800, 70, 28));
+        assert!(!pill.contains_with_margin(960, 420, 28));
+        assert!(!pill.contains_with_margin(300, 36, 28));
     }
 }

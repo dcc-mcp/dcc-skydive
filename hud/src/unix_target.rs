@@ -4,6 +4,9 @@ use tao::{
     window::Window,
 };
 
+pub fn set_capture_excluded(_window: &Window, _excluded: bool) -> bool {
+    false
+}
 pub fn configure_overlay(window: &Window) {
     window
         .set_ignore_cursor_events(true)

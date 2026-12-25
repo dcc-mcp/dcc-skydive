@@ -231,6 +231,7 @@ enum Command {
         speaking: bool,
     },
     Undo,
+    ExpandIsland,
     QuickModel {
         agent: String,
         model: String,
@@ -312,8 +313,11 @@ struct App {
     undo_epoch: u64,
     undo_cancel: Option<tokio::sync::watch::Sender<bool>>,
     duplex: duplex::Gate,
-    task_queue: std::collections::VecDeque<String>,
+    task_queue: std::collections::VecDeque<task_queue::QueuedTask>,
     last_computer_activity: Option<Instant>,
+    exec_docked: bool,
+    saved_panel_pos: Option<PhysicalPosition<i32>>,
+    shaped_rect: Option<panel_position::Rect>,
 }
 
 impl App {
@@ -363,6 +367,30 @@ impl App {
     }
     fn warn(&self, message: &str) {
         self.show(json!({"op":"warning","message":message}));
+    }
+    fn enter_exec_island(&mut self) {
+        if self.exec_docked {
+            return;
+        }
+        self.saved_panel_pos = panel_position::dock_top_center(&self.panel);
+        platform::set_capture_excluded(&self.panel, true);
+        self.exec_docked = true;
+        if !self.yielded && !self.hidden_for_input {
+            platform::ensure_topmost(&self.panel);
+        }
+        self.show(json!({"op":"exec_island","active":true}));
+    }
+    fn exit_exec_island(&mut self) {
+        if !self.exec_docked {
+            return;
+        }
+        self.exec_docked = false;
+        platform::set_capture_excluded(&self.panel, false);
+        if let Some(prev) = self.saved_panel_pos.take() {
+            self.panel.set_outer_position(prev);
+            place_on_screen(&self.panel, false);
+        }
+        self.show(json!({"op":"exec_island","active":false}));
     }
     fn clear(&mut self) {
         self.hide = None;
@@ -538,6 +566,7 @@ impl App {
             self.prior = Some((t.pid, t.window_id));
         }
         self.clear_draft();
+        self.exit_exec_island();
         self.restore_panel();
         self.scope = None;
         self.bound = false;
@@ -981,11 +1010,21 @@ impl App {
     /// Physical keyboard/mouse input is a single shared resource, so tasks run
     /// back-to-back, but the user never has to wait to speak the next request.
     fn enqueue_task(&mut self, goal: String) {
+        self.enqueue_routed_task(goal, None, false);
+    }
+    fn enqueue_routed_task(&mut self, goal: String, app: Option<String>, launch: bool) {
         let goal = goal.trim().to_owned();
         if goal.is_empty() {
             return;
         }
-        match task_queue::push(&mut self.task_queue, goal.clone()) {
+        match task_queue::push_task(
+            &mut self.task_queue,
+            task_queue::QueuedTask {
+                goal: goal.clone(),
+                app,
+                launch,
+            },
+        ) {
             Some(position) => {
                 diag::record(
                     "task_queue.enqueued",
@@ -1007,14 +1046,14 @@ impl App {
         {
             return;
         }
-        let Some(goal) = self.task_queue.pop_front() else {
+        let Some(queued) = self.task_queue.pop_front() else {
             return;
         };
         diag::record(
             "task_queue.started",
-            json!({"goal": diag::preview(&goal, 72), "remaining": self.task_queue.len()}),
+            json!({"goal": diag::preview(&queued.goal, 72), "remaining": self.task_queue.len()}),
         );
-        self.show(json!({"op":"task_queue","count":self.task_queue.len(),"started":goal}));
+        self.show(json!({"op":"task_queue","count":self.task_queue.len(),"started":queued.goal}));
         let routing = decision::Routing {
             known: None,
             only: self.only,
@@ -1022,10 +1061,18 @@ impl App {
             from_file: false,
             replacement: false,
         };
+        let goal = match queued.app {
+            Some(app) => decision::Goal::Routed {
+                app,
+                launch: queued.launch,
+                text: queued.goal,
+            },
+            None => decision::Goal::Text(queued.goal),
+        };
         if self.prefs.direct && (self.prefs.computer || self.prefs.share_text) {
-            self.plan_with_permission(decision::Goal::Text(goal), routing, self.prefs.computer);
+            self.plan_with_permission(goal, routing, self.prefs.computer);
         } else {
-            self.plan(decision::Goal::Text(goal), routing);
+            self.plan(goal, routing);
         }
     }
     fn plan_with_permission(
@@ -1052,6 +1099,7 @@ impl App {
         self.busy = true;
         let goal_text = match &goal {
             decision::Goal::Text(words)
+            | decision::Goal::Routed { text: words, .. }
             | decision::Goal::VisualCall { text: words, .. }
             | decision::Goal::Audio {
                 transcript: words, ..
@@ -1145,6 +1193,7 @@ impl App {
         self.guide_yielded = false;
         self.computer_updates = None;
         self.executing = false;
+        self.exit_exec_island();
         self.last_computer_activity = Some(Instant::now());
         match result {
             Ok(decision::Decision::Computer(outcome)) => {
@@ -1270,6 +1319,10 @@ impl App {
                     Ok(decision::Decision::Ignored) => {
                         self.clear();
                         self.show(json!({"op":"ignored"}));
+                    }
+                    Ok(decision::Decision::Hangup) => {
+                        self.clear();
+                        self.command(Command::Hangup)?;
                     }
                     Ok(decision::Decision::Reply(message)) => {
                         self.clear();
@@ -1596,6 +1649,9 @@ impl App {
             Command::Undo => {
                 self.trigger_undo(1, None)?;
             }
+            Command::ExpandIsland => {
+                self.exit_exec_island();
+            }
             Command::QuickModel { agent, model } => {
                 ensure!(
                     !self.busy && !self.pending && !self.remote,
@@ -1660,7 +1716,10 @@ impl App {
                     self.show(json!({"op":"draft_cleared"}))
                 }
             }
-            Command::Shape { rects } => platform::shape(&self.panel, &rects),
+            Command::Shape { rects } => {
+                platform::shape(&self.panel, &rects);
+                self.shaped_rect = panel_position::shaped_bounds(&self.panel, &rects);
+            }
             Command::Drag => {
                 let _ = self.panel.drag_window();
             }
@@ -1732,6 +1791,15 @@ impl App {
             }
             Command::Hangup => {
                 self.clear_draft();
+                if !self.task_queue.is_empty() {
+                    self.task_queue.clear();
+                    self.show(json!({"op":"task_queue","count":0}));
+                }
+                self.duplex.cancel_all();
+                if self.busy || self.planning.is_some() || self.computer_updates.is_some() {
+                    self.withdraw(false, false);
+                }
+                self.exit_exec_island();
                 if matches!(self.voice_kind, "rtc" | "ptt" | "mic" | "sample") {
                     self.stop_voice(Mode::Hangup)
                 }
@@ -1878,8 +1946,15 @@ impl App {
                             platform::overlay(&self.guide, Some(rect));
                         }
                     }
-                    let yield_now =
-                        active && panel_position::needs_yield(&self.panel, self.work_area);
+                    let action_pt = serde_json::from_value::<[i32; 2]>(value["point"].clone()).ok();
+                    let yield_now = active
+                        && panel_position::needs_yield_for_action(
+                            &self.panel,
+                            self.shaped_rect,
+                            self.work_area,
+                            action_pt,
+                            self.exec_docked,
+                        );
                     if yield_now || yield_now != self.yielded {
                         platform::yield_pointer(&self.panel, yield_now);
                         self.yielded = yield_now;
@@ -1888,7 +1963,7 @@ impl App {
                         platform::ensure_topmost(&self.panel);
                     }
                     if let Some(seq) = value["seq"].as_u64() {
-                        updates.acknowledge_yield(seq);
+                        updates.acknowledge_yield(seq, yield_now);
                     }
                 } else if !active {
                     if self.yielded {
@@ -1918,14 +1993,26 @@ impl App {
                 self.work_area =
                     serde_json::from_value::<cua::WindowBounds>(value["bounds"].clone())
                         .ok()
-                        .and_then(|bounds| panel_position::avoid(&self.panel, &bounds));
-                if !self.yielded && !self.hidden_for_input {
-                    platform::ensure_topmost(&self.panel);
-                }
+                        .and_then(|bounds| {
+                            (bounds.width > 0 && bounds.height > 0)
+                                .then(|| {
+                                    panel_position::Rect::from_rect([
+                                        bounds.x?,
+                                        bounds.y?,
+                                        bounds.width as i32,
+                                        bounds.height as i32,
+                                    ])
+                                })
+                                .flatten()
+                        });
+                self.enter_exec_island();
                 if let (Some(pid), Some(window)) = (value["pid"].as_u64(), value["window"].as_u64())
                 {
                     self.prior = Some((pid as u32, window))
                 }
+            }
+            "focus_review" => {
+                self.exit_exec_island();
             }
             "computer_status" | "listening" => {
                 if !self.yielded && !self.hidden_for_input {
@@ -2312,6 +2399,10 @@ impl App {
                     duplex::DuplexKind::Stop => {
                         self.withdraw(false, true);
                     }
+                    duplex::DuplexKind::Hangup => {
+                        self.command(Command::Hangup)?;
+                        return Ok(());
+                    }
                     duplex::DuplexKind::Undo => {
                         self.withdraw(false, false);
                         let followup = (!cls.goal.is_empty()).then_some(cls.goal);
@@ -2349,7 +2440,8 @@ impl App {
                             } else {
                                 cls.goal
                             };
-                            self.enqueue_task(new_goal);
+                            let app = (!cls.app.is_empty()).then_some(cls.app);
+                            self.enqueue_routed_task(new_goal, app, cls.launch);
                         }
                         self.drain_task_queue();
                     }
@@ -2813,6 +2905,9 @@ fn main() -> Result<()> {
         duplex: Default::default(),
         task_queue: Default::default(),
         last_computer_activity: None,
+        exec_docked: false,
+        saved_panel_pos: None,
+        shaped_rect: None,
     };
     event_loop.run(move |event, _, flow| {
         let result = match event {

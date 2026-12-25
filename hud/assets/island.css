@@ -78,6 +78,18 @@ small{color:var(--quiet);display:block;font-size:var(--dcc-type-12);line-height:
 #stop svg{fill:currentColor;width:14px}
 #unread{position:absolute;top:6px;right:7px;background:#4a9efa;width:6px;height:6px;border-radius:50%;box-shadow:0 0 0 1px #fffd}
 #island{display:flex;width:288px;height:44px;border-radius:24px;align-items:center;gap:2px;padding:4px 6px 4px 11px;background:rgba(24,28,36,.86);border:1px solid rgba(255,255,255,.08);animation:reveal var(--dcc-enter) var(--dcc-ease)}
+body.exec-island main{justify-content:flex-start;padding-top:6px}
+body.exec-island #sheet,body.exec-island #messages,body.exec-island #consent,body.exec-island #notice,body.exec-island #island,body.exec-island #buddyStatus,body.exec-island #pet,body.exec-island #tools,body.exec-island #petMenu{display:none!important}
+#execIsland{display:flex;align-items:center;gap:6px;min-width:216px;max-width:336px;height:38px;padding:3px 6px 3px 10px;border-radius:999px;background:rgba(12,15,22,.92);border:1px solid rgba(102,210,255,.28);box-shadow:0 8px 24px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.12);animation:reveal var(--dcc-enter) var(--dcc-ease)}
+#execOrb{flex:none;position:relative;width:18px;height:18px;border-radius:50%;background:linear-gradient(155deg,#0ea5e9 15%,#38f2ff 70%,#e6fbff);box-shadow:0 0 10px rgba(56,214,255,.72);animation:think var(--breath-act) ease-in-out var(--breath-sync) infinite}
+#execIsland[data-state=think] #execOrb{background:linear-gradient(155deg,#2563eb 15%,#7ea6ff 75%,#e6edff);box-shadow:0 0 10px rgba(126,166,255,.72);animation-duration:var(--breath-think)}
+#execText{background:transparent;min-height:28px;padding:0 4px;justify-content:flex-start;font-size:12.5px;font-weight:500;color:#eef8ff;text-align:left}
+#execText:hover:enabled{background:#ffffff12}
+#execIsland .icon{width:28px;height:28px}
+#execIsland svg{width:15px;height:15px}
+#execStop{background:#b62941;color:#fff}
+#execStop:hover:enabled{background:#d4344f}
+#execStop svg{fill:currentColor;width:11px;height:11px}
 #phase{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px;margin:0 4px}
 #island svg{stroke-width:1.65;width:17px;height:17px}
 #orb{--energy:0;--x:56%;--y:86%;--angle:0deg;--orb-top:#234fc8;--orb-mid:#638ef8;flex:none;position:relative;overflow:hidden;border-radius:50%;height:27px;width:27px;background:linear-gradient(160deg,var(--orb-top) 13%,var(--orb-mid) 61%,#e6edff);transform:scale(calc(.88 + .15 * var(--energy)));isolation:isolate}
@@ -131,6 +143,37 @@ header strong{padding-left:4px;font-size:15px}
 #menuExit{color:#fca5a5}
 #route{display:block;flex:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:11px/16px Consolas,monospace;user-select:text}
 #settings,#modelsPanel,#keys{padding:4px;display:flex;flex-direction:column;gap:10px}
+#settings{gap:8px}
+.settingsRow{gap:6px}
+.fieldIcon{width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;color:var(--quiet);flex:none}
+.fieldIcon svg{width:16px;height:16px}
+.compactTools{gap:4px}
+.toolIcon{width:32px;height:32px;border-radius:10px;background:var(--subtle)}
+.toolIcon svg{width:16px;height:16px}
+.iconGrid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.tileBtn{flex-direction:column;gap:3px;min-height:46px;padding:6px 4px;border-radius:12px;background:var(--subtle);font-size:11px;line-height:1.1;color:var(--quiet)}
+.tileBtn svg{width:16px;height:16px}
+.tileBtn[aria-pressed=true]{background:var(--dcc-active);color:var(--dcc-action);box-shadow:inset 0 0 0 1px rgba(102,210,255,.28)}
+.modelCard{width:100%;flex-direction:column;align-items:stretch;gap:7px;padding:10px 11px;border-radius:14px;background:rgba(13,18,27,.72);border:1px solid var(--edge);text-align:left;min-height:0}
+.modelCard:hover:enabled{background:rgba(24,33,48,.88);border-color:rgba(112,188,255,.35)}
+.modelCardTop{width:100%;gap:8px}
+.cardIcon{width:30px;height:30px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;background:var(--dcc-active);color:var(--dcc-action);flex:none}
+.cardIcon svg{width:16px;height:16px}
+.modelCardHead{display:flex;flex-direction:column;gap:1px;min-width:0}
+#modelSummaryName{font-size:13px;font-weight:600;color:var(--dcc-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#modelSummarySub{font-size:11px;line-height:1.25;color:var(--quiet);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cardChevron{color:var(--quiet);display:inline-flex;align-items:center;flex:none}
+.cardChevron svg{width:15px;height:15px}
+.pillRow{display:flex;flex-wrap:wrap;gap:5px}
+.metaPill{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:10.5px;line-height:1.3;background:#ffffff12;color:var(--quiet);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.metaPill.active{background:rgba(56,214,255,.16);color:#7dd3fc;border:1px solid rgba(56,214,255,.28)}
+.metaChip{padding:3px 8px;border-radius:8px;background:#ffffff0a;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metaLine{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px;font-family:Consolas,monospace}
+.metaLine small{font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.footBtn{min-height:30px;padding:4px 10px;border-radius:10px;font-size:12px}
+.footBtn svg{width:15px;height:15px}
+.dangerBtn{color:#fca5a5}
+.dangerBtn:hover:enabled{background:rgba(182,41,65,.28);color:#fff}
 #keys{flex:1;min-height:0}
 #settings>*,#modelsPanel>*,#keys>*{flex:none}
 #keys input{width:166px;font:13px/20px Consolas,monospace}

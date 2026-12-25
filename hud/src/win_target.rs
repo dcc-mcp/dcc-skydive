@@ -22,7 +22,7 @@ use windows_sys::Win32::{
         GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW,
         RemovePropW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SetPropW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TRANSPARENT,
     },
 };
@@ -62,11 +62,14 @@ fn process_is_voice_exe(pid: u32) -> bool {
         Path::new(&path)
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("dcc-buddy-voice.exe"))
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case("dcc-skydive.exe")
+                    || n.eq_ignore_ascii_case("dcc-buddy-voice.exe")
+            })
     }
 }
 
-/// Win32 window property placed exclusively on standalone `dcc-buddy-voice.exe`
+/// Win32 window property placed exclusively on standalone `dcc-skydive.exe`
 /// instances so `--target` / `--desktop` / `--voice-files` sessions are never
 /// retired when a new standalone window launches.
 const STANDALONE_PROP: &str = "DCCBuddy.Voice.Standalone";
@@ -147,7 +150,7 @@ unsafe extern "system" fn collect_voice_windows(hwnd: HWND, lparam: LPARAM) -> i
     1
 }
 
-/// Cooperatively close any previous standalone `dcc-buddy-voice.exe` window so
+/// Cooperatively close any previous standalone `dcc-skydive.exe` window so
 /// global hotkeys and the owned CueMesh service lock hand off cleanly across
 /// upgrades or accidental double-launches.
 pub fn retire_previous_standalone(title: &str) -> Vec<u32> {
@@ -167,7 +170,7 @@ pub fn retire_previous_standalone(title: &str) -> Vec<u32> {
         if !pids.contains(&pid) {
             pids.push(pid);
         }
-        // SAFETY: mark and send cooperative WM_CLOSE to a verified `dcc-buddy-voice.exe` top-level window.
+        // SAFETY: mark and send cooperative WM_CLOSE to a verified `dcc-skydive.exe` top-level window.
         unsafe {
             SetPropW(hwnd, retire_prop.as_ptr(), 1usize as _);
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -194,9 +197,21 @@ pub fn retire_previous_standalone(title: &str) -> Vec<u32> {
 /// Exclude a click-through overlay window from Windows screen capture
 /// (DWM/DXGI/WGC) so observation frames never contain our own reticle.
 pub fn exclude_from_capture(win: &Window) -> bool {
+    set_capture_excluded(win, true)
+}
+
+/// Dynamically toggle Windows screen-capture exclusion (DWM/DXGI/WGC) on
+/// our own floating window so the top-center execution island never appears
+/// in target observation frames while normal chat/idle views remain recordable.
+pub fn set_capture_excluded(win: &Window, excluded: bool) -> bool {
     let hwnd = win.hwnd() as _;
+    let affinity = if excluded {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
     // SAFETY: `win` owns `hwnd` for the duration of this synchronous call.
-    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 }
+    unsafe { SetWindowDisplayAffinity(hwnd, affinity) != 0 }
 }
 
 pub fn configure_overlay(win: &Window) {

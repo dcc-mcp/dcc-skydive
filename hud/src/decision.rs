@@ -32,9 +32,20 @@ enum Proposal {
 }
 pub enum Goal {
     Text(String),
-    Audio { wave: String, transcript: String },
+    Routed {
+        app: String,
+        launch: bool,
+        text: String,
+    },
+    Audio {
+        wave: String,
+        transcript: String,
+    },
     Live(String),
-    VisualCall { text: String, route: String },
+    VisualCall {
+        text: String,
+        route: String,
+    },
 }
 fn decode(raw: &str) -> Result<Proposal> {
     let cleaned = crate::computer::compact::strip_think_and_fence(raw)?;
@@ -54,6 +65,7 @@ pub enum Decision {
     ),
     Reply(String),
     Ignored,
+    Hangup,
     NeedsModel(String, Routing),
     Computer(crate::computer::Outcome),
 }
@@ -1332,7 +1344,7 @@ pub async fn resolve(
         ..
     } = routing;
     let text = match goal {
-        Goal::Text(text) => text,
+        Goal::Text(text) | Goal::Routed { text, .. } => text,
         Goal::Audio { wave: audio, .. } => {
             ensure!(
                 allow_model && crate::helium::selected(&agent.choice),

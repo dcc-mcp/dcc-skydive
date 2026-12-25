@@ -40,8 +40,8 @@ impl JpegProfile {
     }
     fn limits(self) -> (u32, &'static [u8], usize) {
         match self {
-            Self::Standard => (1440, &[72, 58, 44], 300_000),
-            Self::WeakNetwork => (1280, &[70, 54, 42], 220_000),
+            Self::Standard => (1280, &[68, 54, 42], 220_000),
+            Self::WeakNetwork => (1024, &[60, 48, 38], 140_000),
         }
     }
 }
@@ -278,7 +278,7 @@ impl Frame {
     /// Recheck locally first, still requiring an exact match for admission.
     pub async fn refresh(&self, lease: &mut Lease) -> Result<Self> {
         let mut next = Self::read(lease).await?;
-        for _ in 0..2 {
+        for _ in 0..1 {
             if self.same_surface(&next)
                 || self.size != next.size
                 || self.image.color() != next.image.color()
@@ -293,7 +293,7 @@ impl Frame {
                 break;
             }
             crate::timing::mark("rechecking_minor_change");
-            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             next = Self::read(lease).await?;
         }
         Ok(next)

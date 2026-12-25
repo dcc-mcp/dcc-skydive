@@ -53,6 +53,8 @@ pub enum DuplexKind {
     Undo,
     /// Natural spoken pause or stop ("先停一下别点了").
     Stop,
+    /// End the voice call or dismiss the assistant itself (never closes an external app).
+    Hangup,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -79,7 +81,7 @@ fn default_undo_steps() -> usize {
 
 const DUPLEX_PROMPT: &str = concat!(
     "COMPUTER_USE_DUPLEX_ROUTER. You are DCC Buddy's full-duplex voice & desktop semantic scheduler. No tools, shell, code, or markdown commentary. Return ONLY one single-line JSON object:\n",
-    "{\"kind\":\"execute\"|\"amend\"|\"enqueue\"|\"switch_task\"|\"reply\"|\"ignore\"|\"undo\"|\"stop\",\"app\":\"target application display name or empty for current foreground window\",\"launch\":false,\"goal\":\"ASR-corrected complete actionable goal in user's language\",\"reply\":\"short natural answer or clarification if kind is reply\",\"tasks\":[],\"undo_steps\":1}\n\n",
+    "{\"kind\":\"execute\"|\"amend\"|\"enqueue\"|\"switch_task\"|\"reply\"|\"ignore\"|\"undo\"|\"stop\"|\"hangup\",\"app\":\"target application display name or empty for current foreground window\",\"launch\":false,\"goal\":\"ASR-corrected complete actionable goal in user's language\",\"reply\":\"short natural answer or clarification if kind is reply\",\"tasks\":[],\"undo_steps\":1}\n\n",
     "Rules:\n",
     "1. ASR Homophone & App Correction: Speech transcripts often contain homophones or clipped English names (e.g. \"打开本\"/\"打开 BLEND\" -> \"Blender\", \"玛雅\" -> \"Maya\", \"胡迪尼\" -> \"Houdini\", \"沙箱\" -> \"Windows Sandbox\"). Cross-reference `open_windows` to infer the intended app and write the clean, corrected full instruction in `goal` while preserving ALL user numbers, literal text, and sub-steps.\n", // i18n-allow
     "2. Implicit Browser / App Selection: If the user asks to visit a website, search GitHub/web, or check online info (e.g. \"帮我访问 GitHub 看今天热点项目\") and a browser (`Google Chrome` / `Microsoft Edge`) appears in `open_windows` (or needs opening), set `app` to that browser (\"chrome\" or \"msedge\") and `launch: true` only if no browser is open—NEVER leave a web task bound to an unrelated 3D DCC window like Blender!\n", // i18n-allow
@@ -92,6 +94,7 @@ const DUPLEX_PROMPT: &str = concat!(
     "   - `\"switch_task\"`: ONLY when the user explicitly abandons or replaces the current task (\"别弄 Maya 了，改成…\", \"算了，不做这个，先去…\", \"停下来换成…\"). Put the replacement app/goal as above.\n", // i18n-allow
     "   - `\"undo\"`: asks to undo/revert previous operation(s); set `undo_steps` (1..5) and optional replacement task in `goal`.\n",
     "   - `\"stop\"`: asks to stop, pause, or cancel the current execution.\n",
+    "   - `\"hangup\"`: user asks to end the voice call, hang up, or dismiss the assistant itself (e.g. \"结束通话\", \"挂断\", \"你退出吧\", \"你自己退出，不是退出微信\", \"hang up\").\n", // i18n-allow
     "   - `\"reply\"`: asks a pure conversational question; put a brief spoken answer in `reply`.\n",
     "6. Idle Routing (when `active_task` is null): use `\"execute\"` for actionable UI/app tasks (set `launch: true` ONLY when user asked to open/start an app or when opening a browser for an explicit web visit and none is open), `\"reply\"` for pure questions or genuinely ambiguous requests, `\"undo\"`, `\"stop\"`, or `\"ignore\"` for meaningless 1-3 word filler fragments.",
 );
@@ -169,14 +172,17 @@ pub async fn classify_turn(
         "open_windows": summarize_windows(windows),
     });
     let prompt = format!("{DUPLEX_PROMPT}\nInput: {payload}");
+    let started = std::time::Instant::now();
     let raw = decision::ask_router(agent, &prompt, mode, emit).await?;
     let decision = parse_router_json(&raw)?;
+    let classify_ms = started.elapsed().as_millis() as u64;
     crate::diag::record(
         "duplex.classified",
         json!({
             "kind": decision.kind,
             "app": decision.app,
             "launch": decision.launch,
+            "classify_ms": classify_ms,
             "raw": crate::diag::preview(raw_utterance, 72),
             "normalized_goal": crate::diag::preview(&decision.goal, 96),
         }),
@@ -271,6 +277,11 @@ The user said "呃帮我打开本创建十个随机的小球". In open_windows w
             parse_router_json(r#"{"kind":"ignore","app":"","launch":false,"goal":"","reply":""}"#)
                 .unwrap();
         assert_eq!(side.kind, DuplexKind::Ignore);
+
+        let hangup =
+            parse_router_json(r#"{"kind":"hangup","app":"","launch":false,"goal":"","reply":""}"#)
+                .unwrap();
+        assert_eq!(hangup.kind, DuplexKind::Hangup);
 
         let switch = parse_router_json(
             r#"{"kind":"switch_task","app":"chrome","launch":false,"goal":"在 Chrome 中访问 GitHub 查看今日热点项目"}"#,

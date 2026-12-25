@@ -23,6 +23,15 @@ impl std::fmt::Display for FocusLeft {
     }
 }
 impl std::error::Error for FocusLeft {}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionInactive;
+impl std::fmt::Display for SessionInactive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Computer Use session is not active")
+    }
+}
+impl std::error::Error for SessionInactive {}
 const fn digest(value: Option<&'static str>) -> &'static str {
     match value {
         Some(hash) => hash,
@@ -880,6 +889,20 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
             }
             .into());
         }
+        if v["code"] == "backend_unavailable"
+            && reason
+                .to_ascii_lowercase()
+                .contains("session is not active")
+        {
+            crate::diag::record(
+                "cua.session_inactive",
+                json!({
+                    "code": v["code"],
+                    "reason": crate::diag::preview(reason, 180),
+                }),
+            );
+            return Err(SessionInactive.into());
+        }
         if v["code"] == "interactive_desktop_unavailable"
             || reason.contains("InteractiveDesktopUnavailable")
         {
@@ -1224,6 +1247,14 @@ mod tests {
             unwrap_result(&wire, 1).unwrap_err().to_string(),
             tr!("computer.cua_desktop_unavailable_check")
         );
+    }
+    #[test]
+    fn inactive_session_maps_to_rebindable_error() {
+        let wire = json!({"id":7,"result":{"isError":true,"structuredContent":{
+            "code":"backend_unavailable",
+            "message":"BackendUnavailable: Computer Use session is not active"
+        }}});
+        assert!(unwrap_result(&wire, 7).unwrap_err().is::<SessionInactive>());
     }
     #[test]
     fn no_cross_target_or_stale_wire() {

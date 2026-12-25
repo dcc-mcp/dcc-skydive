@@ -17,7 +17,16 @@ const icons={
  send:'<path d="M12 19V5M5 12l7-7 7 7"/>',refresh:'<path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/>',
  call:'<path d="M6 3h3l2 6-3 2q1 3 5 5l2-3 6 2v3q0 3-3 3A17 17 0 0 1 3 6q0-3 3-3Z"/>',
  hangup:'<path d="M3 16Q1 14 3 12q9-8 18 0 2 2 0 4l-4 1-1-4q-4-2-8 0l-1 4z"/>',
- break:'<path d="M5 10v4M10 5v14M15 8v8M20 10v4"/>'
+ break:'<path d="M5 10v4M10 5v14M15 8v8M20 10v4"/>',
+ cpu:'<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/>',
+ keyboard:'<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>',
+ bolt:'<path d="M13 2 4 14h7l-1 8 10-12h-7z"/>',
+ target:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
+ list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+ globe:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+ help:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.8-2.5 2.2-2.5 4M12 17h.01"/>',
+ power:'<path d="M12 3v9M7.2 6.2a8 8 0 1 0 9.6 0"/>',
+ chevron:'<path d="m9 6 6 6-6 6"/>'
 }
 function icon(button,name){
  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
@@ -281,7 +290,9 @@ function panel(next=''){
  if(next==='keysPanel')renderKeys(hotkeys)
  if(next==='settings'){
    $('language').value=prefs.language||'auto'
-   $('audioHint').textContent=localOnly?t('ui.audio_hint.local_only'):!ready?t('ui.audio_hint.no_mic'):prefs.speech==='helium'?t('ui.audio_hint.helium'):prefs.speech==='codex'?t('ui.audio_hint.codex'):t('ui.audio_hint.local')
+   const audioHintText=localOnly?t('ui.audio_hint.local_only'):!ready?t('ui.audio_hint.no_mic'):prefs.speech==='helium'?t('ui.audio_hint.helium'):prefs.speech==='codex'?t('ui.audio_hint.codex'):t('ui.audio_hint.local')
+   $('audioHint').textContent=audioHintText
+   $('device').title=audioHintText
  }
  refresh()
 }
@@ -409,7 +420,7 @@ function consent(e){
  if(e)notice()
  shape()
 }
-let sampleOutput=false, queuedTasks=0, breathKey=''
+let sampleOutput=false, queuedTasks=0, breathKey='', execIslandActive=false
 const breathPeriods={listen:2800,think:1800,process:1800,act:1300,speak:1100}
 // Restart every breathing surface on one shared clock so the pet glow,
 // island orb and status dot rise and fall together.
@@ -470,7 +481,45 @@ function updatePhase(){
  $('island').dataset.state=state
  if($('phase').textContent!==text)$('phase').textContent=text
 }
+function syncExecIsland(){
+ document.body.classList.toggle('exec-island',execIslandActive)
+ $('execIsland').hidden=!execIslandActive
+ if(!execIslandActive)return
+ $('execIsland').dataset.state=(busy&&target)?'act':'think'
+ let text=activeStep?shortStep(activeStep,22):(target?shortStep(target.split(' · ')[0],18):t('ui.pill.working'))
+ if(queuedTasks>0)text=t('ui.island.queued_suffix',{text:shortStep(text,14),n:queuedTasks})
+ if($('execText').textContent!==text)$('execText').textContent=text
+ const showMic=listening||kind==='rtc'
+ $('execMic').hidden=!showMic
+ $('execMic').disabled=kind==='ptt'
+ if(showMic){
+   label('execMic',muted?t('ui.mic.unmute'):t('ui.mic.mute'))
+   $('execMic').setAttribute('aria-pressed',String(muted))
+   icon($('execMic'),muted?'mute':'mic')
+ }
+}
+function renderSettingsModelCard(agentPrefix,applyHintText){
+ const nameEl=$('modelSummaryName'), subEl=$('modelSummarySub'), pillsHost=$('modelMetaPills')
+ if(!nameEl||!subEl||!pillsHost)return
+ nameEl.textContent=choice.model||t('ui.models.default_model')
+ subEl.textContent=agentPrefix+(choice.agent&&choice.agent!==agentPrefix.toLowerCase()?' · '+choice.agent:'')
+ pillsHost.replaceChildren()
+ const addPill=(text,active=false)=>{
+   if(!text)return
+   const pill=document.createElement('span')
+   pill.className=active?'metaPill active':'metaPill'
+   pill.textContent=text
+   pillsHost.append(pill)
+ }
+ addPill(speechName(prefs.speech))
+ if(choice.effort)addPill(choice.effort)
+ if(choice.tier)addPill(choice.tier)
+ const useComputer=!!(prefs.computer||prefs.call_control)
+ addPill(useComputer?t('ui.computer.short_on'):(prefs.direct?t('ui.direct.short_on'):t('ui.direct.short_off')),useComputer)
+ $('configure').title=$('picker').textContent+' — '+applyHintText
+}
 function refresh(){
+ syncExecIsland()
  updatePhase()
  updateBuddyVisual()
  syncBreath()
@@ -516,6 +565,10 @@ function refresh(){
  $('interrupt').disabled=!localSpeaking&&(kind!=='rtc'||!listening)
  $('limit').disabled=blocked||!target||!!limit
  $('scope').textContent=limit?t('ui.limit.active',{pid:limit[0],hwnd:limit[1]}):target||t('ui.scope.default')
+ $('scope').hidden=!limit&&!target
+ const audioHintText=localOnly?t('ui.audio_hint.local_only'):!ready?t('ui.audio_hint.no_mic'):prefs.speech==='helium'?t('ui.audio_hint.helium'):prefs.speech==='codex'?t('ui.audio_hint.codex'):t('ui.audio_hint.local')
+ $('audioHint').textContent=audioHintText
+ $('device').title=audioHintText
  formatRouteText()
  $('route').hidden=!$('route').textContent||!['chat','settings'].includes(page)
  const isLocalAgent=['ollama','lm-studio','vllm','llama-cpp'].includes(choice.agent)
@@ -525,13 +578,18 @@ function refresh(){
  $('picker').textContent=speechName(prefs.speech)+' → '+brain+' ▾'
  $('picker').ariaLabel=t('ui.picker.aria')
  $('voice').title=voiceOn?t('ui.voice.stop'):nativeControl?t('ui.voice.start_codex_control_title',{brain}):prefs.speech==='codex'?t('ui.voice.start_codex',{brain}):prefs.speech==='helium'?t('ui.voice.start_helium'):t('ui.voice.start_local')
- $('direct').textContent=prefs.direct?t('ui.direct.on'):t('ui.direct.off')
- $('sounds').textContent=prefs.sounds?t('ui.sounds.on'):t('ui.sounds.off')
+ $('directLabel').textContent=prefs.direct?t('ui.direct.short_on'):t('ui.direct.short_off')
+ $('soundsLabel').textContent=t('ui.sounds.short')
+ icon($('sounds'),prefs.sounds?'volume':'silent')
+ $('sounds').title=prefs.sounds?t('ui.sounds.on'):t('ui.sounds.off')
  $('direct').setAttribute('aria-pressed',String(prefs.direct))
  $('sounds').setAttribute('aria-pressed',String(prefs.sounds))
- $('applyHint').textContent=prefs.call_control?t('ui.apply_hint.call_control'):prefs.computer?t('ui.apply_hint.computer'):prefs.direct?t('ui.apply_hint.direct'):t('ui.apply_hint.confirm')
+ const applyHintText=prefs.call_control?t('ui.apply_hint.call_control'):prefs.computer?t('ui.apply_hint.computer'):prefs.direct?t('ui.apply_hint.direct'):t('ui.apply_hint.confirm')
+ $('applyHint').textContent=applyHintText
+ $('direct').title=applyHintText
  showArmed()
  $('picker').title=$('picker').textContent
+ renderSettingsModelCard(agentPrefix,applyHintText)
  $('picker').hidden=$('configure').hidden=$('remoteTools').hidden=localOnly
  $('privacy').textContent=localOnly?t('ui.privacy.local_only'):exchange||(prefs.call_control?t('ui.privacy.call_control'):prefs.computer?t('ui.privacy.computer'):(prefs.direct?t('ui.privacy.direct'):t('ui.privacy.confirm'))+(prefs.speech==='local'&&!prefs.share_text?t('ui.privacy.local_ask'):''))
  $('privacy').title=$('privacy').textContent
@@ -785,6 +843,12 @@ window.receive=e=>{
      break
    case 'live_plan':responsePending=false;messagePart=null;break
    case 'binding':busy=true;target=e.name+' · '+e.pid;setMood('act',t('ui.result.connecting',{name:e.name}));break
+   case 'exec_island':
+     execIslandActive=!!e.active
+     if(execIslandActive)closeQuickOverlay()
+     syncExecIsland()
+     shape()
+     break
    case 'computer_bound':{
      busy=true;target=e.name+' · '+e.pid;cancelPendingAck()
      rawBinding=e.binding||'';formatRouteText()
@@ -1041,6 +1105,9 @@ $('pickClaude').onclick=()=>selectRuntime('claude-code')
 $('pickCodex').onclick=()=>selectRuntime('codex')
 $('shareText').onchange=describeRoute
 $('stop').onclick=()=>dispatch('stop')
+$('execStop').onclick=()=>$('stop').click()
+$('execMic').onclick=()=>$('mic').click()
+$('execText').onclick=()=>dispatch('expand_island')
 $('exit').onclick=()=>dispatch('close')
 $('mic').onclick=()=>dispatch('mute',{muted:!muted})
 $('speaker').onclick=()=>dispatch('output',{muted:!silent})

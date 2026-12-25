@@ -31,8 +31,8 @@ foreach ($sub in @('','model','cua','notices')) {
         Add-WixLine "<Component Id=""$component"" Guid=""$guid"" Win64=""yes"">"
         Add-WixLine "<RegistryValue Root=""HKCU"" Key=""Software\DccBuddy\Voice\Files"" Name=""$component"" Value=""1"" Type=""integer"" KeyPath=""yes"" />"
         Add-WixLine "<File Id=""f_$component"" Source=""$source"" Name=""$name"" />"
-        if ($name -eq 'dcc-buddy-voice.exe') {
-            Add-WixLine '<Shortcut Id="VoiceShortcut" Name="DCC Buddy Voice" Directory="ProgramMenuFolder" Target="[INSTALLDIR]dcc-buddy-voice.exe" WorkingDirectory="INSTALLDIR" Icon="Buddy.ico" />'
+        if ($name -eq 'dcc-skydive.exe') {
+            Add-WixLine '<Shortcut Id="VoiceShortcut" Name="DCC Buddy Voice" Directory="ProgramMenuFolder" Target="[INSTALLDIR]dcc-skydive.exe" WorkingDirectory="INSTALLDIR" Icon="Buddy.ico" />'
             Add-WixLine '<RemoveFolder Id="RemoveVoice" Directory="INSTALLDIR" On="uninstall" />'
             Add-WixLine '<RemoveFolder Id="RemoveRootIfEmpty" Directory="VoiceRoot" On="uninstall" />'
         }

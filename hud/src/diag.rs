@@ -249,7 +249,7 @@ fn recent_log_summary(path: &Path) -> Value {
     })
 }
 
-/// Headless environment & audio health report (`dcc-buddy-voice --doctor [--json]`).
+/// Headless environment & audio health report (`dcc-skydive --doctor [--json]`).
 pub fn doctor_report() -> Value {
     let inputs = audio_io::input_details();
     let default_input = inputs.iter().find(|d| d.is_default).cloned();
