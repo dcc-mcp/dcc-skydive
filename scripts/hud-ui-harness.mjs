@@ -379,6 +379,32 @@ const EVENT_REPLAY_SCENARIOS = [
       return null;
     })()`,
   },
+  {
+    id: '06-multi-task-queue-keeps-running-task',
+    label: 'A Second Task Spoken Mid-Run Is Queued (Not Cancelled) and Starts After Completion',
+    steps: [
+      { recv: { op: 'starting', kind: 'mic' } },
+      { recv: { op: 'listening', rtc: false, sample: false, fixture: true } },
+      { recv: { op: 'user', text: '打开 Maya 加载 DCC-MCP' } },
+      { recv: { op: 'working' } },
+      { recv: { op: 'computer_bound', name: 'maya.exe', pid: 4120, window: 77001, binding: 'provider=dcc-cua runtime=1.35.0 pid=4120 hwnd=77001' } },
+      { recv: { op: 'user', text: '打开浏览器搜索 DCC-MCP' } },
+      { recv: { op: 'task_queue', count: 1, added: '打开浏览器搜索 DCC-MCP', position: 1 } },
+      { js: `window.__phaseWhileQueued = document.getElementById('phase').textContent` },
+      { recv: { op: 'result', message: '已在 Maya 加载 DCC-MCP 插件', visual: true, actions: 3, warning: false, can_undo: true } },
+      { recv: { op: 'task_queue', count: 0, started: '打开浏览器搜索 DCC-MCP' } },
+      { recv: { op: 'working' } },
+    ],
+    verifyJs: `(() => {
+      const texts = Array.from(document.querySelectorAll('#timeline .bubble')).map(b => b.textContent);
+      if (!texts.some(t => t.includes('已排队'))) return 'Expected a queued-task note';
+      if (texts.some(t => t.includes('已停止'))) return 'Running task must not be stopped by a queued request';
+      if (!texts.some(t => t.includes('已在 Maya 加载'))) return 'Expected first task to complete';
+      if (!texts.some(t => t.includes('开始执行排队任务'))) return 'Expected queued task to start';
+      if (!String(window.__phaseWhileQueued).includes('待办 1')) return 'Expected island to show pending count, got ' + window.__phaseWhileQueued;
+      return null;
+    })()`,
+  },
 ];
 
 async function main() {

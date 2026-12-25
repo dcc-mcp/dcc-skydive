@@ -12,8 +12,11 @@ use tokio::{
 
 pub const VERSION: &str = "1.35.0";
 
-#[derive(Debug)]
-pub(crate) struct FocusLeft;
+#[derive(Debug, Default)]
+pub(crate) struct FocusLeft {
+    /// `true` when the runtime could not prove the input was withheld.
+    pub input_maybe_sent: bool,
+}
 impl std::fmt::Display for FocusLeft {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("焦点已离开授权窗口，已停止。请核对已发出的操作。")
@@ -615,14 +618,17 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
                     "details": v["details"],
                 }),
             );
-            crate::timing::mark(
-                if v.pointer("/details/input_sent").and_then(Value::as_str) == Some("not_sent") {
-                    "focus_left_before_input"
-                } else {
-                    "focus_left_check_effect"
-                },
-            );
-            return Err(FocusLeft.into());
+            let not_sent =
+                v.pointer("/details/input_sent").and_then(Value::as_str) == Some("not_sent");
+            crate::timing::mark(if not_sent {
+                "focus_left_before_input"
+            } else {
+                "focus_left_check_effect"
+            });
+            return Err(FocusLeft {
+                input_maybe_sent: !not_sent,
+            }
+            .into());
         }
         if v["code"] == "interactive_desktop_unavailable"
             || reason.contains("InteractiveDesktopUnavailable")

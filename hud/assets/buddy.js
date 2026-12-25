@@ -382,7 +382,20 @@ function consent(e){
  if(e)notice()
  shape()
 }
-let sampleOutput=false
+let sampleOutput=false, queuedTasks=0, breathKey=''
+const breathPeriods={listen:2800,think:1800,process:1800,act:1300,speak:1100}
+// Restart every breathing surface on one shared clock so the pet glow,
+// island orb and status dot rise and fall together.
+function syncBreath(){
+ const pet=$('pet').dataset.mood||''
+ const island=$('island').hidden?'':($('island').dataset.state||'')
+ const pill=$('buddyStatus').hidden?'':($('buddyStatus').dataset.mood||'')
+ const key=pet+'|'+island+'|'+pill
+ if(key===breathKey)return
+ breathKey=key
+ const period=breathPeriods[pet]||breathPeriods[island]||breathPeriods.listen
+ document.documentElement.style.setProperty('--breath-sync',-(Date.now()%period)+'ms')
+}
 function shortStep(text,max=24){
  const clean=String(text||'').replace(/\s+/g,' ').trim()
  return clean.length>max?clean.slice(0,max)+'…':clean
@@ -401,6 +414,7 @@ function updateBuddyVisual(){
    else if(effectiveMood==='speak')pillText='小模正在回复'
    else if(partialPreview&&page!=='chat')pillText='正在听 · '+partialPreview
  }
+ if(pillText&&queuedTasks>0&&busy)pillText=shortStep(pillText,18)+' · 待办 '+queuedTasks
  // Single-Island UI invariant: never stack #buddyStatus below #island, #sheet, or #notice!
  const showPill=!!pillText&&$('island').hidden&&$('sheet').hidden&&$('notice').hidden
  $('buddyStatus').hidden=!showPill
@@ -425,12 +439,14 @@ function updatePhase(){
  else if(partialPreview&&page!=='chat')text=shortStep(partialPreview,16)
  else if(activeMood==='done'&&activeStep)text=shortStep(activeStep,16)
  else if(localOnly&&localHint)text='仅支持本机指令'
+ if(queuedTasks>0&&busy)text=shortStep(text,12)+' · 待办 '+queuedTasks
  $('island').dataset.state=state
  if($('phase').textContent!==text)$('phase').textContent=text
 }
 function refresh(){
  updatePhase()
  updateBuddyVisual()
+ syncBreath()
  const voiceOn=!$('island').hidden
  const remote=kind==='rtc'||kind==='text'
  const blocked=busy||pending||remote
@@ -838,6 +854,16 @@ window.receive=e=>{
      sayDelayedAck(ack.spoken,240,{minGapMs:2600})
      break
    }
+   case 'task_queue':
+     queuedTasks=Number(e.count)||0
+     if(e.added){
+       log('已排队（第 '+e.position+' 个）· 当前任务完成后自动执行：'+shortStep(e.added,30),'note',false)
+       say('好的，排在后面，这个做完马上处理。',{priority:'normal',minGapMs:2000})
+     }else if(e.started){
+       lastUserText=e.started
+       log('开始执行排队任务 · '+shortStep(e.started,30),'note',false)
+     }
+     break
    case 'status':
      if(e.transient||busy){
        if(page==='chat')transientLog(msg)

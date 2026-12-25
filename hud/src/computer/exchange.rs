@@ -330,7 +330,7 @@ impl Stage {
             }
             sleep(Duration::from_millis(140)).await;
         }
-        let t = next.ok_or(cua::FocusLeft)?;
+        let t = next.ok_or_else(cua::FocusLeft::default)?;
         if t.window_id == lease.target.window_id {
             return Ok(false);
         }
@@ -497,6 +497,7 @@ pub(crate) async fn run(
         audio: false,
         opening_wave: None,
         input_attempted: false,
+        focus_recoveries: 0,
         goal: text,
         exchange: None,
     };

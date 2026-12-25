@@ -154,7 +154,7 @@ impl Frame {
             .and_then(Value::as_bool)
         {
             Some(true) => (),
-            Some(false) => return Err(crate::cua::FocusLeft.into()),
+            Some(false) => return Err(crate::cua::FocusLeft::default().into()),
             None => anyhow::bail!("无法验证目标窗口焦点，已停止"),
         }
         let geometry = &state["coordinate_space"];

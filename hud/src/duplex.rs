@@ -41,8 +41,11 @@ pub enum DuplexKind {
     Reply,
     /// Refine/amend the currently running task on the same target window.
     Amend,
-    /// Switch to a different application or start an unrelated new task mid-flight.
+    /// Explicitly abandon the running task and replace it with a new one.
     SwitchTask,
+    /// Keep the running task and schedule an additional independent task
+    /// (often on another application) to start as soon as the current one ends.
+    Enqueue,
     /// Execute a desktop or browser UI task (idle -> active).
     #[default]
     Execute,
@@ -73,7 +76,7 @@ fn default_undo_steps() -> usize {
 }
 
 const DUPLEX_PROMPT: &str = r#"COMPUTER_USE_DUPLEX_ROUTER. You are DCC Buddy's full-duplex voice & desktop semantic scheduler. No tools, shell, code, or markdown commentary. Return ONLY one single-line JSON object:
-{"kind":"execute"|"amend"|"switch_task"|"reply"|"ignore"|"undo"|"stop","app":"target application display name or empty for current foreground window","launch":false,"goal":"ASR-corrected complete actionable goal in user's language","reply":"short natural answer or clarification if kind is reply","undo_steps":1}
+{"kind":"execute"|"amend"|"enqueue"|"switch_task"|"reply"|"ignore"|"undo"|"stop","app":"target application display name or empty for current foreground window","launch":false,"goal":"ASR-corrected complete actionable goal in user's language","reply":"short natural answer or clarification if kind is reply","undo_steps":1}
 
 Rules:
 1. ASR Homophone & App Correction: Speech transcripts often contain homophones or clipped English names (e.g. "打开本"/"打开 BLEND" -> "Blender", "玛雅" -> "Maya", "胡迪尼" -> "Houdini", "沙箱" -> "Windows Sandbox"). Cross-reference `open_windows` to infer the intended app and write the clean, corrected full instruction in `goal` while preserving ALL user numbers, literal text, and sub-steps.
@@ -82,7 +85,8 @@ Rules:
 4. Mid-Execution Full-Duplex Routing (when `active_task` is non-null):
    - `"ignore"`: bystander chatter or backchannel; do NOT disturb `active_task`.
    - `"amend"`: refines or adds parameters to `active_task` inside the SAME application (e.g. "改成五个红色的", "半径调小一点"). Put the concise amendment in `goal`.
-   - `"switch_task"`: asks for a DIFFERENT application or a brand-new unrelated task (e.g. `active_task` is Blender, user says "再帮我打开 Windows 沙箱" or "帮我访问 GitHub 看今天热点项目"). Put the new target app in `app`, `launch` bool, and full new goal in `goal`.
+   - `"enqueue"` (DEFAULT for any new request): a brand-new independent task, usually on a DIFFERENT application, that should run IN ADDITION to `active_task` (e.g. `active_task` is Maya, user says "打开浏览器搜索 DCC-MCP", "再帮我打开 Windows 沙箱", "顺便访问 GitHub 看今天热点项目"). The current task keeps running; put the new target app in `app`, `launch` bool, and full new goal in `goal`.
+   - `"switch_task"`: ONLY when the user explicitly abandons or replaces the current task ("别弄 Maya 了，改成…", "算了，不做这个，先去…", "停下来换成…"). Put the replacement app/goal as above.
    - `"undo"`: asks to undo/revert previous operation(s); set `undo_steps` (1..5) and optional replacement task in `goal`.
    - `"stop"`: asks to stop, pause, or cancel the current execution.
    - `"reply"`: asks a pure conversational question; put a brief spoken answer in `reply`.

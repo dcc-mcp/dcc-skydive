@@ -328,6 +328,17 @@ impl Host {
                 "efforts":helium::LEVELS,"tiers":[],"choice":chosen}));
         }
         let mut models = vec![json!({"value":"","label":"使用运行器默认模型"})];
+        // CueMesh owns model discovery for every frontend. Prefer its unified
+        // catalog so this picker matches the desktop app exactly; older CueMesh
+        // builds without the endpoint fall back to the per-source merge below.
+        let unified = c
+            .get::<Value>(&format!("/api/v1/models/catalog?agent={id}"))
+            .await
+            .ok()
+            .filter(|u| u["models"].as_array().is_some_and(|m| !m.is_empty()));
+        if let Some(u) = &unified {
+            merge_unified_models(&mut models, u, id);
+        }
         if let Some(desktop) = &self.desktop
             && desktop.choice.agent == chosen.agent
         {
@@ -360,15 +371,54 @@ impl Host {
         if !chosen.model.is_empty() && !models.iter().any(|m| m["value"] == chosen.model) {
             models.push(json!({"value":chosen.model,"label":chosen.model,"provider":id}));
         }
+        let pick = |key: &str| -> Value {
+            let from_options = &o[key];
+            if from_options.as_array().is_some_and(|a| !a.is_empty()) {
+                return from_options.clone();
+            }
+            unified
+                .as_ref()
+                .map(|u| u[key].clone())
+                .unwrap_or(Value::Null)
+        };
         Ok(json!({
             "op": "catalog",
             "runtimes": runtimes,
             "models": models,
-            "efforts": o["efforts"],
-            "tiers": o["tiers"],
+            "efforts": pick("efforts"),
+            "tiers": pick("tiers"),
             "choice": chosen,
             "capabilities": capabilities,
+            "catalog_source": if unified.is_some() { "cuemesh_catalog" } else { "run_options" },
         }))
+    }
+}
+
+/// Append CueMesh unified-catalog models (deduplicated by value), tagging
+/// vision-capable entries the same way the picker already renders them.
+fn merge_unified_models(models: &mut Vec<Value>, unified: &Value, provider: &str) {
+    for item in unified["models"].as_array().into_iter().flatten() {
+        let Some(value) = item["value"].as_str().or_else(|| item.as_str()) else {
+            continue;
+        };
+        if value.is_empty() || value.len() > 200 || models.iter().any(|m| m["value"] == value) {
+            continue;
+        }
+        let base = item["label"]
+            .as_str()
+            .filter(|l| !l.is_empty())
+            .unwrap_or(value);
+        let label = if item["vision"] == true && !base.contains("[视觉]") {
+            format!("{base} [视觉]")
+        } else {
+            base.to_owned()
+        };
+        models.push(json!({
+            "value": value,
+            "label": label,
+            "provider": item["provider"].as_str().unwrap_or(provider),
+            "source": item["source"],
+        }));
     }
 }
 
@@ -622,6 +672,27 @@ async fn owned(native: bool) -> Result<Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_catalog_models_are_deduplicated_and_vision_tagged() {
+        let mut models = vec![
+            json!({"value":"","label":"使用运行器默认模型"}),
+            json!({"value":"sonnet","label":"Claude Sonnet"}),
+        ];
+        let unified = json!({"models":[
+            {"value":"sonnet","label":"dup","vision":true,"source":"run_options"},
+            {"value":"claude-opus-5-5","label":"Claude Opus 5.5","vision":true,"provider":"anthropic","source":"host_config"},
+            {"value":"qwen3:8b","label":"","vision":false,"source":"local_service"},
+            {"value":""}
+        ]});
+        merge_unified_models(&mut models, &unified, "claude-code");
+        assert_eq!(models.len(), 4);
+        assert_eq!(models[1]["label"], "Claude Sonnet");
+        assert_eq!(models[2]["label"], "Claude Opus 5.5 [视觉]");
+        assert_eq!(models[2]["provider"], "anthropic");
+        assert_eq!(models[3]["label"], "qwen3:8b");
+        assert_eq!(models[3]["provider"], "claude-code");
+    }
 
     #[test]
     fn changing_desktop_target_can_never_reuse_an_old_window() {

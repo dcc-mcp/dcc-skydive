@@ -430,6 +430,51 @@ async fn reclaim_self_focus(
 }
 
 const HUMAN_CURSOR_TAKEOVER_PX: i32 = 42;
+/// Consecutive focus losses the agent may absorb by refocusing and re-observing
+/// before handing control back to the user.
+const MAX_FOCUS_RECOVERIES: u8 = 3;
+
+fn focus_recovery_note(input_maybe_sent: bool) -> &'static str {
+    if input_maybe_sent {
+        "Focus left the target window during input; the last action may or may not have landed. Focus was restored. Re-verify on the new frame before repeating it."
+    } else {
+        "Focus left the target window before input; nothing was sent. Focus was restored. Inspect the new frame and continue."
+    }
+}
+
+impl Turn<'_> {
+    /// Absorb a transient focus loss (another window popped up, a notification
+    /// stole focus) by reactivating the authorized window and letting the model
+    /// re-decide from a fresh frame, instead of aborting the whole task.
+    async fn recover_focus(
+        &mut self,
+        lease: &mut Lease,
+        err: &anyhow::Error,
+        history: &mut compact::HistoryLog,
+    ) -> Result<bool> {
+        let Some(left) = err.downcast_ref::<cua::FocusLeft>() else {
+            return Ok(false);
+        };
+        if self.focus_recoveries >= MAX_FOCUS_RECOVERIES {
+            return Ok(false);
+        }
+        running(self.mode)?;
+        self.focus_recoveries += 1;
+        let maybe_sent = left.input_maybe_sent;
+        let _ = lease
+            .call("change_window_state", json!({"operation":"activate"}))
+            .await;
+        sleep(Duration::from_millis(180)).await;
+        timing::mark("focus_recovered");
+        crate::diag::record(
+            "focus.recovered",
+            json!({"attempt": self.focus_recoveries, "input_maybe_sent": maybe_sent}),
+        );
+        status(self.emit, "窗口焦点被切走，已重新聚焦，继续执行");
+        history.push(focus_recovery_note(maybe_sent).to_owned());
+        Ok(true)
+    }
+}
 
 fn cursor_moved_by_user(anchor: Option<(i32, i32)>) -> bool {
     if timing::enabled() {
@@ -651,6 +696,8 @@ struct Turn<'a> {
     audio: bool,
     opening_wave: Option<String>,
     input_attempted: bool,
+    /// Consecutive automatic focus recoveries; reset after a confirmed input.
+    focus_recoveries: u8,
     goal: String,
     exchange: Option<exchange::Stage>,
 }
@@ -776,6 +823,7 @@ impl Turn<'_> {
                         }
                         crate::duplex::DuplexKind::Execute
                         | crate::duplex::DuplexKind::Amend
+                        | crate::duplex::DuplexKind::Enqueue
                         | crate::duplex::DuplexKind::SwitchTask => {
                             self.goal = if classified.goal.is_empty() {
                                 text
@@ -961,14 +1009,23 @@ impl Turn<'_> {
                     None
                 };
                 if after_input.is_none() {
-                    reclaim_self_focus(lease, self.mode, !self.input_attempted).await?;
+                    reclaim_self_focus(lease, self.mode, true).await?;
                 }
-                match after_input.take() {
-                    Some(frame) => frame,
+                let observed = match after_input.take() {
+                    Some(frame) => Ok(frame),
                     None if self.exchange.is_some() => {
-                        Frame::settled(lease, previous.as_ref()).await?
+                        Frame::settled(lease, previous.as_ref()).await
                     }
-                    None => Frame::read(lease).await?,
+                    None => Frame::read(lease).await,
+                };
+                match observed {
+                    Ok(frame) => frame,
+                    Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
+                        previous = None;
+                        last_action = None;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 }
             };
             if !hud_started {
@@ -1345,8 +1402,15 @@ impl Turn<'_> {
                 // dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
                 let clear =
                     InputWindow::acquire(self.emit, &self.updates, Some(cur_frame.rect)).await;
-                reclaim_self_focus(lease, self.mode, !self.input_attempted).await?;
-                let fresh = cur_frame.refresh(lease).await?;
+                reclaim_self_focus(lease, self.mode, true).await?;
+                let fresh = match cur_frame.refresh(lease).await {
+                    Ok(fresh) => fresh,
+                    Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
+                        burst_aborted = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
                 running(self.mode)?;
                 let changed_goal = self.updates.merge(&mut self.goal);
                 if changed_goal
@@ -1383,18 +1447,23 @@ impl Turn<'_> {
                         .await
                 } else {
                     lease.input_with_frame(&fresh.id, &action).await
-                }
-                .map_err(|e| {
-                    if e.is::<cua::FocusLeft>() {
-                        e
-                    } else {
-                        anyhow::anyhow!("本次输入未获回执，不会重试 · {e}")
+                };
+                let receipt = match receipt {
+                    Ok(r) => r,
+                    Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
+                        drop(clear);
+                        last_action = None;
+                        burst_aborted = true;
+                        break;
                     }
-                })?;
+                    Err(e) if e.is::<cua::FocusLeft>() => return Err(e),
+                    Err(e) => return Err(anyhow::anyhow!("本次输入未获回执，不会重试 · {e}")),
+                };
                 ensure!(
                     receipt["success"] == true && receipt["status"] == "succeeded",
                     "此次输入未获确认，已停止"
                 );
+                self.focus_recoveries = 0;
                 if self.exchange.is_some() {
                     timing::mark("dispatch_ack")
                 } else {
@@ -1489,6 +1558,7 @@ pub async fn run_decision(
         audio: matches!(goal, Goal::Audio { .. }),
         opening_wave: None,
         input_attempted: false,
+        focus_recoveries: 0,
         goal: String::new(),
         exchange: None,
     };
@@ -1550,6 +1620,19 @@ pub async fn run_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_recovery_tells_the_model_whether_input_may_have_landed() {
+        assert!(focus_recovery_note(false).contains("nothing was sent"));
+        assert!(focus_recovery_note(true).contains("Re-verify"));
+        let unsent = anyhow::Error::from(cua::FocusLeft::default());
+        assert!(
+            !unsent
+                .downcast_ref::<cua::FocusLeft>()
+                .unwrap()
+                .input_maybe_sent
+        );
+    }
 
     #[test]
     fn speech_punctuation_never_changes_literal_values_or_drops_a_suffix() {

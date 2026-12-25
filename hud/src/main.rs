@@ -27,6 +27,7 @@ mod preferences;
 mod recognizer;
 mod rollback;
 mod session;
+mod task_queue;
 mod timing;
 use dcc_skydive::keyboard as shortcut;
 mod voice;
@@ -231,6 +232,7 @@ struct App {
     partial_warmed_at: Option<Instant>,
     undo_epoch: u64,
     duplex_epoch: u64,
+    task_queue: std::collections::VecDeque<String>,
 }
 
 impl App {
@@ -404,6 +406,11 @@ impl App {
     }
     fn withdraw(&mut self, keep_input: bool, paused: bool) {
         self.preview = None;
+        if !keep_input && !self.task_queue.is_empty() {
+            // An explicit stop/cancel cancels everything the user lined up.
+            self.task_queue.clear();
+            self.show(json!({"op":"task_queue","count":0}));
+        }
         if !keep_input {
             self.visual_goal = None;
         }
@@ -824,6 +831,57 @@ impl App {
     }
     fn plan(&mut self, goal: decision::Goal, routing: decision::Routing) {
         self.plan_with_permission(goal, routing, false);
+    }
+    /// Line up an additional independent task without disturbing the running one.
+    /// Physical keyboard/mouse input is a single shared resource, so tasks run
+    /// back-to-back, but the user never has to wait to speak the next request.
+    fn enqueue_task(&mut self, goal: String) {
+        let goal = goal.trim().to_owned();
+        if goal.is_empty() {
+            return;
+        }
+        match task_queue::push(&mut self.task_queue, goal.clone()) {
+            Some(position) => {
+                diag::record(
+                    "task_queue.enqueued",
+                    json!({"position": position, "goal": diag::preview(&goal, 72)}),
+                );
+                self.show(json!({"op":"task_queue","count":self.task_queue.len(),"added":goal,"position":position}));
+            }
+            None => self.warn("排队任务已满或重复，请等当前任务完成后再说"),
+        }
+    }
+    fn drain_task_queue(&mut self) {
+        if self.task_queue.is_empty()
+            || self.busy
+            || self.pending
+            || self.planning.is_some()
+            || self.consent.waiting()
+            || self.remote
+            || self.closing.is_some()
+        {
+            return;
+        }
+        let Some(goal) = self.task_queue.pop_front() else {
+            return;
+        };
+        diag::record(
+            "task_queue.started",
+            json!({"goal": diag::preview(&goal, 72), "remaining": self.task_queue.len()}),
+        );
+        self.show(json!({"op":"task_queue","count":self.task_queue.len(),"started":goal}));
+        let routing = decision::Routing {
+            known: None,
+            only: self.only,
+            allow_model: !self.consent.locked() && (self.prefs.share_text || self.prefs.computer),
+            from_file: false,
+            replacement: false,
+        };
+        if self.prefs.direct && (self.prefs.computer || self.prefs.share_text) {
+            self.plan_with_permission(decision::Goal::Text(goal), routing, self.prefs.computer);
+        } else {
+            self.plan(decision::Goal::Text(goal), routing);
+        }
     }
     fn plan_with_permission(
         &mut self,
@@ -1912,7 +1970,15 @@ impl App {
                             }));
                         }
                     }
-                    duplex::DuplexKind::SwitchTask | duplex::DuplexKind::Execute => {
+                    duplex::DuplexKind::Enqueue | duplex::DuplexKind::Execute => {
+                        let new_goal = if cls.goal.is_empty() {
+                            value["raw"].as_str().unwrap_or_default().to_owned()
+                        } else {
+                            cls.goal
+                        };
+                        self.enqueue_task(new_goal);
+                    }
+                    duplex::DuplexKind::SwitchTask => {
                         let new_goal = if cls.goal.is_empty() {
                             value["raw"].as_str().unwrap_or_default().to_owned()
                         } else {
@@ -2344,12 +2410,24 @@ fn main() -> Result<()> {
         partial_warmed_at: None,
         undo_epoch: 0,
         duplex_epoch: 0,
+        task_queue: Default::default(),
     };
     event_loop.run(move |event, _, flow| {
         let result = match event {
             Event::UserEvent(EventMsg::Ui(cmd)) if app.closing.is_none() => app.command(cmd),
-            Event::UserEvent(EventMsg::Update(lane, value)) => app.update(lane, value),
-            Event::UserEvent(EventMsg::Decision(id, d)) => app.dispatch(id, d),
+            Event::UserEvent(EventMsg::Update(lane, value)) => {
+                let finished = task_queue::is_completion(&value);
+                let r = app.update(lane, value);
+                if finished {
+                    app.drain_task_queue();
+                }
+                r
+            }
+            Event::UserEvent(EventMsg::Decision(id, d)) => {
+                let r = app.dispatch(id, d);
+                app.drain_task_queue();
+                r
+            }
             Event::UserEvent(EventMsg::Reopen(context)) if app.closing.is_none() => {
                 app.clear_draft();
                 app.reveal_panel();
