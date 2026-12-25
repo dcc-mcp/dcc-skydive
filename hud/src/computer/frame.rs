@@ -24,6 +24,7 @@ static AUTO_WEAK_NETWORK: AtomicBool = AtomicBool::new(false);
 pub(crate) enum JpegProfile {
     Standard,
     WeakNetwork,
+    FastRoi,
 }
 
 impl JpegProfile {
@@ -42,6 +43,7 @@ impl JpegProfile {
         match self {
             Self::Standard => (1280, &[68, 54, 42], 220_000),
             Self::WeakNetwork => (1024, &[60, 48, 38], 140_000),
+            Self::FastRoi => (640, &[58, 46, 36], 60_000),
         }
     }
 }
@@ -103,7 +105,7 @@ impl RoiCrop {
                 *from = self.map_point(*from);
                 *to = self.map_point(*to);
             }
-            Step::Zoom { rect } => {
+            Step::Zoom { rect } | Step::LockRoi { rect } => {
                 let p1 = self.map_point([rect[0], rect[1]]);
                 let p2 = self.map_point([rect[2], rect[3]]);
                 *rect = [p1[0], p1[1], p2[0].max(p1[0] + 1), p2[1].max(p1[1] + 1)];
@@ -266,6 +268,33 @@ impl Frame {
                 return Ok(next);
             }
             prior = next;
+        }
+        Ok(prior)
+    }
+    /// Short animation-settle loop for locked ROI fast-loops (40 ms polls up
+    /// to 260 ms) so slide/merge transitions settle before capturing.
+    pub(super) async fn settled_fast(lease: &mut Lease, before: Option<&Self>) -> Result<Self> {
+        let started = std::time::Instant::now();
+        let mut prior = Self::read(lease).await?;
+        while started.elapsed() < Duration::from_millis(260) {
+            if before.is_some_and(|old| !old.same_surface(&prior))
+                && !diff_bytes_exceeds(
+                    before.expect("checked").image.as_bytes(),
+                    prior.image.as_bytes(),
+                    1024,
+                )
+            {
+                return Ok(prior);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let next = Self::read(lease).await?;
+            let changed_significantly = prior.size != next.size
+                || prior.image.color() != next.image.color()
+                || diff_bytes_exceeds(prior.image.as_bytes(), next.image.as_bytes(), 1024);
+            prior = next;
+            if !changed_significantly {
+                return Ok(prior);
+            }
         }
         Ok(prior)
     }
@@ -593,5 +622,37 @@ mod tests {
         }
         let detailed_img = DynamicImage::ImageRgba8(detailed);
         assert!(has_sufficient_detail(&detailed_img, [3840, 2160]));
+    }
+
+    #[test]
+    fn fast_roi_profile_stays_compact_and_roi_maps_roundtrip() {
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(960, 720, |x, y| {
+            let cell = ((x / 240) * 4 + (y / 180)) as u8;
+            let border = x % 240 < 6 || y % 180 < 6;
+            if border {
+                image::Rgba([40, 44, 52, 255])
+            } else {
+                image::Rgba([
+                    cell.wrapping_mul(37).wrapping_add(80),
+                    cell.wrapping_mul(23).wrapping_add(100),
+                    cell.wrapping_mul(53).wrapping_add(60),
+                    255,
+                ])
+            }
+        }));
+        let b64 = encode_jpeg(&img, [960, 720], JpegProfile::FastRoi).unwrap();
+        let weak = encode_jpeg(&img, [960, 720], JpegProfile::WeakNetwork).unwrap();
+        let decoded_len = (b64.len() * 3) / 4;
+        assert!(
+            decoded_len <= 60_000,
+            "FastRoi JPEG exceeded 60 KB: {decoded_len}"
+        );
+        assert!(decoded_len < (weak.len() * 3) / 4);
+        let roi = RoiCrop {
+            norm: [200, 150, 800, 850],
+        };
+        assert_eq!(roi.map_point([0, 0]), [200, 150]);
+        assert_eq!(roi.map_point([500, 500]), [500, 500]);
+        assert_eq!(roi.map_point([999, 999]), [799, 849]);
     }
 }

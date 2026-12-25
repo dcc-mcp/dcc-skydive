@@ -132,12 +132,30 @@
     <button id="noticeUndo" title="Undo last action" data-i18n-title="ui.undo.title" data-i18n="ui.undo.button" hidden>↶ Undo</button>
     <button class="icon" id="clear" title="Clear guide" data-i18n-title="ui.notice.clear" data-icon="close" hidden></button>
   </section>
-  <div id="execIsland" hidden role="status" aria-live="polite">
-    <div id="execOrb" aria-hidden="true"><i></i></div>
-    <button id="execText" class="grow" title="Expand panel" data-i18n-title="ui.island.expand"></button>
-    <button class="icon" id="execMic" title="Mute microphone" data-i18n-title="ui.mic.mute" data-icon="mic" hidden></button>
-    <button class="icon" id="execStop" title="Stop now" data-i18n-title="ui.label.stop" data-icon="stop"></button>
+  <div id="islandStack" hidden>
+    <div id="execIsland" role="status" aria-live="polite">
+      <div id="execOrb" aria-hidden="true"><i></i></div>
+      <button id="execText" class="grow" title="Expand panel" data-i18n-title="ui.island.expand"></button>
+      <span id="execModeBadge" class="islandBadge" hidden></span>
+      <button id="islandTimerChip" class="islandChip" hidden></button>
+      <button class="icon" id="execMic" title="Mute microphone" data-i18n-title="ui.mic.mute" data-icon="mic" hidden></button>
+      <button class="icon" id="execDrawerBtn" title="Schedules &amp; status" data-i18n-title="ui.island.drawer_toggle" data-icon="down"></button>
+      <button class="icon" id="execStop" title="Stop now" data-i18n-title="ui.label.stop" data-icon="stop"></button>
+    </div>
+    <div id="islandAlert" hidden role="alertdialog" aria-live="assertive">
+      <div class="row"><strong id="islandAlertTitle" class="grow"></strong></div>
+      <small id="islandAlertBody"></small>
+      <div class="row islandAlertBtns">
+        <button id="islandAlertDismiss" data-i18n="ui.island.dismiss">Got it</button>
+        <button id="islandAlertRun" class="primary" data-i18n="ui.island.run_now" hidden>Run now</button>
+      </div>
+    </div>
+    <div id="islandDrawer" hidden>
+      <div class="row drawerHead"><strong data-i18n="ui.island.schedules_title">Schedules</strong><span class="grow"></span><small id="islandDrawerCount"></small></div>
+      <div id="islandScheduleList" class="scroll"></div>
+    </div>
   </div>
+  <button id="restTimerChip" class="restChip" hidden></button>
   <div id="island" hidden>
     <div id="orb" aria-hidden="true"><i></i></div>
     <span id="phase" role="status" aria-live="polite" class="grow"></span>

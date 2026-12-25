@@ -52,6 +52,10 @@ pub(super) enum Step {
     Zoom {
         rect: [u16; 4],
     },
+    LockRoi {
+        rect: [u16; 4],
+    },
+    ClearRoi,
     Wait,
     Done {
         evidence: String,

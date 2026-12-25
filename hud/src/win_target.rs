@@ -235,6 +235,17 @@ pub fn ensure_topmost(win: &Window) {
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
 }
+pub fn rejoin_topmost(win: &Window) {
+    let hwnd = win.hwnd() as _;
+    let flags = SWP_NOACTIVATE
+        | SWP_NOMOVE
+        | SWP_NOSIZE
+        | windows_sys::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW;
+    // SAFETY: the owning event loop retains this live panel HWND.
+    unsafe {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
+}
 pub fn show_without_activation(win: &Window) {
     // SAFETY: the panel is still owned by this event loop.
     unsafe {

@@ -117,6 +117,56 @@ pub struct SessionSummary {
     pub title: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub struct ScheduleItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub target_app: Option<String>,
+    #[serde(default)]
+    pub requires_confirm: bool,
+    #[serde(default)]
+    pub run_at: Option<String>,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub one_shot: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_fired_at: Option<String>,
+    #[serde(default)]
+    pub fire_count: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct CreateScheduleRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_confirm: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_shot: Option<bool>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Handshake {
     pub runtime: RuntimeInfo,
@@ -410,6 +460,89 @@ impl Client {
             .map_err(|e| Error::Request {
                 method: "GET",
                 path,
+                detail: e.to_string(),
+            })
+    }
+
+    pub async fn list_schedules(&self) -> Result<Vec<ScheduleItem>, Error> {
+        let value: Value = self.get("/api/v1/schedules").await?;
+        let entries = value
+            .get("schedules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::InvalidResponse {
+                path: "/api/v1/schedules".into(),
+                detail: "missing schedules array".into(),
+            })?;
+        serde_json::from_value(Value::Array(entries.clone())).map_err(|err| {
+            Error::InvalidResponse {
+                path: "/api/v1/schedules".into(),
+                detail: err.to_string(),
+            }
+        })
+    }
+
+    pub async fn create_schedule(
+        &self,
+        req: &CreateScheduleRequest,
+    ) -> Result<ScheduleItem, Error> {
+        let body = serde_json::to_value(req).map_err(|err| Error::InvalidResponse {
+            path: "/api/v1/schedules".into(),
+            detail: err.to_string(),
+        })?;
+        let value: Value = self
+            .request("POST", "/api/v1/schedules", Some(body))
+            .await?;
+        let entry = value
+            .get("schedule")
+            .cloned()
+            .ok_or_else(|| Error::InvalidResponse {
+                path: "/api/v1/schedules".into(),
+                detail: "missing schedule object".into(),
+            })?;
+        serde_json::from_value(entry).map_err(|err| Error::InvalidResponse {
+            path: "/api/v1/schedules".into(),
+            detail: err.to_string(),
+        })
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<(), Error> {
+        let path = format!("/api/v1/schedules/{}", checked_id(id)?);
+        let _: Value = self.request("DELETE", &path, None).await?;
+        Ok(())
+    }
+
+    pub async fn fire_schedule(&self, id: &str) -> Result<ScheduleItem, Error> {
+        let path = format!("/api/v1/schedules/{}/fire", checked_id(id)?);
+        let value: Value = self.request("POST", &path, None).await?;
+        let entry = value
+            .get("schedule")
+            .cloned()
+            .ok_or_else(|| Error::InvalidResponse {
+                path: path.clone(),
+                detail: "missing schedule object".into(),
+            })?;
+        serde_json::from_value(entry).map_err(|err| Error::InvalidResponse {
+            path,
+            detail: err.to_string(),
+        })
+    }
+
+    /// Stream real-time SSE schedule snapshots and trigger events.
+    pub async fn open_schedule_events(&self) -> Result<reqwest::Response, Error> {
+        let path = "/api/v1/schedules/events";
+        let mut req = self
+            .http
+            .get(self.base.join(path).map_err(|_| Error::CrossOriginPath)?);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        req.header("Accept", "text/event-stream")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| Error::Request {
+                method: "GET",
+                path: path.into(),
                 detail: e.to_string(),
             })
     }

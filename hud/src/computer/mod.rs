@@ -614,7 +614,9 @@ fn hud_step_meta(step: &Step) -> HudStepMeta {
         Step::SetField(_) => (tr!("computer.badge_field"), None, None, None, None),
         Step::NumericFields(_) => (tr!("computer.badge_numbers"), None, None, None, None),
         Step::ExchangePath { .. } => (tr!("computer.badge_path"), None, None, None, None),
-        Step::Zoom { .. } => (tr!("computer.badge_zoom"), None, None, None, None),
+        Step::Zoom { .. } | Step::LockRoi { .. } | Step::ClearRoi => {
+            (tr!("computer.badge_zoom"), None, None, None, None)
+        }
         _ => (tr!("computer.badge_step"), None, None, None, None),
     }
 }
@@ -1126,8 +1128,23 @@ struct Turn<'a> {
     input_attempted: bool,
     /// Consecutive automatic focus recoveries; reset after a confirmed input.
     focus_recoveries: u8,
+    observe_only: bool,
     goal: String,
     exchange: Option<exchange::Stage>,
+}
+
+fn observe_only_blocks_step(observe_only: bool, step: &Step) -> bool {
+    observe_only
+        && !matches!(
+            step,
+            Step::Wait
+                | Step::Done { .. }
+                | Step::Ask { .. }
+                | Step::Reply { .. }
+                | Step::Zoom { .. }
+                | Step::LockRoi { .. }
+                | Step::ClearRoi
+        )
 }
 enum SelectRoute {
     Target(Target, Option<u32>),
@@ -1173,8 +1190,14 @@ impl Turn<'_> {
         let mut dest = match input {
             // Already classified by the mid-turn duplex router: skip a second
             // 8-20s LLM classification call when draining the task queue.
-            Goal::Routed { app, launch, text } => {
+            Goal::Routed {
+                app,
+                launch,
+                text,
+                observe_only,
+            } => {
                 self.goal = text.clone();
+                self.observe_only = observe_only;
                 Destination {
                     controls: Vec::new(),
                     edit: None,
@@ -1294,7 +1317,8 @@ impl Turn<'_> {
                             crate::duplex::DuplexKind::Hangup => return Ok(SelectRoute::Hangup),
                             crate::duplex::DuplexKind::Ignore
                             | crate::duplex::DuplexKind::Reply
-                            | crate::duplex::DuplexKind::Stop => {
+                            | crate::duplex::DuplexKind::Stop
+                            | crate::duplex::DuplexKind::Schedule => {
                                 let msg = if !cleaned.is_empty() && !cleaned.starts_with('{') {
                                     cleaned
                                 } else if !classified.reply.is_empty() {
@@ -1370,7 +1394,7 @@ impl Turn<'_> {
                         crate::duplex::DuplexKind::Stop => {
                             bail!("{}", tr!("computer.duplex_stop"))
                         }
-                        crate::duplex::DuplexKind::Reply => {
+                        crate::duplex::DuplexKind::Reply | crate::duplex::DuplexKind::Schedule => {
                             let msg = if classified.reply.is_empty() {
                                 classified.goal
                             } else {
@@ -1628,6 +1652,7 @@ impl Turn<'_> {
         let mut after_input: Option<Frame> = None;
         let mut cached_jpeg: Option<(frame::JpegProfile, String)> = None;
         let mut active_roi: Option<frame::RoiCrop> = None;
+        let mut locked_roi: Option<frame::RoiCrop> = None;
         let mut changed = false;
         let mut unchanged = 0;
         let mut consecutive_replies = 0u8;
@@ -1679,6 +1704,9 @@ impl Turn<'_> {
                     Some(frame) => Ok(frame),
                     None if self.exchange.is_some() => {
                         Frame::settled(lease, previous.as_ref()).await
+                    }
+                    None if locked_roi.is_some() && active_roi.is_none() => {
+                        Frame::settled_fast(lease, previous.as_ref()).await
                     }
                     None => Frame::read(lease).await,
                 };
@@ -1738,8 +1766,19 @@ impl Turn<'_> {
             } else {
                 cached_jpeg = None;
             }
-            let profile = frame::JpegProfile::current();
-            let jpeg_task = if let Some(roi) = active_roi {
+            let effective_roi = active_roi.or(locked_roi);
+            let profile = if locked_roi.is_some() && active_roi.is_none() {
+                frame::JpegProfile::FastRoi
+            } else {
+                frame::JpegProfile::current()
+            };
+            (self.emit)(json!({
+                "op": "island_mode",
+                "roi": effective_roi.is_some(),
+                "burst": false,
+                "coach": self.observe_only,
+            }));
+            let jpeg_task = if let Some(roi) = effective_roi {
                 Some(frame.spawn_roi_jpeg(roi, profile))
             } else if reuse_cached_jpeg
                 && cached_jpeg
@@ -1760,7 +1799,12 @@ impl Turn<'_> {
                 serde_json::to_string(&self.goal)?,
                 serde_json::to_string(history.as_slice())?
             );
-            if let Some(roi) = active_roi {
+            if self.observe_only {
+                prompt.push_str(
+                    "\nREAD_ONLY_COACH_MODE: Observe and give concise tactical advice with `reply` or `done`. NEVER click, drag, scroll, type, or press keys.",
+                );
+            }
+            if let Some(roi) = effective_roi {
                 let [x1, y1, x2, y2] = roi.norm;
                 prompt.push_str(&format!(
                     "\nACTIVE_ZOOM_ROI: [{x1},{y1}..{x2},{y2}]. The attached image is a 1:1 native-resolution zoomed crop of that region; output 0..999 coordinates relative to this zoomed image (the host maps them back to full-window pixels automatically), or use `R zoom 0 0 999 999 \"返回全景\"` to zoom out." // i18n-allow
@@ -1797,7 +1841,7 @@ impl Turn<'_> {
             let jpeg = match jpeg_task {
                 Some(handle) => {
                     let encoded = handle.await??;
-                    if active_roi.is_none() {
+                    if effective_roi.is_none() {
                         cached_jpeg = Some((profile, encoded.clone()));
                     }
                     encoded
@@ -1807,7 +1851,7 @@ impl Turn<'_> {
             timing::mark("frame_ready");
             let reply = self.think_step(&prompt, Some(&jpeg)).await?;
             let mut plan = compact::parse_plan(&reply)?;
-            if let Some(roi) = active_roi {
+            if let Some(roi) = effective_roi {
                 for item in &mut plan {
                     roi.unmap_step(&mut item.step);
                 }
@@ -1934,6 +1978,45 @@ impl Turn<'_> {
                 after_input = Some(frame);
                 continue;
             }
+            if let Step::LockRoi { rect } = next.step {
+                let roi = frame::RoiCrop { norm: rect };
+                if roi.is_full_window() {
+                    locked_roi = None;
+                    history.push(format!("Step {i}: Cleared locked ROI."));
+                } else {
+                    locked_roi = Some(roi);
+                    crate::diag::record("computer.roi_locked", json!({"rect": rect}));
+                    status(self.emit, &tr!("computer.roi_zoom", purpose = next.purpose));
+                    history.push(format!(
+                        "Step {i}: Locked ROI [{},{}..{},{}] ({}).",
+                        rect[0], rect[1], rect[2], rect[3], next.purpose
+                    ));
+                }
+                if let Some(ref memo) = turn_note {
+                    history.push(format!("[Working memory: {memo}]"));
+                }
+                prev_was_reply = true;
+                after_input = Some(frame);
+                continue;
+            }
+            if matches!(next.step, Step::ClearRoi) {
+                locked_roi = None;
+                active_roi = None;
+                history.push(format!("Step {i}: Cleared locked ROI."));
+                prev_was_reply = true;
+                after_input = Some(frame);
+                continue;
+            }
+            if observe_only_blocks_step(self.observe_only, &next.step) {
+                // Hard safety boundary: read-only coach mode never dispatches OS input.
+                let advice = if !next.purpose.trim().is_empty() {
+                    next.purpose.clone()
+                } else {
+                    tr!("computer.coach_blocked")
+                };
+                (self.emit)(json!({"op":"assistant","message":advice}));
+                return Ok((advice, false));
+            }
             active_roi = None;
             if matches!(next.step, Step::Wait) {
                 // Poll locally for a visible pixel/window change before paying
@@ -2048,6 +2131,12 @@ impl Turn<'_> {
             if burst_len > 1 {
                 timing::mark("burst_plan_started");
                 crate::diag::record("computer.burst", json!({"steps": burst_len}));
+                (self.emit)(json!({
+                    "op": "island_mode",
+                    "roi": effective_roi.is_some(),
+                    "burst": true,
+                    "coach": self.observe_only,
+                }));
             }
             let mut cur_frame_opt = Some(frame);
             let mut cur_is_post_step = true;
@@ -2339,6 +2428,7 @@ pub async fn run_decision(
             opening_wave: None,
             input_attempted: false,
             focus_recoveries: 0,
+            observe_only: false,
             goal: String::new(),
             exchange: None,
         };
@@ -2776,5 +2866,57 @@ mod tests {
         }
         let total_ms: u64 = WAIT_POLL_MS.iter().sum();
         assert!(total_ms >= 3000);
+    }
+
+    #[test]
+    fn observe_only_blocks_mutating_steps_but_allows_read_only_steps() {
+        assert!(observe_only_blocks_step(
+            true,
+            &Step::Click {
+                point: [100, 100],
+                modifiers: vec![],
+            }
+        ));
+        assert!(observe_only_blocks_step(
+            true,
+            &Step::Press { keys: "Up".into() }
+        ));
+        assert!(observe_only_blocks_step(
+            true,
+            &Step::Type { text: "hi".into() }
+        ));
+        assert!(!observe_only_blocks_step(
+            false,
+            &Step::Click {
+                point: [100, 100],
+                modifiers: vec![],
+            }
+        ));
+        assert!(!observe_only_blocks_step(
+            true,
+            &Step::Reply {
+                message: "tip".into(),
+                continue_task: true,
+            }
+        ));
+        assert!(!observe_only_blocks_step(
+            true,
+            &Step::Done {
+                evidence: "ok".into(),
+            }
+        ));
+        assert!(!observe_only_blocks_step(
+            true,
+            &Step::Zoom {
+                rect: [100, 100, 500, 500],
+            }
+        ));
+        assert!(!observe_only_blocks_step(
+            true,
+            &Step::LockRoi {
+                rect: [100, 100, 500, 500],
+            }
+        ));
+        assert!(!observe_only_blocks_step(true, &Step::ClearRoi));
     }
 }

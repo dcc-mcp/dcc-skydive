@@ -55,6 +55,30 @@ pub enum DuplexKind {
     Stop,
     /// End the voice call or dismiss the assistant itself (never closes an external app).
     Hangup,
+    /// Create, list, or cancel a persistent reminder or delayed action in CueMesh.
+    Schedule,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ScheduleIntent {
+    #[serde(default)]
+    pub op: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub delay_seconds: Option<u64>,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub target_app: String,
+    #[serde(default)]
+    pub requires_confirm: Option<bool>,
+    #[serde(default)]
+    pub cancel_query: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -73,6 +97,10 @@ pub struct TurnDecision {
     pub tasks: Vec<String>,
     #[serde(default = "default_undo_steps")]
     pub undo_steps: usize,
+    #[serde(default)]
+    pub observe_only: bool,
+    #[serde(default)]
+    pub schedule: Option<ScheduleIntent>,
 }
 
 fn default_undo_steps() -> usize {
@@ -81,7 +109,7 @@ fn default_undo_steps() -> usize {
 
 const DUPLEX_PROMPT: &str = concat!(
     "COMPUTER_USE_DUPLEX_ROUTER. You are DCC Buddy's full-duplex voice & desktop semantic scheduler. No tools, shell, code, or markdown commentary. Return ONLY one single-line JSON object:\n",
-    "{\"kind\":\"execute\"|\"amend\"|\"enqueue\"|\"switch_task\"|\"reply\"|\"ignore\"|\"undo\"|\"stop\"|\"hangup\",\"app\":\"target application display name or empty for current foreground window\",\"launch\":false,\"goal\":\"ASR-corrected complete actionable goal in user's language\",\"reply\":\"short natural answer or clarification if kind is reply\",\"tasks\":[],\"undo_steps\":1}\n\n",
+    "{\"kind\":\"execute\"|\"amend\"|\"enqueue\"|\"switch_task\"|\"reply\"|\"ignore\"|\"undo\"|\"stop\"|\"hangup\"|\"schedule\",\"app\":\"target application display name or empty for current foreground window\",\"launch\":false,\"observe_only\":false,\"goal\":\"ASR-corrected complete actionable goal in user's language\",\"reply\":\"short natural answer or clarification if kind is reply\",\"tasks\":[],\"undo_steps\":1,\"schedule\":null}\n\n",
     "Rules:\n",
     "1. ASR Homophone & App Correction: Speech transcripts often contain homophones or clipped English names (e.g. \"打开本\"/\"打开 BLEND\" -> \"Blender\", \"玛雅\" -> \"Maya\", \"胡迪尼\" -> \"Houdini\", \"沙箱\" -> \"Windows Sandbox\"). Cross-reference `open_windows` to infer the intended app and write the clean, corrected full instruction in `goal` while preserving ALL user numbers, literal text, and sub-steps.\n", // i18n-allow
     "2. Implicit Browser / App Selection: If the user asks to visit a website, search GitHub/web, or check online info (e.g. \"帮我访问 GitHub 看今天热点项目\") and a browser (`Google Chrome` / `Microsoft Edge`) appears in `open_windows` (or needs opening), set `app` to that browser (\"chrome\" or \"msedge\") and `launch: true` only if no browser is open—NEVER leave a web task bound to an unrelated 3D DCC window like Blender!\n", // i18n-allow
@@ -95,6 +123,8 @@ const DUPLEX_PROMPT: &str = concat!(
     "   - `\"undo\"`: asks to undo/revert previous operation(s); set `undo_steps` (1..5) and optional replacement task in `goal`.\n",
     "   - `\"stop\"`: asks to stop, pause, or cancel the current execution.\n",
     "   - `\"hangup\"`: user asks to end the voice call, hang up, or dismiss the assistant itself (e.g. \"结束通话\", \"挂断\", \"你退出吧\", \"你自己退出，不是退出微信\", \"hang up\").\n", // i18n-allow
+    "   - `\"schedule\"`: user creates, lists, or cancels a reminder or delayed/recurring task. Set `schedule` to `{\"op\":\"create\"|\"list\"|\"cancel\",\"kind\":\"remind\"|\"execute\",\"delay_seconds\":600,\"cron\":null,\"title\":\"short label\",\"prompt\":\"full text to remind or run\",\"target_app\":\"optional app\",\"requires_confirm\":true,\"cancel_query\":\"\"}`. For reminders (\"10分钟后提醒我喝水\") use `kind:\"remind\"`; for delayed actions (\"10分钟后给张三发微信说马上到\") use `kind:\"execute\",\"requires_confirm\":true`.\n", // i18n-allow
+    "   - `observe_only`: set `true` ONLY when the user asks for live read-only coaching, advice, or analysis without clicking or typing (e.g. \"帮我看这局怎么出装\", \"当教练只看不操作\").\n", // i18n-allow
     "   - `\"reply\"`: asks a pure conversational question; put a brief spoken answer in `reply`.\n",
     "6. Idle Routing (when `active_task` is null): use `\"execute\"` for actionable UI/app tasks (set `launch: true` ONLY when user asked to open/start an app or when opening a browser for an explicit web visit and none is open), `\"reply\"` for pure questions or genuinely ambiguous requests, `\"undo\"`, `\"stop\"`, or `\"ignore\"` for meaningless 1-3 word filler fragments.",
 );
@@ -312,5 +342,25 @@ The user said "呃帮我打开本创建十个随机的小球". In open_windows w
         assert!(is_pure_breath_filler("嗯"));
         assert!(!is_pure_breath_filler("所以我"));
         assert!(!is_pure_breath_filler("打开本"));
+    }
+
+    #[test]
+    fn parses_schedule_and_observe_only_decisions() {
+        let remind = parse_router_json(
+            r#"{"kind":"schedule","schedule":{"op":"create","kind":"remind","delay_seconds":600,"title":"喝水","prompt":"提醒我喝水"}}"#, // i18n-allow
+        )
+        .unwrap();
+        assert_eq!(remind.kind, DuplexKind::Schedule);
+        let s = remind.schedule.unwrap();
+        assert_eq!(s.op, "create");
+        assert_eq!(s.kind, "remind");
+        assert_eq!(s.delay_seconds, Some(600));
+
+        let coach = parse_router_json(
+            r#"{"kind":"execute","app":"chrome","observe_only":true,"goal":"看当前棋盘给出最优策略"}"#, // i18n-allow
+        )
+        .unwrap();
+        assert!(coach.observe_only);
+        assert_eq!(coach.kind, DuplexKind::Execute);
     }
 }

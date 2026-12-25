@@ -43,6 +43,7 @@
   "computer.app_not_verified": "未能核对指令中的应用，未执行",
   "computer.app_opening": "正在打开应用，后续任务已保留",
   "computer.app_outside_scope": "请求超出了指定应用",
+  "computer.coach_blocked": "只读陪玩模式：已拦截直接键鼠输入",
   "computer.app_wait_failed": "已请求打开应用，未取得唯一稳定的主窗口，后续操作未执行",
   "computer.app_wait_stopped": "已停止等待应用",
   "computer.audio_listen_stopped": "已停止听取指令",

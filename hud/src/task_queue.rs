@@ -12,6 +12,7 @@ pub struct QueuedTask {
     pub goal: String,
     pub app: Option<String>,
     pub launch: bool,
+    pub observe_only: bool,
 }
 
 /// Returns the 1-based position of the newly queued task, or `None` when the
@@ -95,6 +96,7 @@ mod tests {
                     goal: "给微信的仙女宝宝发一条消息".into(),
                     app: Some("Weixin.exe".into()),
                     launch: false,
+                    observe_only: false,
                 }
             ),
             Some(1)
@@ -106,6 +108,7 @@ mod tests {
                     goal: "给微信的仙女宝宝发一条消息。".into(),
                     app: Some("Weixin.exe".into()),
                     launch: false,
+                    observe_only: false,
                 }
             ),
             None

@@ -43,6 +43,7 @@
   "computer.app_not_verified": "Could not verify the app in the instruction; not executed",
   "computer.app_opening": "Opening application; your follow-up task is queued",
   "computer.app_outside_scope": "Request is outside the specified application",
+  "computer.coach_blocked": "Read-only coach mode: skipped direct input",
   "computer.app_wait_failed": "Launch requested, but no single stable main window was obtained; follow-up actions were not executed",
   "computer.app_wait_stopped": "Stopped waiting for the application",
   "computer.audio_listen_stopped": "Stopped listening for instructions",

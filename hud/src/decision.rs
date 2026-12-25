@@ -36,6 +36,7 @@ pub enum Goal {
         app: String,
         launch: bool,
         text: String,
+        observe_only: bool,
     },
     Audio {
         wave: String,

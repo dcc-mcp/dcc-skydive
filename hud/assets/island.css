@@ -79,12 +79,36 @@ small{color:var(--quiet);display:block;font-size:var(--dcc-type-12);line-height:
 #unread{position:absolute;top:6px;right:7px;background:#4a9efa;width:6px;height:6px;border-radius:50%;box-shadow:0 0 0 1px #fffd}
 #island{display:flex;width:288px;height:44px;border-radius:24px;align-items:center;gap:2px;padding:4px 6px 4px 11px;background:rgba(24,28,36,.86);border:1px solid rgba(255,255,255,.08);animation:reveal var(--dcc-enter) var(--dcc-ease)}
 body.exec-island main{justify-content:flex-start;padding-top:6px}
-body.exec-island #sheet,body.exec-island #messages,body.exec-island #consent,body.exec-island #notice,body.exec-island #island,body.exec-island #buddyStatus,body.exec-island #pet,body.exec-island #tools,body.exec-island #petMenu{display:none!important}
-#execIsland{display:flex;align-items:center;gap:6px;min-width:216px;max-width:336px;height:38px;padding:3px 6px 3px 10px;border-radius:999px;background:rgba(12,15,22,.92);border:1px solid rgba(102,210,255,.28);box-shadow:0 8px 24px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.12);animation:reveal var(--dcc-enter) var(--dcc-ease)}
+body.exec-island #sheet,body.exec-island #messages,body.exec-island #consent,body.exec-island #notice,body.exec-island #island,body.exec-island #buddyStatus,body.exec-island #pet,body.exec-island #tools,body.exec-island #petMenu,body.exec-island #restTimerChip{display:none!important}
+#islandStack{display:flex;flex-direction:column;align-items:center;gap:6px;width:368px}
+#execIsland{display:flex;align-items:center;gap:5px;min-width:236px;max-width:362px;height:38px;padding:3px 6px 3px 10px;border-radius:999px;background:rgba(12,15,22,.94);border:1px solid rgba(102,210,255,.28);box-shadow:0 8px 24px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.12);animation:reveal var(--dcc-enter) var(--dcc-ease)}
+#execIsland[data-state=coach]{border-color:rgba(52,211,153,.45)}
+#execIsland[data-state=alert]{border-color:rgba(251,191,36,.52)}
 #execOrb{flex:none;position:relative;width:18px;height:18px;border-radius:50%;background:linear-gradient(155deg,#0ea5e9 15%,#38f2ff 70%,#e6fbff);box-shadow:0 0 10px rgba(56,214,255,.72);animation:think var(--breath-act) ease-in-out var(--breath-sync) infinite}
 #execIsland[data-state=think] #execOrb{background:linear-gradient(155deg,#2563eb 15%,#7ea6ff 75%,#e6edff);box-shadow:0 0 10px rgba(126,166,255,.72);animation-duration:var(--breath-think)}
+#execIsland[data-state=coach] #execOrb{background:linear-gradient(155deg,#059669 15%,#34d399 75%,#ecfdf5);box-shadow:0 0 10px rgba(52,211,153,.72);animation-duration:var(--breath-listen)}
+#execIsland[data-state=alert] #execOrb{background:linear-gradient(155deg,#d97706 15%,#fbbf24 75%,#fef3c7);box-shadow:0 0 10px rgba(251,191,36,.78);animation-duration:var(--breath-speak)}
 #execText{background:transparent;min-height:28px;padding:0 4px;justify-content:flex-start;font-size:12.5px;font-weight:500;color:#eef8ff;text-align:left}
 #execText:hover:enabled{background:#ffffff12}
+.islandBadge{flex:none;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;letter-spacing:.02em;background:rgba(56,214,255,.18);color:#7dd3fc;border:1px solid rgba(56,214,255,.3)}
+.islandBadge.coach{background:rgba(52,211,153,.18);color:#6ee7b7;border-color:rgba(52,211,153,.32)}
+.islandChip,.restChip{flex:none;min-height:22px;padding:1px 7px;border-radius:999px;font-size:11px;font-family:Consolas,monospace;background:rgba(251,191,36,.16);color:#fde68a;border:1px solid rgba(251,191,36,.32);gap:4px}
+.islandChip:hover:enabled,.restChip:hover:enabled{background:rgba(251,191,36,.28)}
+.restChip svg,.islandChip svg{width:12px;height:12px}
+#islandAlert,#islandDrawer{width:348px;padding:10px 12px;border-radius:18px;background:rgba(13,17,26,.94);border:1px solid rgba(255,255,255,.12);box-shadow:0 10px 28px rgba(0,0,0,.48);animation:reveal var(--dcc-enter) var(--dcc-ease);display:flex;flex-direction:column;gap:7px}
+#islandAlert{border-color:rgba(251,191,36,.4)}
+#islandAlertTitle{font-size:13px;color:#fef3c7}
+#islandAlertBody{font-size:12px;line-height:1.4;color:#e5e7eb;white-space:pre-wrap;max-height:76px;overflow:auto}
+.islandAlertBtns{justify-content:flex-end}
+.islandAlertBtns button{min-height:28px;font-size:12px;padding:3px 11px;border-radius:999px}
+.drawerHead{padding:0 2px}
+.drawerHead strong{font-size:12.5px}
+#islandScheduleList{display:flex;flex-direction:column;gap:5px;max-height:168px}
+.schedRow{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:11px;background:#ffffff0a;font-size:12px}
+.schedRow .schedTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.schedRow .schedTime{flex:none;font:11px Consolas,monospace;color:#fde68a}
+.schedRow .icon{width:24px;height:24px}
+.schedRow svg{width:13px;height:13px}
 #execIsland .icon{width:28px;height:28px}
 #execIsland svg{width:15px;height:15px}
 #execStop{background:#b62941;color:#fff}

@@ -232,6 +232,19 @@ enum Command {
     },
     Undo,
     ExpandIsland,
+    ScheduleCancel {
+        id: String,
+    },
+    ScheduleFire {
+        id: String,
+    },
+    ScheduleConfirm {
+        id: String,
+        approve: bool,
+    },
+    ScheduleDismiss {
+        id: String,
+    },
     QuickModel {
         agent: String,
         model: String,
@@ -245,6 +258,7 @@ enum Lane {
     Plan(u64),
     Undo(u64),
     Duplex(u64),
+    Schedule,
 }
 enum EventMsg {
     Ui(Command),
@@ -318,6 +332,9 @@ struct App {
     exec_docked: bool,
     saved_panel_pos: Option<PhysicalPosition<i32>>,
     shaped_rect: Option<panel_position::Rect>,
+    schedules: Vec<dcc_skydive::cuemesh::ScheduleItem>,
+    pending_fired_schedules: std::collections::HashMap<String, dcc_skydive::cuemesh::ScheduleItem>,
+    schedule_listener_started: bool,
 }
 
 impl App {
@@ -376,7 +393,7 @@ impl App {
         platform::set_capture_excluded(&self.panel, true);
         self.exec_docked = true;
         if !self.yielded && !self.hidden_for_input {
-            platform::ensure_topmost(&self.panel);
+            platform::rejoin_topmost(&self.panel);
         }
         self.show(json!({"op":"exec_island","active":true}));
     }
@@ -391,6 +408,86 @@ impl App {
             place_on_screen(&self.panel, false);
         }
         self.show(json!({"op":"exec_island","active":false}));
+    }
+    fn start_schedule_listener(&mut self) {
+        if self.schedule_listener_started || self.consent.locked() || !self.files.is_empty() {
+            return;
+        }
+        self.schedule_listener_started = true;
+        let host = self.agent.host.clone();
+        let emit = self.callback(Lane::Schedule);
+        tokio::spawn(async move {
+            let mut backoff_secs = 2u64;
+            loop {
+                let connected = match host.connect().await {
+                    Ok(client) => client,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(10);
+                        continue;
+                    }
+                };
+                let mut resp = match connected.open_schedule_events().await {
+                    Ok(resp) => {
+                        backoff_secs = 2;
+                        resp
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(10);
+                        continue;
+                    }
+                };
+                let mut buf = String::new();
+                let mut event_name = String::new();
+                let mut data_lines: Vec<String> = Vec::new();
+                loop {
+                    let chunk = match resp.chunk().await {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) | Err(_) => break,
+                    };
+                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                    while let Some(pos) = buf.find('\n') {
+                        let line = buf[..pos].trim_end_matches('\r').to_owned();
+                        buf.drain(..=pos);
+                        if line.is_empty() {
+                            if !data_lines.is_empty() {
+                                let raw = data_lines.join("\n");
+                                if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
+                                    match event_name.as_str() {
+                                        "schedule.snapshot" => emit(json!({
+                                            "op": "schedule_snapshot",
+                                            "items": payload["schedules"].clone(),
+                                        })),
+                                        "schedule.created" => emit(json!({
+                                            "op": "schedule_created",
+                                            "schedule": payload["schedule"].clone(),
+                                        })),
+                                        "schedule.cancelled" => emit(json!({
+                                            "op": "schedule_cancelled",
+                                            "id": payload["id"].clone(),
+                                        })),
+                                        "schedule.fired" => emit(json!({
+                                            "op": "schedule_fired",
+                                            "schedule": payload["schedule"].clone(),
+                                        })),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            event_name.clear();
+                            data_lines.clear();
+                        } else if let Some(rest) = line.strip_prefix("event:") {
+                            event_name = rest.trim().to_owned();
+                        } else if let Some(rest) = line.strip_prefix("data:") {
+                            data_lines.push(rest.trim_start().to_owned());
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(10);
+            }
+        });
     }
     fn clear(&mut self) {
         self.hide = None;
@@ -1010,9 +1107,15 @@ impl App {
     /// Physical keyboard/mouse input is a single shared resource, so tasks run
     /// back-to-back, but the user never has to wait to speak the next request.
     fn enqueue_task(&mut self, goal: String) {
-        self.enqueue_routed_task(goal, None, false);
+        self.enqueue_routed_task(goal, None, false, false);
     }
-    fn enqueue_routed_task(&mut self, goal: String, app: Option<String>, launch: bool) {
+    fn enqueue_routed_task(
+        &mut self,
+        goal: String,
+        app: Option<String>,
+        launch: bool,
+        observe_only: bool,
+    ) {
         let goal = goal.trim().to_owned();
         if goal.is_empty() {
             return;
@@ -1023,6 +1126,7 @@ impl App {
                 goal: goal.clone(),
                 app,
                 launch,
+                observe_only,
             },
         ) {
             Some(position) => {
@@ -1066,6 +1170,7 @@ impl App {
                 app,
                 launch: queued.launch,
                 text: queued.goal,
+                observe_only: queued.observe_only,
             },
             None => decision::Goal::Text(queued.goal),
         };
@@ -1540,6 +1645,7 @@ impl App {
                             emit(data);
                         }
                     });
+                    self.start_schedule_listener();
                 }
                 if std::mem::take(&mut self.start_listening) {
                     if inputs.is_empty() {
@@ -1651,6 +1757,52 @@ impl App {
             }
             Command::ExpandIsland => {
                 self.exit_exec_island();
+            }
+            Command::ScheduleCancel { id } => {
+                if self.consent.locked() {
+                    self.warn(&tr!("app.schedule.offline"));
+                } else {
+                    let host = self.agent.host.clone();
+                    let emit = self.callback(Lane::Schedule);
+                    tokio::spawn(async move {
+                        if let Ok(client) = host.connect().await
+                            && client.delete_schedule(&id).await.is_ok()
+                            && let Ok(items) = client.list_schedules().await
+                        {
+                            emit(json!({"op":"schedule_snapshot","items":items}));
+                        }
+                    });
+                }
+            }
+            Command::ScheduleFire { id } => {
+                if self.consent.locked() {
+                    self.warn(&tr!("app.schedule.offline"));
+                } else {
+                    let host = self.agent.host.clone();
+                    let emit = self.callback(Lane::Schedule);
+                    tokio::spawn(async move {
+                        if let Ok(client) = host.connect().await {
+                            let _ = client.fire_schedule(&id).await;
+                        }
+                        let _ = emit;
+                    });
+                }
+            }
+            Command::ScheduleDismiss { id } => {
+                self.pending_fired_schedules.remove(&id);
+                if !self.busy && self.pending_fired_schedules.is_empty() {
+                    self.exit_exec_island();
+                }
+            }
+            Command::ScheduleConfirm { id, approve } => {
+                let item = self.pending_fired_schedules.remove(&id);
+                if approve && let Some(item) = item {
+                    let app = item.target_app.filter(|s| !s.trim().is_empty());
+                    self.enqueue_routed_task(item.prompt, app, true, false);
+                    self.drain_task_queue();
+                } else if !self.busy && self.pending_fired_schedules.is_empty() {
+                    self.exit_exec_island();
+                }
             }
             Command::QuickModel { agent, model } => {
                 ensure!(
@@ -1901,6 +2053,78 @@ impl App {
                         if let Some(goal) = item.as_str() {
                             self.enqueue_task(goal.to_owned());
                         }
+                    }
+                }
+                return Ok(());
+            }
+            "island_mode" => {
+                self.show(value);
+                return Ok(());
+            }
+            "schedule_snapshot" => {
+                if let Ok(items) = serde_json::from_value::<Vec<dcc_skydive::cuemesh::ScheduleItem>>(
+                    value["items"].clone(),
+                ) {
+                    self.schedules = items;
+                    self.show(json!({"op":"schedules","items":self.schedules}));
+                }
+                return Ok(());
+            }
+            "schedule_created" => {
+                if let Ok(item) = serde_json::from_value::<dcc_skydive::cuemesh::ScheduleItem>(
+                    value["schedule"].clone(),
+                ) {
+                    self.schedules.retain(|s| s.id != item.id);
+                    self.schedules.insert(0, item);
+                    self.show(json!({"op":"schedules","items":self.schedules}));
+                }
+                return Ok(());
+            }
+            "schedule_cancelled" => {
+                if let Some(id) = value["id"].as_str() {
+                    self.schedules.retain(|s| s.id != id);
+                    self.pending_fired_schedules.remove(id);
+                    self.show(json!({"op":"schedules","items":self.schedules}));
+                }
+                return Ok(());
+            }
+            "schedule_fired" => {
+                if let Ok(item) = serde_json::from_value::<dcc_skydive::cuemesh::ScheduleItem>(
+                    value["schedule"].clone(),
+                ) {
+                    self.schedules.retain(|s| s.id != item.id);
+                    if !item.one_shot && item.enabled {
+                        self.schedules.push(item.clone());
+                    }
+                    self.show(json!({"op":"schedules","items":self.schedules}));
+                    if item.kind == "execute" {
+                        if item.requires_confirm {
+                            let msg = tr!("app.schedule.fired_confirm", title = item.title);
+                            self.pending_fired_schedules
+                                .insert(item.id.clone(), item.clone());
+                            self.enter_exec_island();
+                            self.show(json!({
+                                "op": "schedule_fired",
+                                "item": item,
+                                "needs_confirm": true,
+                                "message": msg,
+                            }));
+                        } else {
+                            let msg = tr!("app.schedule.fired_running", title = item.title);
+                            self.show(json!({"op":"assistant","message":msg}));
+                            let app = item.target_app.filter(|s| !s.trim().is_empty());
+                            self.enqueue_routed_task(item.prompt, app, true, false);
+                            self.drain_task_queue();
+                        }
+                    } else {
+                        let msg = tr!("app.schedule.fired_remind", text = item.prompt);
+                        self.enter_exec_island();
+                        self.show(json!({
+                            "op": "schedule_fired",
+                            "item": item,
+                            "needs_confirm": false,
+                            "message": msg,
+                        }));
                     }
                 }
                 return Ok(());
@@ -2441,9 +2665,142 @@ impl App {
                                 cls.goal
                             };
                             let app = (!cls.app.is_empty()).then_some(cls.app);
-                            self.enqueue_routed_task(new_goal, app, cls.launch);
+                            self.enqueue_routed_task(new_goal, app, cls.launch, cls.observe_only);
                         }
                         self.drain_task_queue();
+                    }
+                    duplex::DuplexKind::Schedule => {
+                        if self.consent.locked() {
+                            self.warn(&tr!("app.schedule.offline"));
+                            return Ok(());
+                        }
+                        let intent = cls.schedule.unwrap_or_default();
+                        match intent.op.as_str() {
+                            "list" => {
+                                let pending: Vec<&dcc_skydive::cuemesh::ScheduleItem> = self
+                                    .schedules
+                                    .iter()
+                                    .filter(|s| s.enabled && s.status == "pending")
+                                    .collect();
+                                let msg = if pending.is_empty() {
+                                    tr!("app.schedule.list_empty")
+                                } else {
+                                    let items = pending
+                                        .iter()
+                                        .take(4)
+                                        .map(|s| s.title.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" / ");
+                                    tr!(
+                                        "app.schedule.list_header",
+                                        count = pending.len(),
+                                        items = items
+                                    )
+                                };
+                                self.show(json!({"op":"assistant","message":msg}));
+                            }
+                            "cancel" => {
+                                let needle = intent.cancel_query.trim().to_ascii_lowercase();
+                                let target = self
+                                    .schedules
+                                    .iter()
+                                    .find(|s| {
+                                        s.enabled
+                                            && s.status == "pending"
+                                            && !needle.is_empty()
+                                            && (s.title.to_ascii_lowercase().contains(&needle)
+                                                || s.prompt.to_ascii_lowercase().contains(&needle))
+                                    })
+                                    .or_else(|| {
+                                        self.schedules
+                                            .iter()
+                                            .find(|s| s.enabled && s.status == "pending")
+                                    })
+                                    .cloned();
+                                if let Some(item) = target {
+                                    let host = self.agent.host.clone();
+                                    let emit = self.callback(Lane::Schedule);
+                                    let msg = tr!("app.schedule.cancelled", title = item.title);
+                                    self.show(json!({"op":"assistant","message":msg}));
+                                    tokio::spawn(async move {
+                                        if let Ok(client) = host.connect().await {
+                                            let _ = client.delete_schedule(&item.id).await;
+                                            if let Ok(items) = client.list_schedules().await {
+                                                emit(
+                                                    json!({"op":"schedule_snapshot","items":items}),
+                                                );
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    self.show(json!({"op":"assistant","message":tr!("app.schedule.not_found")}));
+                                }
+                            }
+                            _ => {
+                                let prompt = if intent.prompt.trim().is_empty() {
+                                    if cls.goal.trim().is_empty() {
+                                        value["raw"].as_str().unwrap_or_default().to_owned()
+                                    } else {
+                                        cls.goal
+                                    }
+                                } else {
+                                    intent.prompt
+                                };
+                                let kind = if intent.kind == "execute" {
+                                    "execute".to_string()
+                                } else {
+                                    "remind".to_string()
+                                };
+                                let title = (!intent.title.trim().is_empty())
+                                    .then(|| intent.title.trim().to_string());
+                                let target_app = (!intent.target_app.trim().is_empty())
+                                    .then(|| intent.target_app.trim().to_string())
+                                    .or_else(|| (!cls.app.is_empty()).then_some(cls.app));
+                                let req = dcc_skydive::cuemesh::CreateScheduleRequest {
+                                    title: title.clone(),
+                                    kind: Some(kind.clone()),
+                                    prompt: prompt.clone(),
+                                    target_app,
+                                    requires_confirm: intent
+                                        .requires_confirm
+                                        .or(Some(kind == "execute")),
+                                    delay_seconds: intent.delay_seconds,
+                                    run_at: None,
+                                    cron: intent.cron.filter(|s| !s.trim().is_empty()),
+                                    one_shot: None,
+                                };
+                                let host = self.agent.host.clone();
+                                let emit = self.callback(Lane::Schedule);
+                                let display_title = title
+                                    .unwrap_or_else(|| prompt.chars().take(28).collect::<String>());
+                                let delay = intent.delay_seconds;
+                                let confirm_msg = match delay {
+                                    Some(sec) if sec >= 60 && sec % 60 == 0 => {
+                                        tr!(
+                                            "app.schedule.created_in",
+                                            minutes = sec / 60,
+                                            title = display_title
+                                        )
+                                    }
+                                    Some(sec) => {
+                                        tr!(
+                                            "app.schedule.created_sec",
+                                            seconds = sec,
+                                            title = display_title
+                                        )
+                                    }
+                                    None => tr!("app.schedule.created", title = display_title),
+                                };
+                                self.show(json!({"op":"assistant","message":confirm_msg}));
+                                tokio::spawn(async move {
+                                    if let Ok(client) = host.connect().await
+                                        && let Ok(created) = client.create_schedule(&req).await
+                                    {
+                                        emit(json!({"op":"schedule_created","schedule":created}));
+                                    }
+                                });
+                            }
+                        }
                     }
                     duplex::DuplexKind::SwitchTask => {
                         let new_goal = if cls.goal.is_empty() {
@@ -2908,6 +3265,9 @@ fn main() -> Result<()> {
         exec_docked: false,
         saved_panel_pos: None,
         shaped_rect: None,
+        schedules: Vec::new(),
+        pending_fired_schedules: std::collections::HashMap::new(),
+        schedule_listener_started: false,
     };
     event_loop.run(move |event, _, flow| {
         let result = match event {
@@ -2974,6 +3334,16 @@ fn main() -> Result<()> {
             }
             Event::UserEvent(EventMsg::Shortcut(id, pressed)) if app.closing.is_none() => {
                 app.hotkey(id, pressed)
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::ScaleFactorChanged { .. },
+                ..
+            } => {
+                if window_id == app.panel.id() && app.exec_docked {
+                    platform::rejoin_topmost(&app.panel);
+                }
+                Ok(())
             }
             Event::WindowEvent {
                 window_id,

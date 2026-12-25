@@ -23,6 +23,9 @@ pub fn overlay(window: &Window, rect: Option<[i32; 4]>) {
 pub fn ensure_topmost(window: &Window) {
     window.set_always_on_top(true);
 }
+pub fn rejoin_topmost(window: &Window) {
+    window.set_always_on_top(true);
+}
 pub fn show_without_activation(window: &Window) {
     window.set_visible(true);
     ensure_topmost(window);

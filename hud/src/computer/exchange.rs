@@ -524,6 +524,7 @@ pub(crate) async fn run(
         opening_wave: None,
         input_attempted: false,
         focus_recoveries: 0,
+        observe_only: false,
         goal: text,
         exchange: None,
     };

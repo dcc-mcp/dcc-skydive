@@ -26,7 +26,9 @@ const icons={
  globe:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
  help:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.8-2.5 2.2-2.5 4M12 17h.01"/>',
  power:'<path d="M12 3v9M7.2 6.2a8 8 0 1 0 9.6 0"/>',
- chevron:'<path d="m9 6 6 6-6 6"/>'
+ chevron:'<path d="m9 6 6 6-6 6"/>',
+ clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+ play:'<path d="m8 5 11 7-11 7z"/>'
 }
 function icon(button,name){
  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
@@ -421,6 +423,72 @@ function consent(e){
  shape()
 }
 let sampleOutput=false, queuedTasks=0, breathKey='', execIslandActive=false
+let schedules=[], activeAlert=null, islandDrawerOpen=false, islandMode={roi:false,burst:false,coach:false}, scheduleTickTimer=null
+function pendingSchedules(){
+ return (schedules||[]).filter(s=>s&&s.enabled&&s.status==='pending')
+}
+function formatCountdown(item){
+ if(!item?.run_at)return item?.cron||'--'
+ const ms=Date.parse(item.run_at)-Date.now()
+ if(!Number.isFinite(ms))return '--'
+ const total=Math.max(0,Math.ceil(ms/1000))
+ const h=Math.floor(total/3600), m=Math.floor((total%3600)/60), s=total%60
+ const pad=n=>String(n).padStart(2,'0')
+ return h>0?`${h}:${pad(m)}:${pad(s)}`:`${pad(m)}:${pad(s)}`
+}
+function renderSchedules(){
+ const items=pendingSchedules()
+ const next=items[0]
+ const chipText=next?formatCountdown(next)+(items.length>1?' +'+ (items.length-1):''):''
+ $('islandTimerChip').hidden=!next
+ $('restTimerChip').hidden=!next||execIslandActive||islandDrawerOpen||!!activeAlert
+ if(next){
+   $('islandTimerChip').textContent=chipText
+   icon($('islandTimerChip'),'clock')
+   $('restTimerChip').textContent=chipText
+   icon($('restTimerChip'),'clock')
+ }
+ $('islandDrawerCount').textContent=items.length?String(items.length):''
+ const list=$('islandScheduleList')
+ list.replaceChildren()
+ if(!items.length){
+   const empty=document.createElement('small')
+   empty.textContent=t('ui.island.schedules_empty')
+   list.append(empty)
+ }else{
+   for(const item of items){
+     const row=document.createElement('div')
+     row.className='schedRow'
+     const title=document.createElement('span')
+     title.className='schedTitle'
+     title.textContent=item.title||item.prompt
+     title.title=item.prompt||''
+     const time=document.createElement('span')
+     time.className='schedTime'
+     time.textContent=formatCountdown(item)
+     const run=document.createElement('button')
+     run.className='icon'
+     run.title=t('ui.island.run_now')
+     icon(run,'play')
+     run.onclick=()=>dispatch('schedule_fire',{id:item.id})
+     const cancel=document.createElement('button')
+     cancel.className='icon'
+     cancel.title=t('ui.island.cancel_schedule')
+     icon(cancel,'close')
+     cancel.onclick=()=>dispatch('schedule_cancel',{id:item.id})
+     row.append(title,time,run,cancel)
+     list.append(row)
+   }
+ }
+ if(items.length&&!scheduleTickTimer){
+   scheduleTickTimer=setInterval(()=>{
+     if(!pendingSchedules().length){clearInterval(scheduleTickTimer);scheduleTickTimer=null;return}
+     renderSchedules()
+   },1000)
+ }else if(!items.length&&scheduleTickTimer){
+   clearInterval(scheduleTickTimer);scheduleTickTimer=null
+ }
+}
 const breathPeriods={listen:2800,think:1800,process:1800,act:1300,speak:1100}
 // Restart every breathing surface on one shared clock so the pet glow,
 // island orb and status dot rise and fall together.
@@ -482,13 +550,30 @@ function updatePhase(){
  if($('phase').textContent!==text)$('phase').textContent=text
 }
 function syncExecIsland(){
- document.body.classList.toggle('exec-island',execIslandActive)
- $('execIsland').hidden=!execIslandActive
- if(!execIslandActive)return
- $('execIsland').dataset.state=(busy&&target)?'act':'think'
- let text=activeStep?shortStep(activeStep,22):(target?shortStep(target.split(' · ')[0],18):t('ui.pill.working'))
- if(queuedTasks>0)text=t('ui.island.queued_suffix',{text:shortStep(text,14),n:queuedTasks})
+ const showStack=execIslandActive||!!activeAlert||islandDrawerOpen
+ document.body.classList.toggle('exec-island',showStack)
+ $('islandStack').hidden=!showStack
+ $('islandAlert').hidden=!activeAlert
+ $('islandDrawer').hidden=!islandDrawerOpen
+ renderSchedules()
+ if(!showStack)return
+ const state=activeAlert?'alert':islandMode.coach?'coach':(busy&&target)?'act':'think'
+ $('execIsland').dataset.state=state
+ let text=activeAlert?(activeAlert.item?.title||activeAlert.message):activeStep?shortStep(activeStep,20):(target?shortStep(target.split(' · ')[0],16):t('ui.pill.working'))
+ if(queuedTasks>0&&!activeAlert)text=t('ui.island.queued_suffix',{text:shortStep(text,12),n:queuedTasks})
  if($('execText').textContent!==text)$('execText').textContent=text
+ const badge=$('execModeBadge')
+ if(islandMode.coach){badge.hidden=false;badge.className='islandBadge coach';badge.textContent=t('ui.island.mode_coach')}
+ else if(islandMode.burst){badge.hidden=false;badge.className='islandBadge';badge.textContent=t('ui.island.mode_burst')}
+ else if(islandMode.roi){badge.hidden=false;badge.className='islandBadge';badge.textContent=t('ui.island.mode_roi')}
+ else{badge.hidden=true}
+ if(activeAlert){
+   $('islandAlertTitle').textContent=activeAlert.item?.title||t('ui.island.schedules_title')
+   $('islandAlertBody').textContent=activeAlert.item?.prompt||activeAlert.message||''
+   $('islandAlertRun').hidden=!activeAlert.needs_confirm
+ }
+ $('execStop').hidden=!execIslandActive&&!busy
+ icon($('execDrawerBtn'),islandDrawerOpen?'up':'down')
  const showMic=listening||kind==='rtc'
  $('execMic').hidden=!showMic
  $('execMic').disabled=kind==='ptt'
@@ -846,6 +931,25 @@ window.receive=e=>{
    case 'exec_island':
      execIslandActive=!!e.active
      if(execIslandActive)closeQuickOverlay()
+     if(!execIslandActive){islandMode={roi:false,burst:false,coach:false};if(!activeAlert)islandDrawerOpen=false}
+     syncExecIsland()
+     shape()
+     break
+   case 'island_mode':
+     islandMode={roi:!!e.roi,burst:!!e.burst,coach:!!e.coach}
+     syncExecIsland()
+     break
+   case 'schedules':
+     schedules=Array.isArray(e.items)?e.items:[]
+     syncExecIsland()
+     shape()
+     break
+   case 'schedule_fired':
+     activeAlert={item:e.item,needs_confirm:!!e.needs_confirm,message:e.message||''}
+     islandDrawerOpen=false
+     closeQuickOverlay()
+     if(e.message)say(e.message,{priority:'high'})
+     if(e.message)log(e.message,e.needs_confirm?'warn':'good')
      syncExecIsland()
      shape()
      break
@@ -1107,7 +1211,22 @@ $('shareText').onchange=describeRoute
 $('stop').onclick=()=>dispatch('stop')
 $('execStop').onclick=()=>$('stop').click()
 $('execMic').onclick=()=>$('mic').click()
-$('execText').onclick=()=>dispatch('expand_island')
+$('execText').onclick=()=>{islandDrawerOpen=false;dispatch('expand_island')}
+$('execDrawerBtn').onclick=$('islandTimerChip').onclick=()=>{islandDrawerOpen=!islandDrawerOpen;syncExecIsland();shape()}
+$('restTimerChip').onclick=()=>{islandDrawerOpen=true;syncExecIsland();shape()}
+$('islandAlertDismiss').onclick=()=>{
+ const id=activeAlert?.item?.id
+ const needsConfirm=!!activeAlert?.needs_confirm
+ activeAlert=null
+ if(id)dispatch(needsConfirm?'schedule_confirm':'schedule_dismiss',needsConfirm?{id,approve:false}:{id})
+ syncExecIsland();shape()
+}
+$('islandAlertRun').onclick=()=>{
+ const id=activeAlert?.item?.id
+ activeAlert=null
+ if(id)dispatch('schedule_confirm',{id,approve:true})
+ syncExecIsland();shape()
+}
 $('exit').onclick=()=>dispatch('close')
 $('mic').onclick=()=>dispatch('mute',{muted:!muted})
 $('speaker').onclick=()=>dispatch('output',{muted:!silent})
