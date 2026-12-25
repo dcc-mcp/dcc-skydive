@@ -81,8 +81,8 @@ function findBrowserExe() {
   throw new Error('No Chrome/Chromium/Edge executable found for headless CDP HUD harness');
 }
 
-/** Same catalog + page helper the host injects (`i18n_script` in main.rs). */
-function buildI18nScript(locale) {
+/** Load merged locale catalog (en base + locale overlay). */
+function loadMessages(locale) {
   const dir = path.join(REPO_ROOT, 'hud', 'locales');
   const read = (lang) =>
     fs.existsSync(path.join(dir, lang))
@@ -94,7 +94,12 @@ function buildI18nScript(locale) {
             .map((f) => JSON.parse(fs.readFileSync(path.join(dir, lang, f), 'utf8'))),
         )
       : {};
-  const messages = { ...read('en'), ...(locale === 'en' ? {} : read(locale)) };
+  return { ...read('en'), ...(locale === 'en' ? {} : read(locale)) };
+}
+
+/** Same catalog + page helper the host injects (`i18n_script` in main.rs). */
+function buildI18nScript(locale) {
+  const messages = loadMessages(locale);
   const helper = fs.readFileSync(path.join(REPO_ROOT, 'hud', 'assets', 'i18n.js'), 'utf8');
   return `window.__I18N__=${JSON.stringify({ locale, messages }).replace(/<\//g, '<\\/')};\n${helper}`;
 }
@@ -224,7 +229,7 @@ window.ipc = {
       window.receive({ op: 'working', undo: true });
       setTimeout(() => window.receive({
         op: 'result',
-        message: '已撤回刚才在 blender.exe 的上一步操作',
+        message: window.t('ui.result.undone_prefix') + 'blender.exe',
         unbound: true,
         undone: true,
         can_undo: false
@@ -377,8 +382,9 @@ const EVENT_REPLAY_SCENARIOS = [
     verifyJs: `(() => {
       const undoHidden = document.getElementById('undoBtn').hidden;
       const last = Array.from(document.querySelectorAll('#timeline .bubble')).at(-1)?.textContent || '';
+      const undonePrefix = window.t('ui.result.undone_prefix').trim();
       if (!undoHidden) return 'Expected #undoBtn hidden after consuming single journal entry';
-      if (!last.includes('已撤回')) return 'Expected undo confirmation bubble, got: ' + last;
+      if (!last.includes(undonePrefix)) return 'Expected undo confirmation bubble containing "' + undonePrefix + '", got: ' + last;
       return null;
     })()`,
   },
@@ -418,11 +424,15 @@ const EVENT_REPLAY_SCENARIOS = [
     ],
     verifyJs: `(() => {
       const texts = Array.from(document.querySelectorAll('#timeline .bubble')).map(b => b.textContent);
-      if (!texts.some(t => t.includes('已排队'))) return 'Expected a queued-task note';
-      if (texts.some(t => t.includes('已停止'))) return 'Running task must not be stopped by a queued request';
+      const queuedPrefix = window.t('ui.queue.added', { pos: 1, text: '' }).split('1')[0].replace(/[（(#]+$/, '');
+      const startedPrefix = window.t('ui.queue.started', { text: '' }).split('·')[0].trim();
+      const stoppedPrefix = window.t('ui.stop.stopped');
+      const queuedSuffix = window.t('ui.island.queued_suffix', { text: '', n: 1 }).replace(/^\s*·\s*/, '').trim();
+      if (!texts.some(t => t.includes(queuedPrefix))) return 'Expected a queued-task note containing "' + queuedPrefix + '"';
+      if (texts.some(t => t.includes(stoppedPrefix))) return 'Running task must not be stopped by a queued request';
       if (!texts.some(t => t.includes('已在 Maya 加载'))) return 'Expected first task to complete';
-      if (!texts.some(t => t.includes('开始执行排队任务'))) return 'Expected queued task to start';
-      if (!String(window.__phaseWhileQueued).includes('待办 1')) return 'Expected island to show pending count, got ' + window.__phaseWhileQueued;
+      if (!texts.some(t => t.includes(startedPrefix))) return 'Expected queued task to start containing "' + startedPrefix + '"';
+      if (!String(window.__phaseWhileQueued).includes(queuedSuffix)) return 'Expected island to show pending count "' + queuedSuffix + '", got ' + window.__phaseWhileQueued;
       return null;
     })()`,
   },

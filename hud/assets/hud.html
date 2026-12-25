@@ -12,125 +12,126 @@
     <header class="row">
       <img src="data:image/png;base64,__ICON__" alt="" width="22" height="22">
       <strong id="pageTitle" class="grow">DCC Buddy</strong>
-      <button class="icon" id="back" title="返回对话" data-icon="back" hidden></button>
-      <button class="icon" id="gear" title="设置" data-icon="tune"></button>
-      <button class="icon" id="fold" title="收起" data-icon="down"></button>
+      <button class="icon" id="back" title="Back to chat" data-i18n-title="ui.header.back" data-icon="back" hidden></button>
+      <button class="icon" id="gear" title="Settings" data-i18n-title="ui.common.settings" data-icon="tune"></button>
+      <button class="icon" id="fold" title="Collapse" data-i18n-title="ui.common.collapse" data-icon="down"></button>
     </header>
     <div id="chat">
-      <div id="timeline" role="log" aria-label="会话记录">
-        <div id="intro"><strong>想让我做什么？</strong><span>可以说“把 PPT 这页标题改成微软雅黑”，也可以直接输入任务。</span></div>
+      <div id="timeline" role="log" aria-label="Conversation log" data-i18n-aria-label="ui.timeline.aria">
+        <div id="intro"><strong data-i18n="ui.intro.title">What should I do?</strong><span data-i18n="ui.intro.body">Say something like "Change the slide title font to Arial", or type a task below.</span></div>
       </div>
       <div id="testFiles" hidden>
-        <div class="row"><small class="grow">合成验收 · 麦克风已禁用</small><button id="arm" hidden>授权下一条</button></div>
+        <div class="row"><small class="grow" data-i18n="ui.test_files.label">Fixture check · microphone disabled</small><button id="arm" data-i18n="ui.arm.default" hidden>Authorize next</button></div>
         <div id="recordings"></div>
       </div>
       <div id="question" class="row">
-        <textarea class="grow" id="entry" aria-label="任务" placeholder="告诉小模你想做什么…" rows="1" maxlength="2048"></textarea>
-        <button id="send" class="icon primary" data-icon="send" title="提交指令"></button>
+        <textarea class="grow" id="entry" aria-label="Task" data-i18n-aria-label="ui.entry.aria" placeholder="Tell Buddy what you'd like to do…" data-i18n-placeholder="ui.entry.placeholder" rows="1" maxlength="2048"></textarea>
+        <button id="send" class="icon primary" data-icon="send" title="Send command" data-i18n-title="ui.send.title"></button>
       </div>
-      <div id="quickModels" hidden role="dialog" aria-label="快速切换模型">
+      <div id="quickModels" hidden role="dialog" aria-label="Quick switch model" data-i18n-aria-label="ui.quick.aria">
         <div id="quickRuntimes" class="segments"></div>
         <div id="quickModelList" class="scroll"></div>
         <div class="row quickFoot">
           <small id="quickCapability" class="grow"></small>
-          <button id="openFullModels">更多设置…</button>
+          <button id="openFullModels" data-i18n="ui.models.more">More settings…</button>
         </div>
       </div>
       <div id="choices" class="row">
-        <button id="picker" class="grow" aria-expanded="false">语音与执行</button>
-        <button id="undoBtn" title="撤回上一步操作" hidden>↶ 撤回</button>
-        <small id="privacy">本机识别</small>
+        <button id="picker" class="grow" aria-expanded="false" data-i18n="ui.picker.default">Voice &amp; execution</button>
+        <button id="undoBtn" title="Undo last action" data-i18n-title="ui.undo.title" data-i18n="ui.undo.button" hidden>↶ Undo</button>
+        <small id="privacy" data-i18n="ui.privacy.local">Local</small>
       </div>
     </div>
     <div id="settings" class="scroll" hidden>
-      <label for="device">麦克风</label><select id="device"></select>
-      <div class="row" id="remoteTools"><button id="call" class="grow" data-icon="call">Codex 实时通话</button><button id="interrupt" data-icon="break">打断回复</button></div>
-      <small id="audioHint">普通语音在本机转写。实时通话会把音频发送给 CueMesh 连接的服务。</small>
-      <div class="row"><button id="configure" class="grow">语音与执行</button><button id="keysButton">快捷键</button></div>
-      <div class="row"><button id="direct" class="grow" aria-pressed="true">直接执行</button><button id="sounds" aria-pressed="true">按钮音效</button></div>
-      <small id="applyHint">可回读的表单和文档操作直接执行。点击、键鼠与敏感操作仍需确认。</small>
-      <div class="row"><button id="limit" class="grow">只操作当前目标</button><button id="list">显示控件</button></div>
-      <small id="scope">自动定位应用，修改前会核对目标。</small>
+      <label for="device" data-i18n="ui.mic.label">Microphone</label><select id="device"></select>
+      <div class="row" id="remoteTools"><button id="call" class="grow" data-icon="call" data-i18n="ui.call.label">Codex Live Call</button><button id="interrupt" data-icon="break" data-i18n="ui.interrupt">Interrupt</button></div>
+      <small id="audioHint" data-i18n="ui.audio_hint.default">Regular speech is transcribed locally. Live calls send audio to the service connected through CueMesh.</small>
+      <div class="row"><button id="configure" class="grow" data-i18n="ui.picker.default">Voice &amp; execution</button><button id="keysButton" data-i18n="ui.keys.button">Shortcuts</button></div>
+      <div class="row"><button id="direct" class="grow" aria-pressed="true" data-i18n="ui.direct.on">Direct · On</button><button id="sounds" aria-pressed="true" data-i18n="ui.sounds.on">UI sounds · On</button></div>
+      <small id="applyHint" data-i18n="ui.apply_hint.direct">Read-back form, font, and modeling edits run directly. Clicks, mouse/keyboard, and sensitive actions still confirm first.</small>
+      <div class="row"><button id="limit" class="grow" data-i18n="ui.limit.button">Limit to target</button><button id="list" data-i18n="ui.list">Show controls</button></div>
+      <small id="scope" data-i18n="ui.scope.default">Finds the app automatically and checks the target before editing.</small>
+      <div class="row"><label for="language" data-i18n="common.language.label">Language</label><select id="language" class="grow"><option value="auto" data-i18n="common.language.auto">Follow system</option><option value="en" data-i18n="common.language.en">English</option><option value="zh-CN" data-i18n="common.language.zh-CN">Simplified Chinese</option></select></div>
       <small id="session"></small>
     </div>
-    <div id="settingsFooter" class="row" hidden><button id="help">指令示例</button><span class="grow"></span><button id="exit">退出 DCC Buddy</button></div>
+    <div id="settingsFooter" class="row" hidden><button id="help" data-i18n="ui.help.button">Examples</button><span class="grow"></span><button id="exit" data-i18n="ui.exit">Quit DCC Buddy</button></div>
     <div id="modelsPanel" class="scroll" hidden>
-      <div id="sources" class="segments" aria-label="语音来源">
-        <button id="inputLocal" data-route="local">本机识别</button>
-        <button id="inputCodex" data-route="codex">Codex 通话</button>
-        <button id="inputHelium" data-route="helium">Helium 原声</button>
+      <div id="sources" class="segments" aria-label="Voice source" data-i18n-aria-label="ui.models.sources_aria">
+        <button id="inputLocal" data-route="local" data-i18n="ui.models.source_local">Local</button>
+        <button id="inputCodex" data-route="codex" data-i18n="ui.models.source_codex">Codex Call</button>
+        <button id="inputHelium" data-route="helium" data-i18n="ui.models.source_helium">Helium Raw</button>
       </div>
       <div id="computerRow" class="row">
-        <button id="computer" aria-pressed="false">电脑操作</button>
-        <small class="grow" id="computerHint">允许将指令和目标窗口画面发给所选模型，自动操作键鼠。</small>
+        <button id="computer" aria-pressed="false" data-i18n="ui.computer.label">Computer Use</button>
+        <small class="grow" id="computerHint" data-i18n="ui.computer.hint">Allow sending instructions and target window frames to the selected model for mouse and keyboard control.</small>
       </div>
-      <div id="callEngine" class="row" hidden><label for="media">通话引擎</label><select id="media" class="grow"><option value="desktop">Desktop WebRTC</option><option value="rust">Rust WebRTC</option></select></div>
-      <div class="row"><label for="runtime">决策</label><select id="runtime" class="grow"></select><button class="icon" id="reload" title="刷新运行器" data-icon="refresh"></button></div>
+      <div id="callEngine" class="row" hidden><label for="media" data-i18n="ui.models.media_label">Call engine</label><select id="media" class="grow"><option value="desktop">Desktop WebRTC</option><option value="rust">Rust WebRTC</option></select></div>
+      <div class="row"><label for="runtime" data-i18n="ui.models.runtime_label">Decision</label><select id="runtime" class="grow"></select><button class="icon" id="reload" title="Refresh runtimes" data-i18n-title="ui.models.reload" data-icon="refresh"></button></div>
       <div id="fastChoices" class="segments">
         <button id="pickCodex">Codex</button><button id="pickHelium">Helium Low</button><button id="pickClaude">Claude Code</button>
       </div>
       <div id="models"></div>
-      <div class="row"><select id="effort" class="grow" aria-label="推理力度"></select><select id="tier" class="grow" aria-label="速度"></select></div>
-      <label id="shareRow" class="row"><input type="checkbox" id="shareText">复杂指令自动发送定稿文字</label>
+      <div class="row"><select id="effort" class="grow" aria-label="Reasoning effort" data-i18n-aria-label="ui.models.effort_aria"></select><select id="tier" class="grow" aria-label="Speed" data-i18n-aria-label="ui.models.speed_aria"></select></div>
+      <label id="shareRow" class="row"><input type="checkbox" id="shareText"><span data-i18n="ui.models.share_text">Auto-send final text for complex requests</span></label>
       <small id="catalogStatus" role="status"></small>
     </div>
-    <button id="done" class="primary" hidden>保存语音与执行</button>
+    <button id="done" class="primary" data-i18n="ui.models.save" hidden>Save voice &amp; execution</button>
     <div id="keysPanel" hidden>
-      <small>输入组合键，如 Ctrl+Alt+J。硬件按钮可以直接映射 F13–F24。留空可取消绑定。</small>
+      <small data-i18n="ui.keys.hint">Enter key chords like Ctrl+Alt+J. Hardware buttons can map F13–F24 directly. Leave blank to unbind.</small>
       <div class="scroll" id="keys"></div>
       <small id="conflict" role="status"></small>
-      <div class="row"><button class="grow" id="preset">填入 F13–F24</button><button id="saveKeys" class="primary">保存快捷键</button></div>
+      <div class="row"><button class="grow" id="preset" data-i18n="ui.keys.preset">Fill F13–F24</button><button id="saveKeys" class="primary" data-i18n="ui.keys.save">Save shortcuts</button></div>
     </div>
     <small id="route" hidden></small>
   </section>
-  <section id="messages" aria-label="消息" hidden>
-    <div id="history" role="log" aria-label="最近消息"></div>
-    <div class="row"><button id="resume">回到对话</button><button id="hideMessages">收起消息</button></div>
+  <section id="messages" aria-label="Messages" data-i18n-aria-label="ui.messages.aria" hidden>
+    <div id="history" role="log" aria-label="Recent messages" data-i18n-aria-label="ui.messages.recent"></div>
+    <div class="row"><button id="resume" data-i18n="ui.messages.resume">Back to chat</button><button id="hideMessages" data-i18n="ui.messages.hide">Hide messages</button></div>
   </section>
   <section id="consent" class="plate" hidden>
-    <div id="goal" aria-label="待处理文字"></div>
+    <div id="goal" aria-label="Pending text" data-i18n-aria-label="ui.consent.goal_aria"></div>
     <small id="consentHint"></small>
-    <button id="allowComputer" class="primary" hidden>仅本次共享目标窗口并操作</button>
-    <div class="row"><button id="dismiss">放弃</button><button id="continue" class="primary grow">仅发送本次文字</button></div>
+    <button id="allowComputer" class="primary" data-i18n="ui.consent.allow_computer" hidden>Share target window once and act</button>
+    <div class="row"><button id="dismiss" data-i18n="ui.consent.dismiss">Discard</button><button id="continue" class="primary grow" data-i18n="ui.consent.continue_text">Send text once</button></div>
   </section>
   <section id="approval" class="plate" hidden>
     <strong id="pending"></strong>
     <small id="destination"></small>
-    <div class="row"><small id="countdown" class="grow"></small><button id="cancel">取消</button><button id="confirm" class="primary">确认</button></div>
+    <div class="row"><small id="countdown" class="grow"></small><button id="cancel" data-i18n="ui.approval.cancel">Cancel</button><button id="confirm" class="primary" data-i18n="ui.approval.confirm">Confirm</button></div>
   </section>
   <section id="notice" class="plate row" hidden>
     <button id="summary" class="grow" role="status" aria-live="polite"></button>
-    <button id="noticeUndo" title="撤回上一步操作" hidden>↶ 撤回</button>
-    <button class="icon" id="clear" title="清除指引" data-icon="close" hidden></button>
+    <button id="noticeUndo" title="Undo last action" data-i18n-title="ui.undo.title" data-i18n="ui.undo.button" hidden>↶ Undo</button>
+    <button class="icon" id="clear" title="Clear guide" data-i18n-title="ui.notice.clear" data-icon="close" hidden></button>
   </section>
   <div id="island" hidden>
     <div id="orb" aria-hidden="true"><i></i></div>
     <span id="phase" role="status" aria-live="polite" class="grow"></span>
-    <button class="icon" id="mic" title="麦克风静音" data-icon="mic"></button>
-    <button class="icon" id="speaker" title="关闭语音输出" data-icon="volume"></button>
-    <button class="icon" id="hangup" title="挂断" data-icon="hangup"></button>
+    <button class="icon" id="mic" title="Mute microphone" data-i18n-title="ui.mic.mute" data-icon="mic"></button>
+    <button class="icon" id="speaker" title="Mute voice output" data-i18n-title="ui.speaker.off" data-icon="volume"></button>
+    <button class="icon" id="hangup" title="Hang up" data-i18n-title="ui.island.hangup" data-icon="hangup"></button>
   </div>
   <div id="buddyStatus" hidden role="status" aria-live="polite">
     <i class="pulse" aria-hidden="true"></i>
     <span id="buddyText"></span>
     <i class="caret" aria-hidden="true"></i>
   </div>
-  <nav id="petMenu" class="plate" role="menu" aria-label="快捷操作" hidden>
-    <button id="menuVoice" role="menuitem">开启语音</button>
-    <button id="menuUndo" role="menuitem">↶ 撤回上一步</button>
-    <button id="menuModel" role="menuitem">切换模型…</button>
-    <button id="menuLimit" role="menuitem">只操作当前目标</button>
-    <button id="menuSettings" role="menuitem">打开设置</button>
-    <button id="menuExit" role="menuitem">退出 DCC Buddy</button>
+  <nav id="petMenu" class="plate" role="menu" aria-label="Quick actions" data-i18n-aria-label="ui.menu.aria" hidden>
+    <button id="menuVoice" role="menuitem" data-i18n="ui.voice.start">Start voice</button>
+    <button id="menuUndo" role="menuitem" data-i18n="ui.menu.undo">↶ Undo last step</button>
+    <button id="menuModel" role="menuitem" data-i18n="ui.menu.model">Switch model…</button>
+    <button id="menuLimit" role="menuitem" data-i18n="ui.menu.limit">Limit to target</button>
+    <button id="menuSettings" role="menuitem" data-i18n="ui.menu.settings">Open settings</button>
+    <button id="menuExit" role="menuitem" data-i18n="ui.exit">Quit DCC Buddy</button>
   </nav>
-  <div id="pet" title="小模 · 拖动以移动，右键打开快捷菜单">
-    <img id="cat" src="data:image/png;base64,__CAT__" draggable="false" alt="小模">
+  <div id="pet" title="Buddy · Drag to move, right-click for quick menu" data-i18n-title="ui.pet.tooltip">
+    <img id="cat" src="data:image/png;base64,__CAT__" draggable="false" alt="Buddy">
   </div>
-  <nav id="tools" aria-label="小模">
-    <button class="icon" id="editor" title="新建对话" data-icon="edit"></button>
-    <button class="icon" id="voice" title="开启语音" data-icon="wave"></button>
-    <button class="icon" id="bell" title="消息" data-icon="bell" aria-expanded="false"><i id="unread" hidden></i></button>
-    <button class="icon" id="stop" title="立即停止" data-icon="stop" hidden></button>
+  <nav id="tools" aria-label="Buddy" data-i18n-aria-label="ui.pet.name">
+    <button class="icon" id="editor" title="New chat" data-i18n-title="ui.label.new_chat" data-icon="edit"></button>
+    <button class="icon" id="voice" title="Start voice" data-i18n-title="ui.voice.start" data-icon="wave"></button>
+    <button class="icon" id="bell" title="Messages" data-i18n-title="ui.label.messages" data-icon="bell" aria-expanded="false"><i id="unread" hidden></i></button>
+    <button class="icon" id="stop" title="Stop now" data-i18n-title="ui.label.stop" data-icon="stop" hidden></button>
   </nav>
 </main>
 <script>__I18N__</script>

@@ -36,6 +36,6 @@ window.renderModels = (catalog, onChange) => {
   root.render(<AgentModelSelector
     models={catalog.models} value={catalog.model}
     onChange={onChange} disabled={catalog.disabled}
-    label="执行模型" compact
+    label={window.t ? window.t('ui.models.active_label') : 'Model'} compact
   />)
 }

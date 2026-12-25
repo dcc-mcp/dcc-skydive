@@ -36,6 +36,7 @@ body[data-phase=error] #statusDot{background:#f87171;box-shadow:0 0 10px #f87171
 .step-row{display:flex;align-items:flex-start;gap:6px;font-size:11px;line-height:1.38;color:#c9d8e8}
 .step-row.done{color:#86e5bd}
 .step-row.active{color:#eef9ff;font-weight:600}
+.step-row.discarded{color:#8193a8;opacity:.78;text-decoration:line-through}
 .step-row.error{color:#fca5a5;font-weight:600}
 .step-mark{width:13px;flex:none;text-align:center}
 .step-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
@@ -47,6 +48,7 @@ body[data-phase=error] #statusDot{background:#f87171;box-shadow:0 0 10px #f87171
 @keyframes dotPulse{0%,100%{opacity:.55;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
 </style><body><script>__I18N__</script><script>
 let state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null}
+const tr=(k,p)=>window.t?window.t(k,p):k
 
 function hint(grid){
   document.body.dataset.phase=''
@@ -78,16 +80,20 @@ function jarvis(e){
     if(existing){
       existing.text=e.note;existing.status=e.stepStatus||existing.status;if(e.badge)existing.badge=e.badge
     }else{
-      for(const s of state.steps)if(s.status==='active')s.status='done'
+      const prevStatus=e.phase==='error'?'error':'discarded'
+      for(const s of state.steps)if(s.status==='active')s.status=prevStatus
       state.steps.push({id:e.step||0,text:e.note,status:e.stepStatus||'active',badge:e.badge||''})
       if(state.steps.length>7)state.steps=state.steps.slice(-7)
     }
-  }else if(e.phase==='step_done'||e.phase==='done'){
-    for(const s of state.steps)if(s.status==='active')s.status='done'
+  }
+  if(e.phase==='step_done'||e.phase==='done'){
+    const matched=e.step>0&&state.steps.find(s=>s.id===e.step)
+    if(matched)matched.status='done'
+    else for(const s of state.steps)if(s.status==='active')s.status='done'
   }else if(e.phase==='error'){
     for(const s of state.steps)if(s.status==='active')s.status='error'
     if(e.error){
-      state.steps.push({id:0,text:e.error,status:'error',badge:'暂停'})
+      state.steps.push({id:0,text:e.error,status:'error',badge:tr('ui.overlay.paused_badge')})
       if(state.steps.length>7)state.steps=state.steps.slice(-7)
     }
   }
@@ -160,12 +166,12 @@ function jarvis(e){
     const k=document.createElement('kbd')
     k.textContent=esc(e.key)
     const span=document.createElement('span')
-    span.textContent=esc(e.note||'执行按键')
+    span.textContent=esc(e.note||tr('ui.overlay.key_default'))
     kb.append(k,span)
     document.body.append(kb)
   }
 
-  // Skydive-style live task notes card
+  // Live task notes card
   const notes=document.createElement('aside')
   notes.id='notes'
   const head=document.createElement('div')
@@ -174,7 +180,14 @@ function jarvis(e){
   dot.id='statusDot'
   const title=document.createElement('span')
   title.id='notesTitle'
-  const phaseLabel={thinking:'分析中',preview:'准备操控',acting:'正在操控',step_done:'已执行一步',done:'已完成',error:'已暂停'}[state.phase]||'运行中'
+  const phaseLabel={
+    thinking:tr('ui.overlay.phase_thinking'),
+    preview:tr('ui.overlay.phase_preview'),
+    acting:tr('ui.overlay.phase_acting'),
+    step_done:tr('ui.overlay.phase_step_done'),
+    done:tr('ui.overlay.phase_done'),
+    error:tr('ui.overlay.phase_error'),
+  }[state.phase]||tr('ui.overlay.phase_running')
   title.textContent=phaseLabel+(state.app?' · '+state.app:'')
   head.append(dot,title)
   notes.append(head)
@@ -182,19 +195,19 @@ function jarvis(e){
   if(state.goal){
     const goalEl=document.createElement('div')
     goalEl.id='notesGoal'
-    goalEl.textContent='笔记 · '+esc(state.goal)
+    goalEl.textContent=tr('ui.overlay.goal_prefix',{goal:esc(state.goal)})
     notes.append(goalEl)
   }
 
   const list=document.createElement('div')
   list.id='notesList'
-  const rows=state.steps.length?state.steps.slice(-6):[{text:'正在分析当前窗口画面…',status:'active',badge:''}]
+  const rows=state.steps.length?state.steps.slice(-6):[{text:tr('ui.overlay.waiting'),status:'active',badge:''}]
   for(const row of rows){
     const item=document.createElement('div')
     item.className='step-row '+row.status
     const mark=document.createElement('span')
     mark.className='step-mark'
-    mark.textContent=row.status==='done'?'✓':row.status==='error'?'✕':'▸'
+    mark.textContent=row.status==='done'?'✓':row.status==='error'?'✕':row.status==='discarded'?'−':'▸'
     const txt=document.createElement('span')
     txt.className='step-text'
     txt.textContent=esc(row.text)

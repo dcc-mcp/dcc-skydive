@@ -49,6 +49,8 @@ export interface SpeakOptions {
   minGapMs?: number;
   /** Force interrupting an in-flight utterance even for non-high priority. */
   interrupt?: boolean;
+  /** Invoked only when this utterance is actually dispatched to speechSynthesis. */
+  onSpoken?: () => void;
 }
 
 const MAX_SPOKEN_CHARS = 76;
@@ -73,15 +75,15 @@ function cleanForSpeech(raw: string): string {
     }
   }
   return text
-    .replace(/^(模型回复|未操作|画面复核|当前画面|正在执行|回复失败|已完成|已暂停|需核对|已撤回)\s*·\s*/u, '')
-    .replace(/\s*·\s*\d+\s*次操作$/u, '')
+    .replace(/^(模型回复|未操作|画面复核|当前画面|正在执行|回复失败|已完成|已暂停|需核对|已撤回|Model reply|Not acted|Visual check|Current screen|Running|Reply failed|Done|Paused|Needs review|Undone)\s*·\s*/iu, '') // i18n-allow
+    .replace(/\s*·\s*\d+\s*(次操作|actions?)$/iu, '') // i18n-allow
     .replace(/\s*·\s*PID\s*\d+(\s*\/\s*HWND\s*\d+)?/gi, '')
-    .replace(/[（(][^）)]*exit code[^）)]*[）)]/gi, '')
+    .replace(/[（(][^）)]*exit code[^）)]*[）)]/gi, '') // i18n-allow
     .replace(/https?:\/\/\S+/gi, '')
-    .replace(/[A-Za-z]:\\[^\s，。,；;)]+/g, '')
-    .replace(/\/(?:Users|home|var|tmp|opt)\/[^\s，。,；;)]+/g, '')
+    .replace(/[A-Za-z]:\\[^\s，。,；;)]+/g, '') // i18n-allow
+    .replace(/\/(?:Users|home|var|tmp|opt)\/[^\s，。,；;)]+/g, '') // i18n-allow
     .replace(/[`*_#]+/g, '')
-    .replace(/\s*·\s*/g, '，')
+    .replace(/\s*·\s*/g, isMostlyEnglish(text) ? ', ' : '，') // i18n-allow
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -93,10 +95,10 @@ function capClause(clause: string): string {
   if (chars.length <= MAX_SPOKEN_CHARS) return trimmed;
   const slice = chars.slice(0, MAX_SPOKEN_CHARS).join('');
   const lastStop = Math.max(
-    slice.lastIndexOf('。'),
-    slice.lastIndexOf('！'),
-    slice.lastIndexOf('？'),
-    slice.lastIndexOf('，'),
+    slice.lastIndexOf('。'), // i18n-allow
+    slice.lastIndexOf('！'), // i18n-allow
+    slice.lastIndexOf('？'), // i18n-allow
+    slice.lastIndexOf('，'), // i18n-allow
     slice.lastIndexOf('. '),
     slice.lastIndexOf(', '),
   );
@@ -126,7 +128,7 @@ export function splitIntoClauses(raw: string, maxClauses = MAX_SPOKEN_CLAUSES): 
     return single ? [single] : [];
   }
   const parts = text
-    .split(/(?<=[。！？!?；;])\s*|\n+/u)
+    .split(/(?<=[。！？!?；;])\s*|\n+/u) // i18n-allow
     .map((part) => part.trim())
     .filter(Boolean);
   const clauses: string[] = [];
@@ -376,6 +378,8 @@ export class LocalVoiceSpeaker {
     this.lastSpokenAt = ts;
     // Mark speaking proactively so the Rust echo-guard arms BEFORE the first
     // audio syllable reaches the speakers (prevents self-triggering X-ASR).
-    return this.dispatchUtterance(clauses[0], gen);
+    const started = this.dispatchUtterance(clauses[0], gen);
+    if (started) opts.onSpoken?.();
+    return started;
   }
 }

@@ -7,7 +7,8 @@
 export const FRAME_DURATION_SEC = 0.02;
 export const JITTER_HEADROOM_SEC = 0.056;
 export const DRIFT_TRIM_SEC = 0.16;
-export const SILENCE_RMS_THRESHOLD = 0.004;
+export const SILENCE_RMS_THRESHOLD = 0.0015;
+export const MIN_QUIET_FRAMES_FOR_TRIM = 6;
 export const MAX_BACKLOG_SEC = 0.8;
 export const ECHO_HANGOVER_MS = 260;
 
@@ -31,9 +32,41 @@ export class PcmPlayoutPlanner {
   backlogDrops = 0;
   driftTrims = 0;
   scheduledFrames = 0;
+  private peakRms = 0;
+  private noiseFloor = Infinity;
+  private quietStreak = 0;
+  private sinceLastTrim = 0;
 
   reset(): void {
     this.endsAt = 0;
+    this.peakRms = 0;
+    this.noiseFloor = Infinity;
+    this.quietStreak = 0;
+    this.sinceLastTrim = 0;
+  }
+
+  private isSustainedSilence(micRms: number): boolean {
+    if (micRms > this.peakRms) this.peakRms = micRms;
+    else this.peakRms *= 0.999;
+    if (micRms < this.noiseFloor) this.noiseFloor = micRms;
+    else this.noiseFloor = this.noiseFloor * 0.995 + micRms * 0.005;
+
+    // Never treat a single low-energy frame (e.g. quiet speech at 0.003 RMS right
+    // after a delivery burst) as silence. Require digital zero or sustained
+    // floor-level pauses far below recent speech peaks.
+    const floorSilence =
+      micRms === 0 ||
+      (micRms <= SILENCE_RMS_THRESHOLD &&
+        micRms <= this.noiseFloor * 1.35 &&
+        this.peakRms > 0 &&
+        micRms <= this.peakRms * 0.08);
+    if (floorSilence) {
+      this.quietStreak += 1;
+    } else {
+      this.quietStreak = 0;
+    }
+    this.sinceLastTrim += 1;
+    return this.quietStreak >= MIN_QUIET_FRAMES_FOR_TRIM && this.sinceLastTrim >= 2;
   }
 
   schedule(nowSec: number, micRms = 1): ScheduleDecision {
@@ -42,11 +75,13 @@ export class PcmPlayoutPlanner {
       this.backlogDrops += 1;
       return { start: this.endsAt, fadeIn: false, skip: false, backlog: true, underrun: false };
     }
+    const trimmable = this.isSustainedSilence(micRms);
     // Gently bleed off small clock-skew buildup (e.g. +0.5% RDP mic vs AudioContext)
-    // only on silent/low-energy frames so speech is never clipped and long calls
-    // never drift into a false backlog disconnect.
-    if (queued > DRIFT_TRIM_SEC && micRms < SILENCE_RMS_THRESHOLD) {
+    // only on confirmed sustained silence so quiet speech frames are never clipped
+    // and long calls never drift into a false backlog disconnect.
+    if (queued > DRIFT_TRIM_SEC && trimmable) {
       this.driftTrims += 1;
+      this.sinceLastTrim = 0;
       return { start: this.endsAt, fadeIn: false, skip: true, backlog: false, underrun: false };
     }
     const fresh = this.endsAt === 0;
