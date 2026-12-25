@@ -5,7 +5,7 @@ import { transformSync } from 'esbuild'
 
 const source = readFileSync(new URL('./localSpeech.ts', import.meta.url), 'utf8')
 const { code } = transformSync(source, { loader: 'ts', format: 'esm' })
-const { LocalVoiceSpeaker, summarizeForSpeech, pickVoice } = await import(
+const { LocalVoiceSpeaker, summarizeForSpeech, splitIntoClauses, pickVoice } = await import(
   'data:text/javascript;base64,' + Buffer.from(code).toString('base64')
 )
 
@@ -158,4 +158,67 @@ test('SpeechStyle adapts replies to context, rotates without repeating, and avoi
   assert.equal(style.shouldSpeakComputerStatus('正在查看窗口'), false)
   assert.equal(style.shouldSpeakComputerStatus('步骤 2：点击菜单'), false)
   assert.equal(style.shouldSpeakComputerStatus('正在打开 Blender'), true)
+})
+
+test('splitIntoClauses and LocalVoiceSpeaker stream multi-clause replies sequentially and drop queue on stop', () => {
+  const clauses = splitIntoClauses(
+    '模型回复 · 第一步已经在 Blender 里创建了小球。第二步把材质调成了水滴玻璃！第三步渲染预览已就绪。第四步略过。',
+  )
+  assert.deepEqual(clauses, [
+    '第一步已经在 Blender 里创建了小球。',
+    '第二步把材质调成了水滴玻璃！',
+    '第三步渲染预览已就绪。',
+  ])
+
+  const spoken = []
+  let activeUtterance = null
+  const states = []
+  let clock = 5000
+  const speaker = new LocalVoiceSpeaker({
+    synth: {
+      getVoices: () => [{ name: 'Microsoft Yaoyao', lang: 'zh-CN' }],
+      speak: (u) => {
+        activeUtterance = u
+        spoken.push(u.text)
+        u.onstart?.()
+      },
+      cancel: () => {},
+    },
+    createUtterance: (text) => ({
+      text,
+      lang: 'zh-CN',
+      rate: 1,
+      pitch: 1,
+      volume: 1,
+      voice: null,
+      onstart: null,
+      onend: null,
+      onerror: null,
+    }),
+    onStateChange: (s) => states.push(s),
+    now: () => clock,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    setTimeoutFn: () => 1,
+    clearTimeoutFn: () => {},
+  })
+
+  assert.equal(
+    speaker.speak('第一句先播报结果。第二句补充细节！第三句确认完成。', { priority: 'high' }),
+    true,
+  )
+  assert.deepEqual(spoken, ['第一句先播报结果。'])
+  assert.equal(speaker.isSpeaking(), true)
+
+  // Finishing clause 1 seamlessly chains clause 2 without dropping speaking state
+  activeUtterance?.onend?.()
+  assert.deepEqual(spoken, ['第一句先播报结果。', '第二句补充细节！'])
+  assert.equal(speaker.isSpeaking(), true)
+  assert.equal(states.includes(false), false)
+
+  // Barge-in stop during clause 2 clears remaining clause 3 immediately
+  speaker.stop()
+  assert.equal(speaker.isSpeaking(), false)
+  activeUtterance?.onend?.()
+  assert.deepEqual(spoken, ['第一句先播报结果。', '第二句补充细节！'])
 })

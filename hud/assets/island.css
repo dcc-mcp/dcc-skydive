@@ -102,6 +102,24 @@ header strong{padding-left:4px;font-size:15px}
 #question:focus-within{border-color:var(--dcc-focus)}
 #choices button{min-height:24px;font-size:12px;padding:2px 7px;color:var(--quiet)}
 #picker{justify-content:flex-start;background:transparent}
+#picker[aria-expanded=true]{background:#ffffff14;color:var(--dcc-text)}
+#undoBtn,#noticeUndo{flex:none;min-height:24px;font-size:12px;padding:2px 8px;border-radius:999px;background:rgba(74,168,255,.16);border:1px solid rgba(112,188,255,.34);color:#cfe9ff}
+#undoBtn:hover:enabled,#noticeUndo:hover:enabled{background:rgba(74,168,255,.28)}
+#quickModels{display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:14px;background:rgba(13,18,27,.94);border:1px solid var(--edge);box-shadow:0 8px 22px rgba(0,0,0,.38);animation:reveal var(--dcc-enter) var(--dcc-ease)}
+#quickRuntimes{flex-wrap:wrap}
+#quickRuntimes button{min-height:26px;font-size:11px;padding:2px 8px;flex:0 1 auto}
+#quickModelList{display:flex;flex-direction:column;gap:3px;max-height:142px}
+#quickModelList button{width:100%;min-height:29px;padding:4px 9px;justify-content:space-between;text-align:left;font-size:12px;color:var(--quiet);background:transparent}
+#quickModelList button:hover:enabled{background:#ffffff14;color:var(--dcc-text)}
+#quickModelList button[aria-pressed=true]{background:var(--dcc-active);color:var(--dcc-text);font-weight:600}
+#quickModelList button span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#quickModelList .tag{font-size:10px;padding:1px 6px;border-radius:999px;background:#ffffff14;color:#9fd4ff;flex:none}
+.quickFoot{padding-top:2px}
+.quickFoot button{min-height:24px;font-size:11px;padding:2px 8px}
+#petMenu{width:184px;padding:6px;border-radius:16px;display:flex;flex-direction:column;gap:2px;background:color-mix(in srgb,var(--glass) 96%,transparent);border:1px solid var(--edge);box-shadow:0 10px 26px rgba(0,0,0,.42)}
+#petMenu button{width:100%;min-height:30px;padding:4px 10px;justify-content:flex-start;font-size:12.5px;background:transparent;border-radius:10px}
+#petMenu button:hover:enabled{background:#ffffff18}
+#menuExit{color:#fca5a5}
 #route{display:block;flex:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:11px/16px Consolas,monospace;user-select:text}
 #settings,#modelsPanel,#keys{padding:4px;display:flex;flex-direction:column;gap:10px}
 #settings>*,#modelsPanel>*,#keys>*{flex:none}

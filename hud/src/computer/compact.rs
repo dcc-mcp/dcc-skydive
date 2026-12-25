@@ -33,7 +33,8 @@ wait ["purpose"]  (loading only)
 reply "brief answer to a side question while continuing the active task"
 ask "specific question or blocker"
 done "short visible evidence of the complete goal in user's language"  (only when fully verified on this image)
-Optional burst: chain 2-4 deterministic routine GUI steps on ONE line separated by " ; " (e.g. R click 400 220 "focus" ; R key "Ctrl+A" "select" ; R type "10" "enter" ; R key Return "confirm"). Never mix V/B/ask/done/reply/field/nums in a burst."#;
+Optional burst: chain 2-4 deterministic routine GUI steps on ONE line separated by " ; " (e.g. R click 400 220 "focus" ; R key "Ctrl+A" "select" ; R type "10" "enter" ; R key Return "confirm"). Never mix V/B/ask/done/reply/field/nums in a burst.
+In 3D DCC viewports (Blender/Maya/Houdini), never rely on modal G/R/S + mouse move; use deterministic axis+numeric bursts (e.g. R key G "move" ; R key X "X axis" ; R type "2.5" "offset" ; R key Return "confirm") or edit Transform number fields directly."#;
 
 /// Strip a single optional markdown code fence around the model reply.
 pub(super) fn strip_fence(raw: &str) -> Result<&str> {

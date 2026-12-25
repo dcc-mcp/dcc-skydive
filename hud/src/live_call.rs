@@ -135,12 +135,32 @@ impl Conversation {
         self.fresh = true;
     }
     pub fn choose(&mut self, choice: crate::host::Choice) {
+        let agent_changed = self.choice.agent != choice.agent;
         if self.choice != choice {
             self.contract = Arc::default();
-            self.session = Arc::default();
-            self.audio_session = Default::default();
+            // Keep the active CueMesh session alive when only switching model /
+            // effort / tier within the same runtime so conversation memory is
+            // preserved and the next turn incurs zero session-creation stall.
+            if agent_changed {
+                self.session = Arc::default();
+                self.audio_session = Default::default();
+            }
         }
         self.choice = choice;
+    }
+
+    /// Pre-warm the CueMesh daemon connection and runtime session asynchronously
+    /// (on partial speech or right after changing settings) so handoff latency
+    /// is hidden before the user finishes speaking.
+    pub fn warm_in_background(&self) {
+        if crate::host::local_only() || crate::helium::selected(&self.choice) {
+            return;
+        }
+        let clone = self.clone();
+        tokio::spawn(async move {
+            let silent: Emit = Arc::new(|_| {});
+            let _ = clone.attach(None, &silent).await;
+        });
     }
     pub async fn attach(
         &self,

@@ -52,12 +52,9 @@ export interface SpeakOptions {
 }
 
 const MAX_SPOKEN_CHARS = 76;
+const MAX_SPOKEN_CLAUSES = 3;
 
-/**
- * Condense HUD status/result/error text into crisp, natural phone-call speech.
- * Strips JSON blobs, Windows/Unix paths, URLs, PIDs, markdown, and noisy labels.
- */
-export function summarizeForSpeech(raw: string): string {
+function cleanForSpeech(raw: string): string {
   if (!raw) return '';
   let text = raw.trim();
   if (!text) return '';
@@ -75,8 +72,8 @@ export function summarizeForSpeech(raw: string): string {
       return '';
     }
   }
-  text = text
-    .replace(/^(模型回复|未操作|画面复核|当前画面|正在执行|回复失败|已完成|已暂停|需核对)\s*·\s*/u, '')
+  return text
+    .replace(/^(模型回复|未操作|画面复核|当前画面|正在执行|回复失败|已完成|已暂停|需核对|已撤回)\s*·\s*/u, '')
     .replace(/\s*·\s*\d+\s*次操作$/u, '')
     .replace(/\s*·\s*PID\s*\d+(\s*\/\s*HWND\s*\d+)?/gi, '')
     .replace(/[（(][^）)]*exit code[^）)]*[）)]/gi, '')
@@ -87,21 +84,58 @@ export function summarizeForSpeech(raw: string): string {
     .replace(/\s*·\s*/g, '，')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function capClause(clause: string): string {
+  const trimmed = clause.trim();
+  if (!trimmed) return '';
+  const chars = Array.from(trimmed);
+  if (chars.length <= MAX_SPOKEN_CHARS) return trimmed;
+  const slice = chars.slice(0, MAX_SPOKEN_CHARS).join('');
+  const lastStop = Math.max(
+    slice.lastIndexOf('。'),
+    slice.lastIndexOf('！'),
+    slice.lastIndexOf('？'),
+    slice.lastIndexOf('，'),
+    slice.lastIndexOf('. '),
+    slice.lastIndexOf(', '),
+  );
+  return lastStop >= 16 ? slice.slice(0, lastStop + 1).trim() : slice.trim();
+}
+
+/**
+ * Condense HUD status/result/error text into crisp, natural phone-call speech.
+ * Strips JSON blobs, Windows/Unix paths, URLs, PIDs, markdown, and noisy labels.
+ */
+export function summarizeForSpeech(raw: string): string {
+  const text = cleanForSpeech(raw);
   if (!text) return '';
-  // Prefer the first 1-2 natural sentences if long
-  const chars = Array.from(text);
-  if (chars.length > MAX_SPOKEN_CHARS) {
-    const slice = chars.slice(0, MAX_SPOKEN_CHARS).join('');
-    const lastStop = Math.max(
-      slice.lastIndexOf('。'),
-      slice.lastIndexOf('！'),
-      slice.lastIndexOf('？'),
-      slice.lastIndexOf('，'),
-      slice.lastIndexOf('. '),
-    );
-    text = lastStop >= 16 ? slice.slice(0, lastStop + 1).trim() : slice.trim();
+  return capClause(text);
+}
+
+/**
+ * Split a multi-sentence reply into up to `maxClauses` crisp clauses so the
+ * first clause starts speaking in < 80 ms while subsequent clauses chain
+ * seamlessly on `onend` (and drop instantly on barge-in `stop()`).
+ */
+export function splitIntoClauses(raw: string, maxClauses = MAX_SPOKEN_CLAUSES): string[] {
+  const text = cleanForSpeech(raw);
+  if (!text || maxClauses <= 0) return [];
+  if (maxClauses === 1) {
+    const single = capClause(text);
+    return single ? [single] : [];
   }
-  return text;
+  const parts = text
+    .split(/(?<=[。！？!?；;])\s*|\n+/u)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const clauses: string[] = [];
+  for (const part of parts) {
+    const capped = capClause(part);
+    if (capped) clauses.push(capped);
+    if (clauses.length >= maxClauses) break;
+  }
+  return clauses;
 }
 
 function isMostlyEnglish(text: string): boolean {
@@ -155,6 +189,7 @@ export class LocalVoiceSpeaker {
   private lastText = '';
   private lastSpokenAt = -Infinity;
   private generation = 0;
+  private queue: string[] = [];
   private pulseTimer: number | null = null;
   private pendingAckTimer: number | null = null;
   private pulsePhase = 0;
@@ -245,6 +280,7 @@ export class LocalVoiceSpeaker {
 
   stop(): void {
     this.cancelPendingAck();
+    this.queue = [];
     this.generation += 1;
     try {
       this.synth?.cancel();
@@ -254,18 +290,66 @@ export class LocalVoiceSpeaker {
     this.setSpeaking(false);
   }
 
+  private dispatchUtterance(clause: string, gen: number): boolean {
+    if (this.muted || !this.synth) {
+      this.queue = [];
+      this.setSpeaking(false);
+      return false;
+    }
+    const utter = this.createUtterance(clause);
+    const voices = this.synth.getVoices?.() ?? [];
+    const voice = pickVoice(voices, clause);
+    const english = isMostlyEnglish(clause);
+    utter.voice = voice;
+    utter.lang = voice?.lang || (english ? 'en-US' : 'zh-CN');
+    utter.rate = english ? 1.05 : 1.02;
+    utter.pitch = english ? 1.0 : 1.02;
+    utter.volume = 0.95;
+
+    utter.onstart = () => {
+      if (this.generation === gen) this.setSpeaking(true);
+    };
+    utter.onend = () => {
+      if (this.generation !== gen) return;
+      const next = this.queue.shift();
+      if (next && !this.muted && this.synth) {
+        this.dispatchUtterance(next, gen);
+      } else {
+        this.queue = [];
+        this.setSpeaking(false);
+      }
+    };
+    utter.onerror = () => {
+      if (this.generation === gen) {
+        this.queue = [];
+        this.setSpeaking(false);
+      }
+    };
+
+    this.setSpeaking(true);
+    try {
+      this.synth.speak(utter);
+      return true;
+    } catch {
+      this.queue = [];
+      this.setSpeaking(false);
+      return false;
+    }
+  }
+
   speak(raw: string, opts: SpeakOptions = {}): boolean {
     if (this.muted || !this.synth) return false;
-    const text = summarizeForSpeech(raw);
-    if (!text) return false;
     const priority = opts.priority ?? 'normal';
+    const clauses = splitIntoClauses(raw, priority === 'high' ? MAX_SPOKEN_CLAUSES : 1);
+    if (!clauses.length) return false;
+    const dedupKey = clauses.join(' ');
     const ts = this.now();
 
     // Any real speech supersedes a pending delayed thinking filler.
     this.cancelPendingAck();
 
     // Deduplicate identical phrase within 3.2 s
-    if (text === this.lastText && ts - this.lastSpokenAt < 3200) return false;
+    if (dedupKey === this.lastText && ts - this.lastSpokenAt < 3200) return false;
 
     // Never chop off an in-flight sentence for routine progress updates;
     // only high-priority replies/results/errors or explicit interrupts preempt.
@@ -279,6 +363,7 @@ export class LocalVoiceSpeaker {
     }
 
     const gen = ++this.generation;
+    this.queue = clauses.slice(1);
     if (this.speaking || priority === 'high' || opts.interrupt) {
       try {
         this.synth.cancel();
@@ -286,36 +371,11 @@ export class LocalVoiceSpeaker {
         // Ignore cancel errors.
       }
     }
-    const utter = this.createUtterance(text);
-    const voices = this.synth.getVoices?.() ?? [];
-    const voice = pickVoice(voices, text);
-    const english = isMostlyEnglish(text);
-    utter.voice = voice;
-    utter.lang = voice?.lang || (english ? 'en-US' : 'zh-CN');
-    utter.rate = english ? 1.05 : 1.02;
-    utter.pitch = english ? 1.0 : 1.02;
-    utter.volume = 0.95;
 
-    utter.onstart = () => {
-      if (this.generation === gen) this.setSpeaking(true);
-    };
-    const finish = () => {
-      if (this.generation === gen) this.setSpeaking(false);
-    };
-    utter.onend = finish;
-    utter.onerror = finish;
-
-    this.lastText = text;
+    this.lastText = dedupKey;
     this.lastSpokenAt = ts;
     // Mark speaking proactively so the Rust echo-guard arms BEFORE the first
     // audio syllable reaches the speakers (prevents self-triggering X-ASR).
-    this.setSpeaking(true);
-    try {
-      this.synth.speak(utter);
-      return true;
-    } catch {
-      this.setSpeaking(false);
-      return false;
-    }
+    return this.dispatchUtterance(clauses[0], gen);
   }
 }

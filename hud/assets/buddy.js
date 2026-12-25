@@ -28,7 +28,8 @@ const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fiel
 
 let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=false, exchange=''
 let busy=false, pending=false, online=false, localOnly=false, speaking=false, localSpeaking=false
-let activeMood='', activeStep='', moodTimer=null, lastUserText=''
+let activeMood='', activeStep='', moodTimer=null, lastUserText='', canUndo=false
+let partialPreview='', partialTimer=null, quickOpen=false, quickAgent='', quickCatalogs={}
 let draft=null, localHint=false, reviewId=0
 const heliumAgent='dcc-buddy-helium'
 const speechName={local:'本机',codex:'Codex',helium:'原声'}
@@ -136,8 +137,98 @@ const sizes=new ResizeObserver(shape)
 for(const el of $('launcher').children)sizes.observe(el)
 window.addEventListener('resize',()=>{previousShape='';shape()})
 
+function clearPartialPreview(){
+ clearTimeout(partialTimer)
+ partialTimer=null
+ partialPreview=''
+}
+function closeQuickOverlay(){
+ quickOpen=false
+ $('quickModels').hidden=true
+ $('picker').setAttribute('aria-expanded','false')
+ $('petMenu').hidden=true
+}
+function toggleQuickModels(force){
+ const next=typeof force==='boolean'?force:!quickOpen
+ quickOpen=next
+ $('petMenu').hidden=true
+ $('quickModels').hidden=!next
+ $('picker').setAttribute('aria-expanded',String(next))
+ if(next){
+   quickAgent=choice.agent||'codex'
+   renderQuickModels()
+   if(!localOnly)dispatch('catalog',{agent:quickAgent})
+ }
+ shape()
+}
+function renderQuickModels(){
+ if(!quickOpen)return
+ const cat=quickCatalogs[quickAgent]||catalog
+ const runtimesHost=$('quickRuntimes')
+ const listHost=$('quickModelList')
+ runtimesHost.replaceChildren()
+ listHost.replaceChildren()
+ const rawRuntimes=cat?.runtimes?.length?cat.runtimes:[
+   {id:'codex',name:'Codex',status:'ready'},
+   {id:'claude-code',name:'Claude Code',status:'ready'},
+   ...(installed?[{id:heliumAgent,name:'Gemini Helium',status:'ready'}]:[])
+ ]
+ const shortName=item=>{
+   if(item.id==='codex')return 'Codex'
+   if(item.id==='claude-code')return 'Claude'
+   if(item.id===heliumAgent)return 'Helium'
+   const base=(item.name||item.id).replace(/^Antigravity\s*·\s*/,'')
+   return item.local?base+' · 本地':base
+ }
+ for(const item of rawRuntimes){
+   if(item.status==='unavailable'&&item.id!==quickAgent)continue
+   const btn=document.createElement('button')
+   btn.textContent=shortName(item)
+   btn.setAttribute('aria-pressed',String(item.id===quickAgent))
+   btn.disabled=item.status==='unavailable'
+   btn.onclick=()=>{
+     quickAgent=item.id
+     renderQuickModels()
+     if(!quickCatalogs[item.id]&&!localOnly)dispatch('catalog',{agent:item.id})
+   }
+   runtimesHost.append(btn)
+ }
+ const activeCat=quickCatalogs[quickAgent]
+ if(!activeCat){
+   const wait=document.createElement('small')
+   wait.textContent='正在读取可用模型…'
+   listHost.append(wait)
+ }else{
+   const items=(activeCat.models||[]).slice(0,18)
+   for(const m of items){
+     const val=typeof m==='string'?m:(m.value??'')
+     const lbl=typeof m==='string'?m:(m.label||val||'默认模型')
+     const btn=document.createElement('button')
+     const left=document.createElement('span')
+     left.textContent=lbl
+     btn.append(left)
+     const isCurrent=choice.agent===quickAgent&&(choice.model||'')===val
+     if(isCurrent||/\[视觉\]|本地/i.test(lbl)){
+       const tag=document.createElement('span')
+       tag.className='tag'
+       tag.textContent=isCurrent?'当前':'视觉'
+       btn.append(tag)
+     }
+     btn.setAttribute('aria-pressed',String(isCurrent))
+     btn.onclick=()=>{
+       closeQuickOverlay()
+       dispatch('quick_model',{agent:quickAgent,model:val})
+     }
+     listHost.append(btn)
+   }
+ }
+ const caps=cat?.capabilities
+ const localCount=Array.isArray(caps?.local_services)?caps.local_services.length:0
+ $('quickCapability').textContent=localCount>0?`已发现 ${localCount} 个本机多模态服务`:(cat?.runtimes?.some(r=>r.local)?'已接入本机模型服务':'秒级热切 · 保持当前对话上下文')
+}
 function panel(next=''){
  clearTimeout(catalogTimer)
+ closeQuickOverlay()
  page=next
  $('sheet').hidden=!pages[next]
  $('done').hidden=next!=='modelsPanel'
@@ -257,6 +348,7 @@ function updateBuddyVisual(){
    if(effectiveMood==='act')pillText='正在操控 '+target.split(' · ')[0]
    else if(effectiveMood==='think')pillText=pending||draft?'等待你确认操作':'正在处理…'
    else if(effectiveMood==='speak')pillText='小模正在回复'
+   else if(partialPreview&&page!=='chat')pillText='正在听 · '+partialPreview
  }
  const showPill=!!pillText
  $('buddyStatus').hidden=!showPill
@@ -306,7 +398,18 @@ function refresh(){
  icon($('speaker'),silent?'silent':'volume')
  $('list').disabled=busy||pending||remote
  $('send').disabled=blocked&&!(busy&&prefs.computer&&!pending&&!remote)
- $('picker').disabled=$('configure').disabled=$('direct').disabled=$('sounds').disabled=blocked||!!kind
+ $('picker').disabled=busy||pending||remote
+ $('configure').disabled=$('direct').disabled=$('sounds').disabled=blocked||!!kind
+ const undoReady=canUndo&&!busy&&!pending&&!remote
+ $('undoBtn').hidden=!undoReady
+ $('undoBtn').disabled=!undoReady
+ $('noticeUndo').hidden=!undoReady||$('notice').hidden
+ $('noticeUndo').disabled=!undoReady
+ $('menuVoice').textContent=voiceOn?'挂断语音':'开启语音'
+ $('menuVoice').disabled=!voiceOn&&!!kind
+ $('menuUndo').disabled=!undoReady
+ $('menuModel').disabled=localOnly||busy||pending||remote
+ $('menuLimit').disabled=blocked||!target||!!limit
  $('editor').disabled=blocked
  $('confirm').disabled=$('cancel').disabled=!pending||busy
  $('device').disabled=!!kind
@@ -316,10 +419,12 @@ function refresh(){
  $('limit').disabled=blocked||!target||!!limit
  $('scope').textContent=limit?'仅此窗口 · PID '+limit[0]+' / HWND '+limit[1]:target||'自动定位应用，修改前会核对目标。'
  $('route').hidden=!$('route').textContent||!['chat','settings'].includes(page)
- const modelLabel=choice.model||choice.agent||'codex'
+ const isLocalAgent=['ollama','lm-studio','vllm','llama-cpp'].includes(choice.agent)
+ const agentPrefix=choice.agent==='claude-code'?'Claude':choice.agent==='codex'?'Codex':choice.agent===heliumAgent?'Helium':(isLocalAgent?(choice.agent+' [本地]'):(choice.agent||'Codex'))
+ const modelLabel=choice.model?(choice.agent&&choice.agent!=='codex'&&!choice.model.toLowerCase().includes(agentPrefix.toLowerCase())?agentPrefix+' · '+choice.model:choice.model):agentPrefix
  const brain=choice.agent===heliumAgent?'Helium '+choice.effort:(choice.effort?modelLabel+' · '+choice.effort:modelLabel)
- $('picker').textContent=speechName[prefs.speech]+' → '+brain
- $('picker').ariaLabel='语音与执行设置'
+ $('picker').textContent=speechName[prefs.speech]+' → '+brain+' ▾'
+ $('picker').ariaLabel='快速切换运行器与模型'
  $('voice').title=voiceOn?'挂断语音':nativeControl?'Codex 通话 · '+brain+' 决策，按需共享目标窗口并直接操作':prefs.speech==='codex'?'拨打 Codex 通话 · '+brain:prefs.speech==='helium'?'向 Helium 发送原声指令':'开启本机语音'
  $('direct').textContent=prefs.direct?'直接执行 · 开':'逐条确认'
  $('sounds').textContent=prefs.sounds?'按钮音效 · 开':'按钮音效 · 关'
@@ -388,6 +493,10 @@ function requestCatalog(agent){
  dispatch('catalog',{agent})
 }
 function renderCatalog(e){
+ if(e?.choice?.agent){
+   quickCatalogs[e.choice.agent]=e
+   if(quickOpen)renderQuickModels()
+ }
  if(e.choice.agent!==requested||page!=='modelsPanel')return
  clearTimeout(catalogTimer)
  // Only refresh pending discovery while the selected agent is unresolved.
@@ -518,7 +627,7 @@ window.receive=e=>{
      if(navigator.platform.startsWith('Mac'))$('preset').textContent='填入 F13–F20 组合'
      online=e.online;ready=e.inputs.length>0;localDecoder=e.available;exchange=e.exchange||''
      choice=e.choice;localOnly=e.localOnly;limit=e.only;hotkeys=e.hotkeys
-     prefs=e.prefs;installed=e.heliumInstalled;canArm=e.canArm
+     prefs=e.prefs;installed=e.heliumInstalled;canArm=e.canArm;canUndo=!!e.canUndo
      $('device').add(new Option(e.inputs.length?'系统默认输入':'没有可用输入',''))
      for(const name of e.inputs)$('device').add(new Option(name,name))
      $('testFiles').hidden=!e.files.length
@@ -555,7 +664,10 @@ window.receive=e=>{
      choice=e.choice;prefs=e.prefs;armed=false
      if(!prefs.sounds){stopRing();stopLocalSpeech()}
      if(changed&&prefs.sounds)sound('mic-on')
-     if(page==='modelsPanel'){panel('chat');notice('语音与执行设置已更新')}
+     if(e.quick){
+       const labelModel=e.choice.model||e.choice.agent
+       notice('已切换至 '+labelModel,'good',2600)
+     }else if(page==='modelsPanel'){panel('chat');notice('语音与执行设置已更新')}
      break
    }
    case 'armed':armed=e.value;break
@@ -625,12 +737,18 @@ window.receive=e=>{
    case 'partial':
      if(localSpeaking&&e.text&&e.text.trim().length>=2)stopLocalSpeech()
      if(draft||localOnly&&localHint&&page!=='chat')break
+     if(e.text&&e.text.trim()){
+       partialPreview=e.text.trim()
+       clearTimeout(partialTimer)
+       partialTimer=setTimeout(()=>{partialPreview='';refresh()},2600)
+     }
      if(page==='chat'){
         if(!transcript)transcript=log(' ','note',false)
         transcript.textContent=e.text
-     }else if(!pending&&!busy)notice(e.text,'',2400)
+     }
      break
    case 'user':
+     clearPartialPreview()
      stopLocalSpeech()
      lastUserText=e.text||''
      transcript?.remove();transcript=null
@@ -652,7 +770,13 @@ window.receive=e=>{
      say(msg,{priority:'high'})
      log('模型回复 · '+msg);break
    case 'working':{
+     clearPartialPreview();closeQuickOverlay()
      busy=true;approval();$('clear').hidden=true;notice()
+     if(e.undo){
+       cancelPendingAck()
+       setMood('act','正在撤回上一步…')
+       break
+     }
      const ack=window.buddySpeechStyle?window.buddySpeechStyle.ack(lastUserText):{spoken:'好，马上处理。',pill:'正在处理…'}
      setMood('think',ack.pill)
      sayDelayedAck(ack.spoken,240,{minGapMs:2600})
@@ -662,6 +786,7 @@ window.receive=e=>{
    case 'quiet':responsePending=false;stopLocalSpeech();resetOrb();notice(msg);break
    case 'result':
      armed=false;localHint=false
+     if(typeof e.can_undo==='boolean')canUndo=e.can_undo
      if(e.unbound){target='';$('route').textContent=''}
      busy=false;approval(e.pending?msg:'',e.review_id)
      $('clear').hidden=!e.overlay
@@ -671,10 +796,11 @@ window.receive=e=>{
        say(window.buddySpeechStyle?window.buddySpeechStyle.consent(true):'准备好了，确认一下我就继续。',{priority:'high'})
      }else{
         cancelPendingAck()
-        setMood(e.warning?'error':'done',(e.warning?'需核对 · ':'已完成 · ')+shortStep(msg,22),4600)
+        const donePrefix=e.warning?'需核对 · ':e.undone?'已撤回 · ':'已完成 · '
+        setMood(e.warning?'error':'done',donePrefix+shortStep(msg,22),4600)
         say(msg,{priority:'high'})
-        log(e.visual?msg+' · '+e.actions+' 次操作':msg,e.warning?'warn':e.verified?'good':'')
-        if(page!=='chat'||e.overlay)notice(msg,e.warning?'warn':e.verified?'good':'',e.overlay?0:4800)
+        log(e.visual?msg+' · '+e.actions+' 次操作':msg,e.warning?'warn':(e.verified||e.undone)?'good':'')
+        if(page!=='chat'||e.overlay||e.undone)notice(msg,e.warning?'warn':(e.verified||e.undone)?'good':'',e.overlay?0:4200)
         else notice()
      }
      break
@@ -686,13 +812,14 @@ window.receive=e=>{
      break
    case 'plan_failed':
      armed=false
+     if(typeof e.can_undo==='boolean')canUndo=e.can_undo
      target='';$('route').textContent=''
      busy=false;approval()
      setMood('error','已暂停 · '+shortStep(msg,22),5200)
      say(msg,{priority:'high'})
      notice(msg,'warn',6200);log(msg,'warn');break
    case 'ended':
-     stopRing();stopLocalSpeech();setMood('','')
+     clearPartialPreview();stopRing();stopLocalSpeech();setMood('','')
      if(['mic','rtc','ptt'].includes(kind)&&listening)sound(kind==='rtc'?'call-end':'mic-off')
      if(kind==='file'&&!busy&&!localHint)notice()
      kind='';listening=muted=speaking=localSpeaking=responsePending=sampleOutput=false;resetOrb()
@@ -700,7 +827,7 @@ window.receive=e=>{
      if(e.error){notice(e.error,'warn',6800);log(e.error,'warn')}
      break
    case 'stopped':
-     stopRing();stopLocalSpeech()
+     clearPartialPreview();stopRing();stopLocalSpeech()
      if(busy||pending||draft||responsePending)sound('mic-off')
      armed=false;localHint=false;consent();resetOrb()
      target='';busy=responsePending=false;approval();$('route').textContent='';$('clear').hidden=true
@@ -717,7 +844,7 @@ window.receive=e=>{
    case 'agent':target='';$('route').textContent=e.pid?'CueMesh · DCC 进程 '+e.pid:'CueMesh · 未绑定应用';break
    case 'session':$('session').textContent='会话 '+e.id;break
    case 'new_session':
-     sound('pin-drop');armed=false
+     sound('pin-drop');armed=false;canUndo=false;clearPartialPreview()
      localHint=false;consent()
      for(const item of logs)item.remove()
      logs.length=notices.length=0;messagePart=null;limit=e.only||null
@@ -727,8 +854,27 @@ window.receive=e=>{
  }
  refresh()
 }
-$('pet').onpointerdown=e=>{if(e.button===0)dispatch('drag')}
-document.oncontextmenu=e=>{e.preventDefault();if(e.target.closest('#pet,#tools'))panel('settings')}
+$('pet').onpointerdown=e=>{if(e.button===0){$('petMenu').hidden=true;dispatch('drag')}}
+document.addEventListener('pointerdown',e=>{
+ if(!$('petMenu').hidden&&!e.target.closest('#petMenu')){$('petMenu').hidden=true;shape()}
+ if(quickOpen&&!e.target.closest('#quickModels,#picker')){toggleQuickModels(false)}
+})
+document.oncontextmenu=e=>{
+ e.preventDefault()
+ if(e.target.closest('#pet,#tools')){
+   quickOpen=false;$('quickModels').hidden=true;$('picker').setAttribute('aria-expanded','false')
+   $('petMenu').hidden=!$('petMenu').hidden
+   refresh()
+ }
+}
+$('menuVoice').onclick=()=>{$('petMenu').hidden=true;$('voice').click()}
+$('menuUndo').onclick=()=>{$('petMenu').hidden=true;dispatch('undo')}
+$('menuModel').onclick=()=>{$('petMenu').hidden=true;panel('chat');toggleQuickModels(true)}
+$('menuLimit').onclick=()=>{$('petMenu').hidden=true;dispatch('limit')}
+$('menuSettings').onclick=()=>{$('petMenu').hidden=true;panel('settings')}
+$('menuExit').onclick=()=>{$('petMenu').hidden=true;dispatch('close')}
+$('undoBtn').onclick=$('noticeUndo').onclick=()=>dispatch('undo')
+$('openFullModels').onclick=()=>panel('modelsPanel')
 $('editor').onclick=()=>dispatch('new_chat')
 $('voice').onclick=()=>{
  if(!$('island').hidden){dispatch('hangup');return}
@@ -741,7 +887,8 @@ $('hideMessages').onclick=$('fold').onclick=()=>panel()
 $('summary').onclick=()=>{notice();panel('chat')}
 $('back').onclick=()=>panel(page==='keysPanel'?'settings':'chat')
 $('gear').onclick=()=>panel('settings')
-$('picker').onclick=$('configure').onclick=()=>panel('modelsPanel')
+$('picker').onclick=()=>toggleQuickModels()
+$('configure').onclick=()=>panel('modelsPanel')
 $('keysButton').onclick=()=>panel('keysPanel')
 $('saveKeys').onclick=()=>dispatch('hotkeys',{bindings:Object.fromEntries(Array.from($('keys').querySelectorAll('input'),el=>[el.dataset.function,el.value.trim()]))})
 $('preset').onclick=()=>{
@@ -799,5 +946,5 @@ $('clear').onclick=()=>submit('清除')
 $('send').onclick=()=>{const text=$('entry').value.trim();if(text){submit(text);$('entry').value='';$('entry').style.height=''}}
 $('entry').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(72,e.target.scrollHeight)+'px'}
 $('entry').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('send').click()}}
-document.onkeydown=e=>{if(e.key==='Escape'&&!e.isComposing){if(busy||pending||draft||responsePending)dispatch('stop');else panel()}}
+document.onkeydown=e=>{if(e.key==='Escape'&&!e.isComposing){if(!$('petMenu').hidden||quickOpen){closeQuickOverlay();shape()}else if(busy||pending||draft||responsePending)dispatch('stop');else panel()}}
 dispatch('ready')

@@ -280,6 +280,7 @@ impl Host {
             c.get::<Value>(&url),
             c.get::<Value>("/api/v1/agents")
         )?;
+        let capabilities = c.get::<Value>("/api/v1/capabilities").await.ok();
         let slots = r["runtimes"]
             .as_array()
             .context("缺少 CueMesh 运行器目录")?;
@@ -287,10 +288,38 @@ impl Host {
             .iter()
             .filter_map(|entry| {
                 let agent = checked_id(entry["agent_id"].as_str()?).ok()?;
-                let status = availability(&agents,agent);
+                let status = availability(&agents, agent);
                 Some(json!({"id":agent,"name":entry["name"],"provider":entry["provider"],"status":status}))
             })
             .collect();
+        if let Some(discovered) = agents["agents"].as_array() {
+            for item in discovered {
+                let Some(raw_id) = item["id"].as_str() else {
+                    continue;
+                };
+                let Ok(agent) = checked_id(raw_id) else {
+                    continue;
+                };
+                if agent == helium::AGENT || runtimes.iter().any(|r| r["id"] == agent) {
+                    continue;
+                };
+                let status = availability(&agents, agent);
+                if status == Availability::Unavailable && agent != chosen.agent {
+                    continue;
+                }
+                let is_local = matches!(agent, "ollama" | "lm-studio" | "vllm" | "llama-cpp")
+                    || item["provider"]
+                        .as_str()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("local"));
+                runtimes.push(json!({
+                    "id": agent,
+                    "name": item["name"].as_str().unwrap_or(agent),
+                    "provider": item["provider"],
+                    "status": status,
+                    "local": is_local,
+                }));
+            }
+        }
         runtimes.retain(|v| v["id"] != helium::AGENT);
         runtimes.push(json!({"id":helium::AGENT,"name":"Antigravity · Gemini Helium","status":if helium::installed(){"ready"}else{"unavailable"}}));
         if helium::selected(chosen) {
@@ -331,9 +360,15 @@ impl Host {
         if !chosen.model.is_empty() && !models.iter().any(|m| m["value"] == chosen.model) {
             models.push(json!({"value":chosen.model,"label":chosen.model,"provider":id}));
         }
-        Ok(
-            json!({"op":"catalog","runtimes":runtimes,"models":models,"efforts":o["efforts"],"tiers":o["tiers"],"choice":chosen}),
-        )
+        Ok(json!({
+            "op": "catalog",
+            "runtimes": runtimes,
+            "models": models,
+            "efforts": o["efforts"],
+            "tiers": o["tiers"],
+            "choice": chosen,
+            "capabilities": capabilities,
+        }))
     }
 }
 

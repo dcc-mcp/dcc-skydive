@@ -28,8 +28,17 @@
         <textarea class="grow" id="entry" aria-label="任务" placeholder="告诉小模你想做什么…" rows="1" maxlength="2048"></textarea>
         <button id="send" class="icon primary" data-icon="send" title="提交指令"></button>
       </div>
+      <div id="quickModels" hidden role="dialog" aria-label="快速切换模型">
+        <div id="quickRuntimes" class="segments"></div>
+        <div id="quickModelList" class="scroll"></div>
+        <div class="row quickFoot">
+          <small id="quickCapability" class="grow"></small>
+          <button id="openFullModels">更多设置…</button>
+        </div>
+      </div>
       <div id="choices" class="row">
-        <button id="picker" class="grow">语音与执行</button>
+        <button id="picker" class="grow" aria-expanded="false">语音与执行</button>
+        <button id="undoBtn" title="撤回上一步操作" hidden>↶ 撤回</button>
         <small id="privacy">本机识别</small>
       </div>
     </div>
@@ -91,6 +100,7 @@
   </section>
   <section id="notice" class="plate row" hidden>
     <button id="summary" class="grow" role="status" aria-live="polite"></button>
+    <button id="noticeUndo" title="撤回上一步操作" hidden>↶ 撤回</button>
     <button class="icon" id="clear" title="清除指引" data-icon="close" hidden></button>
   </section>
   <div id="island" hidden>
@@ -105,7 +115,15 @@
     <span id="buddyText"></span>
     <i class="caret" aria-hidden="true"></i>
   </div>
-  <div id="pet" title="小模 · 拖动以移动，右键打开设置">
+  <nav id="petMenu" class="plate" role="menu" aria-label="快捷操作" hidden>
+    <button id="menuVoice" role="menuitem">开启语音</button>
+    <button id="menuUndo" role="menuitem">↶ 撤回上一步</button>
+    <button id="menuModel" role="menuitem">切换模型…</button>
+    <button id="menuLimit" role="menuitem">只操作当前目标</button>
+    <button id="menuSettings" role="menuitem">打开设置</button>
+    <button id="menuExit" role="menuitem">退出 DCC Buddy</button>
+  </nav>
+  <div id="pet" title="小模 · 拖动以移动，右键打开快捷菜单">
     <img id="cat" src="data:image/png;base64,__CAT__" draggable="false" alt="小模">
   </div>
   <nav id="tools" aria-label="小模">

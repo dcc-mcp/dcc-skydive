@@ -24,6 +24,7 @@ mod platform;
 mod platform;
 mod preferences;
 mod recognizer;
+mod rollback;
 mod session;
 mod timing;
 use dcc_skydive::keyboard as shortcut;
@@ -148,6 +149,11 @@ enum Command {
     TtsState {
         speaking: bool,
     },
+    Undo,
+    QuickModel {
+        agent: String,
+        model: String,
+    },
 }
 #[derive(Copy, Clone)]
 enum Lane {
@@ -155,6 +161,7 @@ enum Lane {
     Voice(u64),
     Window(u64),
     Plan(u64),
+    Undo(u64),
 }
 enum EventMsg {
     Ui(Command),
@@ -218,6 +225,9 @@ struct App {
     limit_from_host: bool,
     closing: Option<Instant>,
     workers: usize,
+    journal: rollback::ActionJournal,
+    partial_warmed_at: Option<Instant>,
+    undo_epoch: u64,
 }
 
 impl App {
@@ -577,6 +587,40 @@ impl App {
             self.start(Source::Local(device))
         }
     }
+    fn trigger_undo(&mut self, steps: usize, followup: Option<String>) -> Result<()> {
+        ensure!(
+            !self.busy && !self.pending,
+            "当前任务仍在执行，请先停止再撤回"
+        );
+        let entry = self
+            .journal
+            .pop_latest()
+            .context("暂无可撤回的上一步操作")?;
+        let can_undo_more = self.journal.can_undo();
+        self.undo_epoch += 1;
+        let epoch = self.undo_epoch;
+        self.busy = true;
+        self.show(json!({"op":"working","undo":true}));
+        let emit = self.callback(Lane::Undo(epoch));
+        tokio::spawn(async move {
+            match rollback::execute_undo(&entry, steps).await {
+                Ok(msg) => emit(json!({
+                    "op": "undo_done",
+                    "ok": true,
+                    "message": msg,
+                    "can_undo": can_undo_more,
+                    "followup": followup,
+                })),
+                Err(err) => emit(json!({
+                    "op": "undo_done",
+                    "ok": false,
+                    "message": format!("撤回未成功 · {err}"),
+                    "can_undo": can_undo_more,
+                })),
+            }
+        });
+        Ok(())
+    }
     fn submit(&mut self, text: &str, file: bool) -> Result<()> {
         self.submit_input(text, file, None, false)
     }
@@ -677,6 +721,19 @@ impl App {
             return self.submit_window(intent, text);
         }
         ensure!(!self.pending, "请先确认或取消当前操作");
+        if !file
+            && audio.is_none()
+            && let Some(undo_cmd) = rollback::parse_undo_command(text)
+        {
+            self.clear_draft();
+            self.show(json!({"op":"user","text":text}));
+            return match undo_cmd {
+                rollback::UndoCommand::Pure { steps } => self.trigger_undo(steps, None),
+                rollback::UndoCommand::WithFollowup { steps, followup } => {
+                    self.trigger_undo(steps, Some(followup))
+                }
+            };
+        }
         self.clear_draft();
         self.show(json!({"op":"user","text":text}));
         let is_audio = audio.is_some();
@@ -834,6 +891,14 @@ impl App {
                     }),
                 );
                 self.prior = Some((outcome.target.pid, outcome.target.window_id));
+                if outcome.actions > 0 {
+                    self.journal.record(
+                        outcome.target.clone(),
+                        outcome.message.clone(),
+                        outcome.actions,
+                    );
+                }
+                let can_undo = self.journal.can_undo();
                 self.target = Some(outcome.target);
                 self.armed_fixture = false;
                 self.run_direct = false;
@@ -862,7 +927,7 @@ impl App {
                 if !self.hidden_for_input {
                     platform::ensure_topmost(&self.panel);
                 }
-                self.show(json!({"op":"result","message":outcome.message,"visual":true,"actions":outcome.actions,"warning":!outcome.observed}));
+                self.show(json!({"op":"result","message":outcome.message,"visual":true,"actions":outcome.actions,"warning":!outcome.observed,"can_undo":can_undo}));
                 if let Some(binding) = self.only
                     && self.voice_kind == "rtc"
                     && self.remote
@@ -1073,6 +1138,7 @@ impl App {
                     "请先停止任务、处理审批或挂断通话"
                 );
                 self.reset();
+                self.journal.clear();
                 self.agent.new_chat();
                 if !self.limit_from_host {
                     self.only = None;
@@ -1123,8 +1189,21 @@ impl App {
                     "available":recognizer::model_dir().join("tokens.txt").is_file(),
                     "choice":self.agent.choice,"prefs":self.prefs,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only,
                     "heliumInstalled":helium::installed(),"canArm":!self.files.is_empty()&&self.fixture_scoped(),
-                    "exchange":computer::exchange::description()}),
+                    "exchange":computer::exchange::description(),"canUndo":self.journal.can_undo()}),
                 );
+                if !self.consent.locked() && self.files.is_empty() {
+                    if self.prefs.computer || self.prefs.share_text {
+                        self.agent.warm_in_background();
+                    }
+                    let host = self.agent.host.clone();
+                    let choice = self.agent.choice.clone();
+                    let emit = self.callback(Lane::View);
+                    tokio::spawn(async move {
+                        if let Ok(data) = host.catalog(&choice).await {
+                            emit(data);
+                        }
+                    });
+                }
                 if std::mem::take(&mut self.start_listening) {
                     if inputs.is_empty() {
                         self.show(json!({"op":"shortcut","action":"chat"}));
@@ -1202,7 +1281,59 @@ impl App {
                 self.armed_fixture = false;
                 self.agent.choose(prefs.choice.clone());
                 self.prefs = prefs;
+                if !self.consent.locked()
+                    && self.files.is_empty()
+                    && (self.prefs.computer || self.prefs.share_text)
+                {
+                    self.agent.warm_in_background();
+                }
                 self.show(json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs}));
+            }
+            Command::Undo => {
+                self.trigger_undo(1, None)?;
+            }
+            Command::QuickModel { agent, model } => {
+                ensure!(
+                    !self.busy && !self.pending && !self.remote,
+                    "请在本轮任务或实时通话结束后切换模型"
+                );
+                self.consent.require_network()?;
+                let mut next_prefs = self.prefs.clone();
+                let next_choice = if agent == helium::AGENT {
+                    helium::choice()
+                } else {
+                    let mut c = if next_prefs.choice.agent == agent {
+                        next_prefs.choice.clone()
+                    } else {
+                        host::Choice {
+                            agent,
+                            ..Default::default()
+                        }
+                    };
+                    c.model = model;
+                    c
+                };
+                next_prefs.choice = next_choice;
+                if next_prefs.speech == preferences::Speech::Helium
+                    && !helium::selected(&next_prefs.choice)
+                {
+                    next_prefs.speech = preferences::Speech::Local;
+                }
+                next_prefs.validate()?;
+                if self.files.is_empty()
+                    && !self.consent.locked()
+                    && self.agent.host.desktop.is_none()
+                {
+                    next_prefs.store()?;
+                }
+                self.clear_draft();
+                self.armed_fixture = false;
+                self.agent.choose(next_prefs.choice.clone());
+                self.prefs = next_prefs;
+                if self.files.is_empty() && (self.prefs.computer || self.prefs.share_text) {
+                    self.agent.warm_in_background();
+                }
+                self.show(json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs,"quick":true}));
             }
             Command::Continue { id, computer } => self.resume(id, computer)?,
             Command::FocusReview { id, approve } => {
@@ -1349,6 +1480,7 @@ impl App {
                 }
                 return Ok(());
             }
+            Lane::Undo(id) if id != self.undo_epoch => return Ok(()),
             _ => (),
         }
         match op {
@@ -1626,6 +1758,15 @@ impl App {
                 self.restore_panel();
                 self.busy = false;
                 self.clear();
+                if value["pending"] != true
+                    && value["unbound"] != true
+                    && value["warning"] != true
+                    && let Some(t) = self.target.clone()
+                {
+                    let summary = value["message"].as_str().unwrap_or("窗口操作").to_owned();
+                    self.journal.record(t, summary, 1);
+                }
+                value["can_undo"] = json!(self.journal.can_undo());
                 if let Some(overlay) = value.get("overlay") {
                     let grid = overlay["grid"] == true;
                     let rect = serde_json::from_value(overlay["rect"].clone())?;
@@ -1655,6 +1796,27 @@ impl App {
                 self.voice = None;
                 self.remote = false;
             }
+            "undo_done" => {
+                self.busy = false;
+                let ok = value["ok"] == true;
+                let msg = value["message"].as_str().unwrap_or("已处理撤回").to_owned();
+                let followup = value["followup"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.show(json!({
+                    "op": if ok { "result" } else { "plan_failed" },
+                    "message": msg,
+                    "unbound": true,
+                    "undone": ok,
+                    "can_undo": self.journal.can_undo(),
+                }));
+                if ok && let Some(next_goal) = followup {
+                    return self.submit(&next_goal, false);
+                }
+                return Ok(());
+            }
             "partial" | "rtc_caption" => {
                 if op == "rtc_caption" {
                     if !self.remote || !self.computer_active() || self.voice_kind != "rtc" {
@@ -1675,6 +1837,40 @@ impl App {
                     self.cut_early = true;
                     self.withdraw(true, true);
                     return Ok(());
+                }
+                // Speculative speech-overlap pre-warm: while the user is still
+                // speaking (>= 4 chars), warm the CueMesh session and start
+                // speculative target frame capture in parallel so handoff cost
+                // is already paid before endpointing finishes.
+                if op == "partial"
+                    && !self.busy
+                    && !self.pending
+                    && !self.remote
+                    && !self.consent.waiting()
+                    && !self.consent.locked()
+                    && self.files.is_empty()
+                    && value["text"]
+                        .as_str()
+                        .is_some_and(|t| t.trim().chars().count() >= 4)
+                    && self
+                        .partial_warmed_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
+                {
+                    self.partial_warmed_at = Some(Instant::now());
+                    if self.prefs.computer || self.prefs.share_text {
+                        self.agent.warm_in_background();
+                    }
+                    if self.prefs.computer
+                        && self.preview.is_none()
+                        && self.session.is_none()
+                        && let Some(binding) = self.only.or(self.prior)
+                    {
+                        timing::mark("partial_speculative_prewarm");
+                        self.preview = Some(computer::Preview::begin_speculative(
+                            binding,
+                            self.callback(Lane::View),
+                        ));
+                    }
                 }
             }
             "final" => {
@@ -1998,6 +2194,9 @@ fn main() -> Result<()> {
         limit_from_host: only.is_some(),
         closing: None,
         workers: 0,
+        journal: rollback::ActionJournal::default(),
+        partial_warmed_at: None,
+        undo_epoch: 0,
     };
     event_loop.run(move |event, _, flow| {
         let result = match event {
