@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 
@@ -77,10 +77,12 @@ def _unexpected_script(code: int) -> str | None:
         (0x0D00, 0x0D7F, "malayalam"),
         (0x0E00, 0x0E7F, "thai"),
         (0x0600, 0x06FF, "arabic"),
+        (0x0750, 0x077F, "arabic"),
         (0x0400, 0x04FF, "cyrillic"),
         (0x0590, 0x05FF, "hebrew"),
         (0x0370, 0x03FF, "greek"),
         (0xAC00, 0xD7AF, "hangul"),
+        (0x1100, 0x11FF, "hangul"),
         (0x3040, 0x30FF, "kana"),
     )
     for lo, hi, name in ranges:
@@ -98,6 +100,30 @@ def default_voice_root() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
     return base / "DccBuddy" / "Voice"
+
+
+def default_state_root() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+        return base / "DccBuddy" / "Voice"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "DccBuddy" / "Voice"
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    base = (
+        Path(xdg)
+        if xdg and PurePosixPath(xdg).is_absolute()
+        else Path.home() / ".local" / "state"
+    )
+    return base / "DccBuddy" / "Voice"
+
+
+def resolve_diag_log(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit
+    env_path = os.environ.get("DCC_BUDDY_DIAG_PATH", "")
+    if env_path.strip():
+        return Path(env_path)
+    return default_voice_root() / "Logs" / "voice-diag.jsonl"
 
 
 def audit_diag_jsonl(path: Path) -> dict[str, Any]:
@@ -371,15 +397,20 @@ def main(argv: list[str] | None = None) -> int:
             report["alerts"].append("doctor reported unhealthy local environment")
 
     if args.audit:
-        root = default_voice_root()
-        diag_path = args.diag_log or (root / "Logs" / "voice-diag.jsonl")
+        diag_path = resolve_diag_log(args.diag_log)
         db_path = args.cuemesh_db or (
-            root / "CueMesh" / "native-voice" / "data" / "cuemesh.db"
+            default_state_root() / "CueMesh" / "native-voice" / "data" / "cuemesh.db"
         )
         diag_res = audit_diag_jsonl(diag_path)
         db_res = audit_cuemesh_db(db_path)
         report["diag_log"] = diag_res
         report["cuemesh_db"] = db_res
+        if not diag_res.get("exists"):
+            report["ok"] = False
+            report["alerts"].append(f"diagnostic log not found: {diag_path}")
+        if not db_res.get("exists"):
+            report["ok"] = False
+            report["alerts"].append(f"cuemesh database not found: {db_path}")
         report["alerts"].extend(diag_res.get("alerts", []))
         report["alerts"].extend(db_res.get("alerts", []))
         if report["alerts"]:

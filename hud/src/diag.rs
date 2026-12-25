@@ -42,7 +42,9 @@ fn open_sink(path: &Path) -> Option<Sink> {
     if existing >= MAX_LOG_BYTES {
         let prev = path.with_file_name("voice-diag.prev.jsonl");
         let _ = fs::remove_file(&prev);
-        let _ = fs::rename(path, &prev);
+        if fs::rename(path, &prev).is_err() {
+            return None;
+        }
     }
     let file = OpenOptions::new()
         .create(true)
@@ -249,28 +251,29 @@ pub fn doctor_report() -> Value {
     let default_input = inputs.iter().find(|d| d.is_default).cloned();
     let mut advisories = Vec::<String>::new();
     if inputs.is_empty() {
-        advisories.push("未检测到可用麦克风输入设备，请检查 Windows 麦克风权限或连接状态".into());
+        advisories.push(tr!("voice.doctor.no_mic"));
     }
     if let Some(ref dev) = default_input {
         if dev.channels > 1 {
-            advisories.push(format!(
-                "默认麦克风「{}」为 {} 声道 {} Hz：已启用单声道自平衡与反相保护",
-                dev.name, dev.channels, dev.sample_rate
+            advisories.push(tr!(
+                "voice.doctor.mic_multichannel",
+                name = dev.name,
+                channels = dev.channels,
+                rate = dev.sample_rate
             ));
         }
         if dev.sample_rate != crate::webrtc_peer::RATE {
-            advisories.push(format!(
-                "默认麦克风采样率 {} Hz 与 WebRTC 48000 Hz 不同：采集层自动重采样",
-                dev.sample_rate
-            ));
+            advisories.push(tr!("voice.doctor.mic_resample", rate = dev.sample_rate));
         }
     }
     let model_dir = recognizer::model_dir();
-    let asr_ready = model_dir.join("tokens.txt").is_file();
+    let missing_asr = recognizer::missing_files(&model_dir);
+    let asr_ready = missing_asr.is_empty();
     if !asr_ready {
-        advisories.push(format!(
-            "离线 X-ASR 模型目录缺少 tokens.txt: {}",
-            model_dir.display()
+        advisories.push(tr!(
+            "voice.doctor.asr_missing",
+            files = missing_asr.join(", "),
+            dir = model_dir.display()
         ));
     }
     let cua_ok = cua::verify_bundle().is_ok();
@@ -407,6 +410,26 @@ mod tests {
         let pure_zh = classify_script("把标题改成蓝天，然后打开网格");
         assert_eq!(pure_zh.dominant, "zh");
         assert!(!pure_zh.is_likely_drift());
+    }
+
+    #[test]
+    fn open_sink_disables_logging_when_rotation_rename_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "dcc-buddy-diag-rot-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("voice-diag.jsonl");
+        let prev = dir.join("voice-diag.prev.jsonl");
+        // A non-empty directory blocks both remove_file and rename portably.
+        fs::create_dir_all(prev.join("blocker")).unwrap();
+        fs::write(prev.join("blocker/keep"), b"x").unwrap();
+        fs::write(&log, vec![b'a'; MAX_LOG_BYTES as usize]).unwrap();
+
+        assert!(open_sink(&log).is_none());
+        assert_eq!(fs::metadata(&log).unwrap().len(), MAX_LOG_BYTES);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

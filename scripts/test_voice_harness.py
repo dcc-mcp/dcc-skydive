@@ -1,10 +1,14 @@
 """Unit tests for scripts/voice_harness.py."""
 
+import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from scripts import voice_harness
 
@@ -25,6 +29,66 @@ class VoiceHarnessTests(unittest.TestCase):
         en = voice_harness.classify_script("set title to blue sky")
         self.assertEqual(en["dominant"], "en")
         self.assertFalse(en["likely_drift"])
+
+        # Parity with Rust diag.rs: Hangul Jamo and Arabic Supplement ranges.
+        jamo = voice_harness.classify_script("\u1100\u1102")
+        self.assertEqual(jamo["dominant"], "hangul")
+        self.assertTrue(jamo["likely_drift"])
+
+        arabic_supp = voice_harness.classify_script("\u0750\u0751")
+        self.assertEqual(arabic_supp["dominant"], "arabic")
+        self.assertTrue(arabic_supp["likely_drift"])
+
+    def test_resolve_diag_log_precedence(self):
+        explicit = Path("/tmp/explicit.jsonl")
+        with mock.patch.dict(os.environ, {"DCC_BUDDY_DIAG_PATH": "/tmp/env.jsonl"}, clear=False):
+            self.assertEqual(voice_harness.resolve_diag_log(explicit), explicit)
+            self.assertEqual(voice_harness.resolve_diag_log(None), Path("/tmp/env.jsonl"))
+        with mock.patch.dict(os.environ, {"DCC_BUDDY_DIAG_PATH": "   "}, clear=False):
+            self.assertEqual(
+                voice_harness.resolve_diag_log(None),
+                voice_harness.default_voice_root() / "Logs" / "voice-diag.jsonl",
+            )
+
+    def test_default_state_root_uses_xdg_state_home_on_linux(self):
+        with mock.patch.object(voice_harness.sys, "platform", "linux"):
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_STATE_HOME": "/custom/state", "XDG_CONFIG_HOME": "/custom/config"},
+                clear=False,
+            ):
+                self.assertEqual(
+                    voice_harness.default_state_root(),
+                    Path("/custom/state") / "DccBuddy" / "Voice",
+                )
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": ""}, clear=False):
+                self.assertEqual(
+                    voice_harness.default_state_root(),
+                    Path.home() / ".local" / "state" / "DccBuddy" / "Voice",
+                )
+
+    def test_audit_strict_fails_when_requested_inputs_are_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_log = Path(tmp) / "missing.jsonl"
+            missing_db = Path(tmp) / "missing.db"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = voice_harness.main(
+                    [
+                        "--audit",
+                        "--strict",
+                        "--diag-log",
+                        str(missing_log),
+                        "--cuemesh-db",
+                        str(missing_db),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            report = json.loads(buf.getvalue())
+            self.assertFalse(report["ok"])
+            self.assertEqual(len(report["alerts"]), 2)
+            self.assertTrue(any("diagnostic log not found" in a for a in report["alerts"]))
+            self.assertTrue(any("cuemesh database not found" in a for a in report["alerts"]))
 
     def test_audit_diag_jsonl_summarizes_anomalies_and_audio_metrics(self):
         with tempfile.TemporaryDirectory() as tmp:

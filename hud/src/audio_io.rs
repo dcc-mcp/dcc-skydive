@@ -201,13 +201,13 @@ impl Capture {
         // producing the final block used to look like an overflow on release.
         drop(self._device);
         if self.failed.load(Ordering::Acquire) {
-            bail!("录音中断，未执行")
+            bail!("{}", tr!("voice.audio.interrupted"))
         }
         Ok(self.frames)
     }
     pub fn open(name: &str) -> Result<Self> {
         if disabled() {
-            bail!("本次启动已禁用麦克风，请使用文字输入")
+            bail!("{}", tr!("voice.audio.mic_disabled"))
         }
         let host = cpal::default_host();
         let dev = if name.is_empty() {
@@ -216,7 +216,7 @@ impl Capture {
             host.input_devices()?
                 .find(|d| d.name().is_ok_and(|n| n == name))
         }
-        .context("所选麦克风不可用，请检查设备或 Windows 权限")?;
+        .context(tr!("voice.audio.mic_unavailable"))?;
         let resolved_name = dev.name().unwrap_or_else(|_| name.to_owned());
         let conf = dev.default_input_config()?;
         let info = InputDeviceInfo {
@@ -259,7 +259,7 @@ impl Capture {
             SampleFormat::I32 => {
                 record::<i32>(&dev, cfg, tx.clone(), failed.clone(), downmix.clone())
             }
-            _ => bail!("不支持此麦克风的音频格式"),
+            _ => bail!("{}", tr!("voice.audio.mic_format_unsupported")),
         };
         let stream = match build(stream_config) {
             Ok(s) => s,
@@ -356,7 +356,7 @@ impl Speaker {
     pub fn open(muted: Arc<AtomicBool>) -> Result<Self> {
         let dev = cpal::default_host()
             .default_output_device()
-            .context("没有可用的扬声器")?;
+            .context(tr!("voice.audio.no_speaker"))?;
         let conf = dev.default_output_config()?;
         let (queue, rx) = mpsc::channel(6);
         let failed = Arc::new(AtomicBool::new(false));
@@ -372,7 +372,7 @@ impl Speaker {
             SampleFormat::I16 => play::<i16>(&dev, conf.config(), output),
             SampleFormat::U16 => play::<u16>(&dev, conf.config(), output),
             SampleFormat::I32 => play::<i32>(&dev, conf.config(), output),
-            _ => bail!("不支持此扬声器的音频格式"),
+            _ => bail!("{}", tr!("voice.audio.speaker_format_unsupported")),
         }?;
         stream.play()?;
         Ok(Self {
