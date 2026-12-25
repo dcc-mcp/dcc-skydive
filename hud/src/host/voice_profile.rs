@@ -38,7 +38,11 @@ pub(super) struct Profile {
 }
 impl Profile {
     pub fn create(home: &Path) -> Result<Self> {
-        ensure!(home.is_absolute(), "语音工作目录无效");
+        ensure!(
+            home.is_absolute(),
+            "{}",
+            tr!("planner.host.voice_home_invalid")
+        );
         let workspace = home.join("workspace");
         let run = home.join("run");
         fs::create_dir_all(&workspace)?;
@@ -62,7 +66,8 @@ impl Profile {
                 && fs::symlink_metadata(&path)?.is_file()
                 && fs::metadata(&path)?.len() == expected.len() as u64
                 && fs::read(&path)? == expected,
-            "本机语音规划配置已变化，未启动服务"
+            "{}",
+            tr!("planner.host.voice_profile_changed")
         );
         Ok(Self { dir })
     }
