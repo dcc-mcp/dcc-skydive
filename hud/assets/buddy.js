@@ -731,6 +731,7 @@ window.receive=e=>{
      online=e.online;ready=e.inputs.length>0;localDecoder=e.available;exchange=e.exchange||''
      choice=e.choice;localOnly=e.localOnly;limit=e.only;hotkeys=e.hotkeys
      prefs={language:'auto',...e.prefs};installed=e.heliumInstalled;canArm=e.canArm;canUndo=!!e.canUndo
+     if(e.build?.display){$('buildVersion').textContent=t('ui.build.label',{version:e.build.display});$('buildVersion').title=e.build.display}
      $('language').value=prefs.language||'auto'
      $('device').add(new Option(e.inputs.length?t('ui.device.default'):t('ui.device.none'),''))
      for(const name of e.inputs)$('device').add(new Option(name,name))

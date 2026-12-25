@@ -21,6 +21,7 @@
   "ui.audio_hint.local": "Local recognition never uploads audio. For complex tasks you can choose to send the final transcript.",
   "ui.audio_hint.local_only": "This instance is local-only. Local commands work; smart planning and live calls are disabled.",
   "ui.audio_hint.no_mic": "Microphone unavailable. You can still type commands.",
+  "ui.build.label": "Build {version}",
   "ui.call.label": "Codex Live Call",
   "ui.call.title": "Start a Codex live call",
   "ui.call.title_local": "The active runtime uses offline local speech (no Codex). Switch in Settings to start a Codex live call.",

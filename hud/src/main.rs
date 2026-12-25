@@ -81,6 +81,30 @@ const WIDTH: f64 = 396.;
 const OPEN: f64 = 592.;
 const VOICE_WINDOW_TITLE: &str = "DCC Buddy · Voice";
 
+fn build_info() -> Value {
+    let version = env!("CARGO_PKG_VERSION");
+    let commit = env!("DCC_BUDDY_GIT_SHA");
+    let built_at = env!("DCC_BUDDY_BUILD_TIME");
+    let label = env!("DCC_BUDDY_BUILD_LABEL");
+    let meta = if built_at.is_empty() {
+        commit.to_owned()
+    } else {
+        format!("{commit} · {built_at}")
+    };
+    let display = if label.is_empty() {
+        format!("v{version} ({meta})")
+    } else {
+        format!("v{version} · {label} ({meta})")
+    };
+    json!({
+        "version": version,
+        "commit": commit,
+        "built_at": built_at,
+        "label": label,
+        "display": display,
+    })
+}
+
 fn render_hud_html() -> String {
     let i18n = i18n_script();
     include_str!("../assets/hud.html")
@@ -1428,6 +1452,7 @@ impl App {
                     "app.ready",
                     json!({
                         "version": env!("CARGO_PKG_VERSION"),
+                        "build": build_info(),
                         "speech": self.prefs.speech,
                         "media": self.prefs.media,
                         "computer": self.prefs.computer,
@@ -1443,7 +1468,7 @@ impl App {
                     .map(|n| n.to_string_lossy())
                     .collect();
                 self.show(
-                    json!({"op":"ready","inputs":inputs,"files":names,"hotkeys":self.shortcuts.info(),
+                    json!({"op":"ready","build":build_info(),"inputs":inputs,"files":names,"hotkeys":self.shortcuts.info(),
                     "available":recognizer::model_dir().join("tokens.txt").is_file(),
                     "choice":self.agent.choice,"prefs":self.prefs,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only,
                     "heliumInstalled":helium::installed(),"canArm":!self.files.is_empty()&&self.fixture_scoped(),
@@ -2917,6 +2942,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_info_includes_version_commit_and_display() {
+        let info = build_info();
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(info["version"], version);
+        assert!(info["commit"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            info["display"]
+                .as_str()
+                .is_some_and(|s| s.contains(version) && s.starts_with('v'))
+        );
+    }
 
     #[test]
     fn quick_model_switches_codex_speech_to_local_and_clears_call_control() {

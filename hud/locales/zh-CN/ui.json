@@ -21,6 +21,7 @@
   "ui.audio_hint.local": "本机识别不上传声音，复杂任务可选择发送定稿文字。",
   "ui.audio_hint.local_only": "此实例仅限本机。可识别本地指令，未启用智能规划和实时通话。",
   "ui.audio_hint.no_mic": "麦克风不可用，仍可输入文字。",
+  "ui.build.label": "当前构建 {version}",
   "ui.call.label": "Codex 实时通话",
   "ui.call.title": "拨打 Codex 实时通话",
   "ui.call.title_local": "当前运行器使用本机离线语音（完全不走 Codex）；如需 Codex 实时通话请在设置中切换",
