@@ -28,7 +28,8 @@ pub fn validate(choice: &Choice) -> Result<()> {
             && choice.model == MODEL
             && LEVELS.contains(&choice.effort.as_str())
             && choice.tier.is_empty(),
-        "请选择 Gemini Helium 和可用的推理档位"
+        "{}",
+        tr!("planner.helium.select_model_level")
     );
     Ok(())
 }
@@ -50,7 +51,7 @@ pub fn installed() -> bool {
     executable().is_some()
 }
 fn spec() -> Result<Value> {
-    let exe = executable().context("未找到 Antigravity CLI。安装并登录后重试")?;
+    let exe = executable().context(tr!("planner.helium.cli_not_found"))?;
     Ok(json!({
         "id":AGENT,"name":"Antigravity · Gemini Helium","kind":"acp-cli",
         "direction":"outbound","auth_mode":"inherit_session","enabled":true,
@@ -69,7 +70,8 @@ fn verify_spec(entry: &Value, wanted: &Value) -> Result<()> {
             && registered["auth_mode"] == "inherit_session"
             && registered["direction"] == "outbound"
             && registered["config"] == wanted["config"],
-        "CueMesh 的 Helium 注册与本机不符，未覆盖已有配置"
+        "{}",
+        tr!("planner.helium.registration_mismatch")
     );
     Ok(())
 }
@@ -77,16 +79,17 @@ fn verify_spec(entry: &Value, wanted: &Value) -> Result<()> {
 pub async fn register(client: &Client) -> Result<()> {
     ensure!(
         client.is_loopback() && !crate::host::local_only(),
-        "仅限本机，未连接模型"
+        "{}",
+        tr!("planner.helium.local_only")
     );
     let wanted = spec()?;
     let existing: Value = client
         .get("/api/v1/custom-runtimes")
         .await
-        .context("CueMesh 未授予本机运行器目录权限")?;
+        .context(tr!("planner.helium.no_runtime_catalog_perm"))?;
     let list = existing["runtimes"]
         .as_array()
-        .context("CueMesh 未提供运行器注册清单")?;
+        .context(tr!("planner.helium.missing_runtime_registry"))?;
     if let Some(item) = list.iter().find(|v| v["spec"]["id"] == AGENT) {
         return verify_spec(item, &wanted);
     }
@@ -94,15 +97,16 @@ pub async fn register(client: &Client) -> Result<()> {
     ensure!(
         !all["agents"]
             .as_array()
-            .context("无法核对运行器")?
+            .context(tr!("planner.helium.cannot_verify_runtime"))?
             .iter()
             .any(|a| a["id"] == AGENT),
-        "运行器标识已被占用，未写入"
+        "{}",
+        tr!("planner.helium.runtime_id_taken")
     );
     let added = client
         .register_runtime(wanted.clone())
         .await
-        .context("无法添加 Helium 到 CueMesh")?;
+        .context(tr!("planner.helium.cannot_add_runtime"))?;
     verify_spec(&added, &wanted)
 }
 fn options(choice: &Choice) -> [(&'static str, &str); 3] {
@@ -120,20 +124,24 @@ fn current<'a>(state: &'a Value, key: &str, desired: &str) -> Result<&'a str> {
                 .iter()
                 .find(|c| c["id"] == key && c["type"] == "select")
         })
-        .context("Antigravity 没有返回可核验的模型设置")?;
+        .context(tr!("planner.helium.missing_model_settings"))?;
     ensure!(
         cfg["options"]
             .as_array()
             .is_some_and(|opts| opts.iter().any(|o| o["value"] == desired)),
-        "当前账号不支持 {desired}，未回退到默认模型"
+        "{}",
+        tr!("planner.helium.unsupported_option", desired = desired)
     );
-    cfg["currentValue"].as_str().context("未收到当前设置")
+    cfg["currentValue"]
+        .as_str()
+        .context(tr!("planner.helium.missing_current_setting"))
 }
 fn verify_options(state: &Value, choice: &Choice) -> Result<()> {
     for (key, value) in options(choice) {
         ensure!(
             current(state, key, value)? == value,
-            "Antigravity 未确认 {key}，未发送任务"
+            "{}",
+            tr!("planner.helium.unconfirmed_option", key = key)
         );
     }
     Ok(())
@@ -144,7 +152,7 @@ pub async fn configure(client: &Client, sid: &str, choice: &Choice) -> Result<()
     let mut state: Value = client
         .get(&format!("/api/v1/sessions/{id}/acp-options"))
         .await
-        .context("无法启动 Antigravity，请核对 agy 登录和版本")?;
+        .context(tr!("planner.helium.start_failed"))?;
     for (key, value) in options(choice) {
         if current(&state, key, value)? != value {
             state = client.set_acp_option(id, key, value).await?;
@@ -161,7 +169,8 @@ async fn request(client: &Client, method: &str, params: Value) -> Result<Value> 
     let r = client.acp(AGENT, method, &id, params).await?;
     ensure!(
         r["id"] == id && r.get("error").is_none() && r["result"].is_object(),
-        "Antigravity 请求失败或响应不匹配，未执行"
+        "{}",
+        tr!("planner.helium.request_failed")
     );
     Ok(r)
 }
@@ -182,12 +191,17 @@ impl AudioSession {
         let sid = if let Some((id, key, old)) = previous
             && old == *choice
         {
-            ensure!(key == owner, "CueMesh 身份已改变，未发送录音");
+            ensure!(key == owner, "{}", tr!("planner.helium.identity_changed"));
             id
         } else {
             let opened = request(client, "session/new", json!({"mcpServers":[]})).await?;
             let mut state = opened["result"].clone();
-            let id = checked_id(state["sessionId"].as_str().context("缺少音频会话")?)?.to_owned();
+            let id = checked_id(
+                state["sessionId"]
+                    .as_str()
+                    .context(tr!("planner.helium.missing_audio_session"))?,
+            )?
+            .to_owned();
             for (key, value) in options(choice) {
                 if current(&state, key, value)? != value {
                     state = request(
@@ -223,7 +237,8 @@ impl AudioSession {
         validate(choice)?;
         ensure!(
             audio.len() <= 1_400_000 && !audio.is_empty(),
-            "请缩短语音指令"
+            "{}",
+            tr!("planner.helium.shorten_command")
         );
         self.turn(client,choice,"The only user request is in this audio. Preserve the spoken language and values. Return one JSON proposal using the desktop decision planner protocol. No tools. If the command is unclear, ask for clarification.",Some(audio),None).await
     }
@@ -238,17 +253,26 @@ impl AudioSession {
         validate(choice)?;
         let mut content = vec![json!({"type":"text","text":prompt})];
         if let Some(wave) = wave {
-            ensure!((1..=1_400_000).contains(&wave.len()), "原声指令过长或为空");
+            ensure!(
+                (1..=1_400_000).contains(&wave.len()),
+                "{}",
+                tr!("planner.helium.audio_invalid_len")
+            );
             content.push(json!({"type":"audio","mimeType":"audio/wav","data":wave}));
         }
         if let Some(image) = image {
             ensure!(
                 (1..=1_400_000).contains(&image.len()),
-                "目标窗口画面过大或为空"
+                "{}",
+                tr!("planner.helium.frame_invalid_len")
             );
             content.push(json!({"type":"image","mimeType":"image/jpeg","data":image}));
         }
-        ensure!(content.len() > 1, "没有可分析的音频或画面");
+        ensure!(
+            content.len() > 1,
+            "{}",
+            tr!("planner.helium.nothing_to_analyze")
+        );
         let mut slot = self.0.lock().await;
         let (sid, owner) = Self::acquire(client, choice, slot.take()).await?;
         crate::timing::mark("audio_agent_ready");
@@ -260,11 +284,12 @@ impl AudioSession {
         .await?;
         ensure!(
             reply["result"]["stopReason"] == "end_turn",
-            "Helium 未完成本轮理解"
+            "{}",
+            tr!("planner.helium.turn_incomplete")
         );
         let answer = reply["cuemeshText"]
             .as_str()
-            .context("未收到 Helium 的决定")?
+            .context(tr!("planner.helium.missing_decision"))?
             .to_owned();
         *slot = Some((sid, owner, choice.clone()));
         crate::timing::mark("audio_agent_received");

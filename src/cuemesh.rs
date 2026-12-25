@@ -543,9 +543,7 @@ impl Client {
                 return Err(Error::Request {
                     method,
                     path: path.to_string(),
-                    detail:
-                        "当前 CueMesh 找到的 Codex CLI 过旧，请更新到 0.145.0 或更高版本并重启服务"
-                            .into(),
+                    detail: "HTTP 412 (codex_outdated): the Codex CLI found by CueMesh is too old; update to 0.145.0 or newer and restart the service".into(),
                 });
             }
             let code = parsed["code"]

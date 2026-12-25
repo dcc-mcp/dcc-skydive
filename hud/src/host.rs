@@ -165,17 +165,19 @@ impl Desktop {
         if let Some(target) = &self.dcc_target {
             ensure!(
                 !local_only() && self.session.is_some() && target.pid != 0,
-                "桌面实例需要已绑定的会话"
+                "{}",
+                tr!("planner.host.desktop_needs_session")
             );
             let client = Client::hosted_loopback(self.port)?;
             let data = client.get("/api/v1/dcc/instances").await?;
             ensure!(
                 crate::live_call::one_instance(&data, target.pid)? == serde_json::to_value(target)?,
-                "桌面实例已变化，未打开语音"
+                "{}",
+                tr!("planner.host.desktop_changed")
             );
             let windows = crate::cua::for_process(target.pid).await?;
             let [window] = windows.as_slice() else {
-                bail!("桌面实例没有唯一的可见窗口，未打开语音");
+                bail!("{}", tr!("planner.host.desktop_window_ambiguous"));
             };
             self.window = Some((target.pid, window.window_id));
         }
@@ -194,7 +196,8 @@ impl Desktop {
         let d: Self = serde_json::from_str(&line)?;
         ensure!(
             d.version == 1 && d.port > 0 && d.models.len() <= 256,
-            "无效的桌面启动参数"
+            "{}",
+            tr!("planner.host.desktop_args_invalid")
         );
         checked_id(&d.choice.agent)?;
         if let Some(id) = &d.session {
@@ -215,7 +218,7 @@ impl Host {
     /// narrow profile. Desktop, existing sessions and external services
     /// keep the endpoint and settings that authorized the conversation.
     pub async fn start_conversation(&self, choice: &Choice, computer: bool) -> Result<Client> {
-        ensure!(!local_only(), "仅限本机，未连接 CueMesh");
+        ensure!(!local_only(), "{}", tr!("planner.host.local_only"));
         let explicit = [
             "CUEMESH_API_URL",
             "CUEMESH_TOKEN",
@@ -238,7 +241,7 @@ impl Host {
         Ok(c)
     }
     pub async fn connect(&self) -> Result<Client> {
-        ensure!(!local_only(), "仅限本机，未连接 CueMesh");
+        ensure!(!local_only(), "{}", tr!("planner.host.local_only"));
         let mut guard = self.client.lock().await;
         if let Some(client) = guard.as_ref() {
             return Ok(client.clone());
@@ -249,7 +252,7 @@ impl Host {
             match std::env::var("CUEMESH_API_URL") {
                 Ok(url) => {
                     let token = std::env::var("CUEMESH_TOKEN")
-                        .context("缺少共享 CueMesh 的授权，请从 DCC Buddy 重新打开")?;
+                        .context(tr!("planner.host.missing_shared_auth"))?;
                     Client::new(url, token)?
                 }
                 Err(_) if std::env::var_os("CUEMESH_TOKEN").is_some() => {
@@ -258,7 +261,11 @@ impl Host {
                 Err(_) => owned(false).await?,
             }
         };
-        ensure!(client.is_loopback(), "仅支持本机 CueMesh");
+        ensure!(
+            client.is_loopback(),
+            "{}",
+            tr!("planner.host.loopback_only")
+        );
         client.handshake().await?;
         *guard = Some(client.clone());
         Ok(client)
@@ -283,7 +290,7 @@ impl Host {
         let capabilities = c.get::<Value>("/api/v1/capabilities").await.ok();
         let slots = r["runtimes"]
             .as_array()
-            .context("缺少 CueMesh 运行器目录")?;
+            .context(tr!("planner.host.missing_runtimes"))?;
         let mut runtimes: Vec<_> = slots
             .iter()
             .filter_map(|entry| {
@@ -327,7 +334,7 @@ impl Host {
                 "models":[{"value":helium::MODEL,"label":"Gemini Helium","provider":"Antigravity"}],
                 "efforts":helium::LEVELS,"tiers":[],"choice":chosen}));
         }
-        let mut models = vec![json!({"value":"","label":"使用运行器默认模型"})];
+        let mut models = vec![json!({"value":"","label":tr!("planner.host.default_model")})];
         // CueMesh owns model discovery for every frontend. Prefer its unified
         // catalog so this picker matches the desktop app exactly; older CueMesh
         // builds without the endpoint fall back to the per-source merge below.
@@ -408,8 +415,12 @@ fn merge_unified_models(models: &mut Vec<Value>, unified: &Value, provider: &str
             .as_str()
             .filter(|l| !l.is_empty())
             .unwrap_or(value);
-        let label = if item["vision"] == true && !base.contains("[视觉]") {
-            format!("{base} [视觉]")
+        let vision_tag = tr!("planner.host.vision_tag");
+        let label = if item["vision"] == true
+            && !base.contains(&vision_tag)
+            && !base.contains("[视觉]" /* i18n-allow */)
+        {
+            format!("{base} {vision_tag}")
         } else {
             base.to_owned()
         };
@@ -453,10 +464,12 @@ pub async fn wait_for_agent(c: &Client, id: &str, emit: &crate::Emit) -> Result<
             let agents: Value = c.get("/api/v1/agents").await?;
             match availability(&agents, id) {
                 Availability::Ready => return Ok(()),
-                Availability::Unavailable => bail!("{id} 暂不可用，请在设置中选择已就绪的运行器"),
+                Availability::Unavailable => {
+                    bail!("{}", tr!("planner.host.agent_unavailable", id = id))
+                }
                 Availability::Checking => {
                     if first {
-                        emit(json!({"op":"status","message":format!("正在连接 {id}…")}));
+                        emit(json!({"op":"status","message":tr!("planner.host.connecting_agent", id = id)}));
                         first = false;
                     }
                     sleep(Duration::from_millis(300)).await;
@@ -465,7 +478,7 @@ pub async fn wait_for_agent(c: &Client, id: &str, emit: &crate::Emit) -> Result<
         }
     })
     .await
-    .context("运行器仍在启动，未创建会话。请稍后再试")?
+    .context(tr!("planner.host.agent_starting"))?
 }
 
 pub fn verify_bundle() -> Result<PathBuf> {
@@ -474,8 +487,8 @@ pub fn verify_bundle() -> Result<PathBuf> {
     } else {
         "cuemesh"
     };
-    let hash = option_env!("DCC_BUDDY_CUEMESH_SHA256")
-        .context("当前构建未固定 CueMesh 版本，请使用完整发行包")?;
+    let hash =
+        option_env!("DCC_BUDDY_CUEMESH_SHA256").context(tr!("planner.host.cuemesh_unpinned"))?;
     crate::cua::verified_exe(name, hash)
 }
 
@@ -490,14 +503,16 @@ pub(crate) fn xdg_home(variable: &str, fallback: &str) -> Result<PathBuf> {
                 .filter(|p| p.is_absolute())
                 .map(|p| p.join(fallback))
         })
-        .context("找不到 Linux 用户目录")
+        .context(tr!("planner.host.linux_home_missing"))
 }
 fn service_home() -> Result<PathBuf> {
     #[cfg(windows)]
-    let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本机应用目录")?)
-        .join("DccBuddy/Voice/CueMesh");
+    let home = PathBuf::from(
+        std::env::var_os("LOCALAPPDATA").context(tr!("planner.host.local_appdata_missing"))?,
+    )
+    .join("DccBuddy/Voice/CueMesh");
     #[cfg(target_os = "macos")]
-    let home = PathBuf::from(std::env::var_os("HOME").context("找不到用户目录")?)
+    let home = PathBuf::from(std::env::var_os("HOME").context(tr!("planner.host.home_missing"))?)
         .join("Library/Application Support/DccBuddy/Voice/CueMesh");
     #[cfg(target_os = "linux")]
     let home = xdg_home("XDG_STATE_HOME", ".local/state")?.join("DccBuddy/Voice/CueMesh");
@@ -618,19 +633,29 @@ async fn owned(native: bool) -> Result<Client> {
                             json!({"pid": h.pid, "owner_pid": h.owner_pid, "version": h.version}),
                         );
                         match h.owner_pid {
-                            Some(op) => format!(
-                                "，当前被旧版 CueMesh v{}（PID {}，所属进程 PID {}）占用，请关闭旧窗口后重试",
-                                h.version, h.pid, op
+                            Some(op) => tr!(
+                                "planner.host.lock_held_by_owner",
+                                version = h.version,
+                                pid = h.pid,
+                                owner_pid = op
                             ),
-                            None => format!(
-                                "，当前被旧版 CueMesh v{}（PID {}）占用，请关闭旧实例后重试",
-                                h.version, h.pid
+                            None => tr!(
+                                "planner.host.lock_held_by_version",
+                                version = h.version,
+                                pid = h.pid
                             ),
                         }
                     }
-                    _ => "，可能已有旧版 DCC Buddy Voice 窗口正在运行，请先关闭旧窗口后重试".into(),
+                    _ => tr!("planner.host.lock_held_unknown"),
                 };
-                bail!("CueMesh 启动失败（{exit}）{holder_hint}")
+                bail!(
+                    "{}",
+                    tr!(
+                        "planner.host.cuemesh_start_failed",
+                        exit = exit,
+                        hint = holder_hint
+                    )
+                )
             }
             sleep(Duration::from_millis(100)).await;
             let Ok(buf) = std::fs::read(home.join("run/cuemesh.endpoint.json")) else {
@@ -642,20 +667,24 @@ async fn owned(native: bool) -> Result<Client> {
             if record["pid"] != child.id().unwrap_or(0) || record["owner_pid"] != owner {
                 continue;
             }
-            let endpoint: std::net::SocketAddr =
-                record["bind"].as_str().context("缺少本地地址")?.parse()?;
+            let endpoint: std::net::SocketAddr = record["bind"]
+                .as_str()
+                .context(tr!("planner.host.missing_local_addr"))?
+                .parse()?;
             ensure!(
                 endpoint.ip().is_loopback()
                     && record["token_required"] == true
                     && record["product"] == "CueMesh",
-                "CueMesh 身份核对失败"
+                "{}",
+                tr!("planner.host.identity_mismatch")
             );
             let c = Client::new(format!("http://{endpoint}"), token)?;
             let status: Value = c.get("/api/v1/daemon/status").await?;
             let runtime = c.handshake().await?.runtime;
             ensure!(
                 status["pid"] == record["pid"] && record["instance_id"] == runtime.instance_id,
-                "服务实例不匹配"
+                "{}",
+                tr!("planner.host.instance_mismatch")
             );
             tokio::spawn(async move {
                 let _ = child.wait().await;
@@ -663,10 +692,10 @@ async fn owned(native: bool) -> Result<Client> {
             return Ok(c);
         }
         if !lock_retry {
-            bail!("等待 CueMesh 超时");
+            bail!("{}", tr!("planner.host.cuemesh_timeout"));
         }
     }
-    bail!("CueMesh 锁交接超时，请关闭旧版窗口后重试")
+    bail!("{}", tr!("planner.host.lock_handoff_timeout"))
 }
 
 #[cfg(test)]
@@ -688,7 +717,10 @@ mod tests {
         merge_unified_models(&mut models, &unified, "claude-code");
         assert_eq!(models.len(), 4);
         assert_eq!(models[1]["label"], "Claude Sonnet");
-        assert_eq!(models[2]["label"], "Claude Opus 5.5 [视觉]");
+        assert_eq!(
+            models[2]["label"],
+            format!("Claude Opus 5.5 {}", tr!("planner.host.vision_tag"))
+        );
         assert_eq!(models[2]["provider"], "anthropic");
         assert_eq!(models[3]["label"], "qwen3:8b");
         assert_eq!(models[3]["provider"], "claude-code");
