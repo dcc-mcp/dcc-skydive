@@ -19,6 +19,14 @@ const CJK = /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]/;
 const COMMENT = /^\s*(\/\/|\/\*|\*|<!--|#(?!\[))/;
 const DEFAULT_ROOTS = ['hud/src', 'src', 'hud/web', 'hud/assets'];
 const ASSETS = new Set(['buddy.js', 'hud.html', 'overlay.html', 'i18n.js']);
+const PINNED_FILES = loadPinnedFiles();
+
+function loadPinnedFiles() {
+  const sourcesPath = path.join(ROOT, 'hud', 'assets', 'sources.json');
+  if (!fs.existsSync(sourcesPath)) return new Set();
+  const manifest = JSON.parse(fs.readFileSync(sourcesPath, 'utf8'));
+  return new Set((manifest.files || []).map((entry) => `hud/${entry.file}`.replace(/\\/g, '/')));
+}
 
 function walk(dir, out) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -32,6 +40,7 @@ function walk(dir, out) {
 
 function eligible(file) {
   const rel = path.relative(ROOT, file).replace(/\\/g, '/');
+  if (PINNED_FILES.has(rel)) return false;
   if (rel.startsWith('hud/assets/')) return ASSETS.has(path.basename(file));
   if (/\.test\.tsx?$/.test(rel) || rel.endsWith('/tests.rs') || rel.includes('/tests/')) return false;
   return /\.(rs|ts|tsx)$/.test(rel);
