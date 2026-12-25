@@ -39,7 +39,8 @@ impl Edit {
                 && self.before.len() <= 512
                 && self.before != self.value
                 && !self.label.chars().any(char::is_control),
-            "字段或预期值不明确，未执行"
+            "{}",
+            tr!("computer.field_ambiguous")
         );
         // Reuse the raw-input text constraints and the direct-edit policy.
         Step::Type {
@@ -49,7 +50,8 @@ impl Edit {
         let action = Action::Fill(self.label.clone(), self.value.clone());
         ensure!(
             preferences::direct(&Intent::Act(action.clone()), true, false, false),
-            "该字段不能直接编辑，请手动处理"
+            "{}",
+            tr!("computer.field_not_direct")
         );
         Ok(action)
     }
@@ -61,13 +63,15 @@ impl Edit {
                 && element["is_password"] == false
                 && element["policy_tier"] == "task_grant"
                 && element["value_pattern_available"] == true,
-            "无法核实可编辑字段的范围或权限"
+            "{}",
+            tr!("computer.field_scope_unverified")
         );
         ensure!(
             element["value"]
                 .as_str()
                 .is_some_and(|s| s.trim() == self.before.trim()),
-            "字段内容与画面不符，未覆盖原值"
+            "{}",
+            tr!("computer.field_content_mismatch")
         );
         Ok(())
     }
@@ -97,7 +101,11 @@ impl Edit {
         timing::mark("field_lease_bound");
         let result = async {
             let state = field.call("get_window_state", json!({})).await?;
-            ensure!(state["state"]["foreground"] == true, "焦点已离开授权窗口");
+            ensure!(
+                state["state"]["foreground"] == true,
+                "{}",
+                tr!("computer.field_focus_left")
+            );
             let before = field
                 .call("accessibility_snapshot", json!({"disable_diff":true}))
                 .await?;
@@ -117,7 +125,8 @@ impl Edit {
             let reply = field.call("execute_action", body).await?;
             ensure!(
                 reply["success"] == true && reply["status"] == "succeeded",
-                "编辑未获确认，停止后续操作"
+                "{}",
+                tr!("computer.field_unconfirmed")
             );
             timing::mark("dispatch_ack");
             let after = field
@@ -125,7 +134,8 @@ impl Edit {
                 .await?;
             ensure!(
                 session::verify(&action, &before, &after)?.0,
-                "字段回读不符，结果待核实"
+                "{}",
+                tr!("computer.field_readback_mismatch")
             );
             timing::mark("field_verified");
             Ok(ResultState::Changed)
@@ -138,10 +148,11 @@ impl Edit {
                 crate::cua::matching_windows(Some((target.pid, target.window_id))).await?;
             let observed = windows
                 .pop()
-                .ok_or_else(|| anyhow::anyhow!("目标窗口已关闭"))?;
+                .ok_or_else(|| anyhow::anyhow!("{}", tr!("computer.field_window_closed")))?;
             ensure!(
                 observed.app_name == target.app_name && observed.class_name == target.class_name,
-                "目标实例发生变化，停止后续操作"
+                "{}",
+                tr!("computer.field_changed_dispatch")
             );
             *visual = Lease::start(observed, Scope::Computer).await?;
             visual.start_feed().await?;

@@ -134,7 +134,8 @@ impl Frame {
                 && post["observation_id"].is_string()
                 && post["observation_id"] != previous.id
                 && post["observation_id"] == post["observation"]["observation_id"],
-            "动作后画面与窗口或观察编号不匹配，已暂停"
+            "{}",
+            tr!("computer.frame_mismatch")
         );
         post["target"] = post["observation"].clone();
         post["frame_png"] = receipt["frame_png"].take();
@@ -148,37 +149,47 @@ impl Frame {
         Ok(image)
     }
     async fn decode_state(target: &Target, mut state: Value) -> Result<Self> {
-        ensure!(target.matches(&state["target"]), "目标窗口已变化");
+        ensure!(
+            target.matches(&state["target"]),
+            "{}",
+            tr!("computer.frame_window_changed")
+        );
         match state
             .pointer("/desktop_lease/fingerprint/foreground")
             .and_then(Value::as_bool)
         {
             Some(true) => (),
             Some(false) => return Err(crate::cua::FocusLeft::default().into()),
-            None => anyhow::bail!("无法验证目标窗口焦点，已停止"),
+            None => anyhow::bail!("{}", tr!("computer.frame_focus_left")),
         }
         let geometry = &state["coordinate_space"];
         ensure!(
             geometry["kind"] == "exact_window_image_pixels",
-            "未取得窗口坐标"
+            "{}",
+            tr!("computer.frame_coord_missing")
         );
-        let width = geometry["width"].as_u64().context("窗口宽度无效")?;
-        let height = geometry["height"].as_u64().context("窗口高度无效")?;
+        let width = geometry["width"]
+            .as_u64()
+            .context(tr!("computer.frame_width_invalid"))?;
+        let height = geometry["height"]
+            .as_u64()
+            .context(tr!("computer.frame_height_invalid"))?;
         ensure!(
             width >= 128
                 && height >= 80
                 && width <= 8192
                 && height <= 8192
                 && width * height <= 34_000_000,
-            "当前窗口尺寸不支持视觉操作"
+            "{}",
+            tr!("computer.frame_size_unsupported")
         );
         let rect = serde_json::from_value(geometry["source_rect"].clone())?;
         let id = state["observation_id"]
             .as_str()
-            .context("缺少画面编号")?
+            .context(tr!("computer.frame_id_missing"))?
             .to_owned();
         let Value::String(encoded) = state["frame_png"].take() else {
-            anyhow::bail!("未取得 DCC-CUA 窗口画面")
+            anyhow::bail!("{}", tr!("computer.frame_image_missing"))
         };
         let size = [width as u32, height as u32];
         let image = tokio::task::spawn_blocking(move || decode(&encoded, size)).await??;
@@ -186,7 +197,7 @@ impl Frame {
             id,
             title: state["target"]["window_title"]
                 .as_str()
-                .context("窗口标识不完整")?
+                .context(tr!("computer.frame_title_incomplete"))?
                 .to_owned(),
             size,
             rect,
@@ -353,7 +364,7 @@ fn encode_jpeg(image: &DynamicImage, size: [u32; 2], profile: JpegProfile) -> Re
     if let Some(bytes) = smallest {
         return Ok(STANDARD.encode(bytes));
     }
-    anyhow::bail!("当前画面超过模型输入限制，未上传")
+    anyhow::bail!("{}", tr!("computer.frame_encode_too_large"))
 }
 
 #[inline]
@@ -431,17 +442,20 @@ fn decode(raw: &str, size: [u32; 2]) -> Result<DynamicImage> {
     let png = STANDARD.decode(raw)?;
     ensure!(
         png.len() >= 24 && png.len() <= 32 * 1024 * 1024,
-        "无效窗口帧"
+        "{}",
+        tr!("computer.frame_invalid")
     );
     let reader = image::ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
     ensure!(
         reader.into_dimensions()? == (size[0], size[1]),
-        "编码画面尺寸不匹配"
+        "{}",
+        tr!("computer.frame_size_mismatch")
     );
     let image = image::load_from_memory_with_format(&png, ImageFormat::Png)?;
     ensure!(
         has_sufficient_detail(&image, size),
-        "窗口仍为空白或未就绪，未发送画面或操作"
+        "{}",
+        tr!("computer.frame_blank")
     );
     Ok(image)
 }
