@@ -79,6 +79,48 @@ fn i18n_script() -> String {
 }
 const WIDTH: f64 = 396.;
 const OPEN: f64 = 592.;
+const VOICE_WINDOW_TITLE: &str = "DCC Buddy · Voice";
+
+fn render_hud_html() -> String {
+    let i18n = i18n_script();
+    include_str!("../assets/hud.html")
+        .replace("__BUDDY__", include_str!("../assets/buddy.js"))
+        .replace("__STYLES__", include_str!("../assets/island.css"))
+        .replace("__SELECTOR__", include_str!("../assets/selector.js"))
+        .replace("__TOKENS__", TOKENS)
+        .replace(
+            "__CAT__",
+            &STANDARD.encode(include_bytes!("../assets/voice-cat.png")),
+        )
+        .replace(
+            "__ICON__",
+            &STANDARD.encode(include_bytes!("../assets/app-64.png")),
+        )
+        .replace("__I18N__", &i18n)
+}
+
+fn render_overlay_html() -> String {
+    let i18n = i18n_script();
+    include_str!("../assets/overlay.html")
+        .replace("__TOKENS__", TOKENS)
+        .replace("__I18N__", &i18n)
+}
+
+/// Normalize speech and call-control preferences when switching models or
+/// runtimes via the quick picker so incompatible Codex/Helium speech routes
+/// cannot linger after the agent changes. Preserves the Computer Use toggle.
+fn normalize_quick_model_prefs(prefs: &mut preferences::Preferences, next_choice: host::Choice) {
+    prefs.choice = next_choice;
+    if prefs.speech == preferences::Speech::Helium && !helium::selected(&prefs.choice) {
+        prefs.speech = preferences::Speech::Local;
+    }
+    if prefs.choice.agent != "codex" {
+        if prefs.speech == preferences::Speech::Codex {
+            prefs.speech = preferences::Speech::Local;
+        }
+        prefs.call_control = false;
+    }
+}
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
@@ -244,6 +286,7 @@ struct App {
     journal: rollback::ActionJournal,
     partial_warmed_at: Option<Instant>,
     undo_epoch: u64,
+    undo_cancel: Option<tokio::sync::watch::Sender<bool>>,
     duplex: duplex::Gate,
     task_queue: std::collections::VecDeque<String>,
 }
@@ -348,7 +391,8 @@ impl App {
                     || (self.voice_kind == "rtc"
                         && self.computer_active() == computer_once
                         && (computer_once || helium::selected(&self.agent.choice)))),
-            "请等待当前任务结束"
+            "{}",
+            tr!("app.err.wait_current_task")
         );
         let turn = self
             .consent
@@ -359,7 +403,8 @@ impl App {
         let (text, routing) = turn?;
         ensure!(
             !self.remote || routing.replacement,
-            "通话中只可继续本轮改口"
+            "{}",
+            tr!("app.err.live_replacement_only")
         );
         self.plan_with_permission(decision::Goal::Text(text), routing, computer_once);
         Ok(())
@@ -383,8 +428,10 @@ impl App {
     fn offer_replacement(&mut self, new_request: &str, file: bool) -> Result<()> {
         let previous = self.visual_goal.take();
         let words = match previous {
-            Some(old) => format!(
-                "新要求：改成{new_request}\n已中断的上文（仅供理解指代，不要继续原步骤）：{old}"
+            Some(old) => tr!(
+                "app.replacement.with_context",
+                new_request = new_request,
+                old = old
             ),
             None => new_request.to_owned(),
         };
@@ -444,6 +491,10 @@ impl App {
         self.executing = false;
         self.plan_epoch += 1;
         self.window_epoch += 1;
+        self.undo_epoch += 1;
+        if let Some(cancel) = self.undo_cancel.take() {
+            let _ = cancel.send(true);
+        }
         self.pending = false;
         self.queued = None;
         // Session::drop closes the local gate synchronously. In-flight effects
@@ -477,14 +528,19 @@ impl App {
         self.show(json!({"op":"stopped","uncertain":uncertain,"paused":paused}));
     }
     fn start(&mut self, input: Source) -> Result<()> {
-        ensure!(self.voice.is_none(), "请先结束当前语音或任务");
+        ensure!(
+            self.voice.is_none(),
+            "{}",
+            tr!("app.err.finish_voice_or_task")
+        );
         ensure!(
             !audio_io::disabled()
                 || (!matches!(
                     &input,
                     Source::Local(_) | Source::Push(_) | Source::Live(..)
                 ) && !matches!(&input,Source::Desktop(d) if d.sample.is_none())),
-            "本次启动已禁用麦克风，请使用文字输入"
+            "{}",
+            tr!("app.err.mic_disabled")
         );
         ensure!(
             self.files.is_empty()
@@ -492,12 +548,14 @@ impl App {
                     &input,
                     Source::Local(_) | Source::Push(_) | Source::Live(..)
                 ),
-            "录音验收模式不使用麦克风，请从正常入口启动语音"
+            "{}",
+            tr!("app.err.verification_mode_no_mic")
         );
         if let Source::Desktop(call) = &input {
             ensure!(
                 self.files.is_empty() || call.sample.is_some(),
-                "录音回放模式不能打开麦克风"
+                "{}",
+                tr!("app.err.playback_mode_no_mic")
             );
         }
         let remote = matches!(
@@ -506,7 +564,11 @@ impl App {
         );
         if remote {
             self.consent.require_network()?;
-            ensure!(!self.busy && self.session.is_none(), "请先结束本地窗口控制");
+            ensure!(
+                !self.busy && self.session.is_none(),
+                "{}",
+                tr!("app.err.finish_local_control")
+            );
         }
         self.remote = remote;
         self.voice_epoch += 1;
@@ -564,10 +626,15 @@ impl App {
         self.clear_draft();
         ensure!(
             self.voice.is_none() && !self.busy,
-            "请先结束本地语音或等待当前操作完成"
+            "{}",
+            tr!("app.err.finish_voice_or_op")
         );
-        ensure!(self.planning.is_none(), "请先等待当前任务完成");
-        ensure!(!self.pending, "请先确认或取消当前操作");
+        ensure!(
+            self.planning.is_none(),
+            "{}",
+            tr!("app.err.wait_current_task")
+        );
+        ensure!(!self.pending, "{}", tr!("app.err.resolve_pending_first"));
         let pid = self
             .only
             .map(|t| t.0)
@@ -616,34 +683,41 @@ impl App {
     fn trigger_undo(&mut self, steps: usize, followup: Option<String>) -> Result<()> {
         ensure!(
             !self.busy && !self.pending,
-            "当前任务仍在执行，请先停止再撤回"
+            "{}",
+            tr!("app.err.stop_before_undo")
         );
-        let entry = self
-            .journal
-            .pop_latest()
-            .context("暂无可撤回的上一步操作")?;
-        let can_undo_more = self.journal.can_undo();
+        let plan = self.journal.plan_undo(self.only).with_context(|| {
+            if self.only.is_some() && self.journal.can_undo() {
+                tr!("app.rollback.no_entry_in_scope")
+            } else {
+                tr!("app.rollback.no_entry")
+            }
+        })?;
+        let count = steps.clamp(1, plan.max_steps);
+        let entry = plan.entry;
+        let entry_id = entry.id;
+        let target_pid = entry.target.pid;
+        let target_window = entry.target.window_id;
         self.undo_epoch += 1;
         let epoch = self.undo_epoch;
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        self.undo_cancel = Some(cancel_tx);
         self.busy = true;
         self.show(json!({"op":"working","undo":true}));
         let emit = self.callback(Lane::Undo(epoch));
         tokio::spawn(async move {
-            match rollback::execute_undo(&entry, steps).await {
-                Ok(msg) => emit(json!({
-                    "op": "undo_done",
-                    "ok": true,
-                    "message": msg,
-                    "can_undo": can_undo_more,
-                    "followup": followup,
-                })),
-                Err(err) => emit(json!({
-                    "op": "undo_done",
-                    "ok": false,
-                    "message": format!("撤回未成功 · {err}"),
-                    "can_undo": can_undo_more,
-                })),
-            }
+            let outcome = rollback::execute_undo(&entry, count, &mut cancel_rx).await;
+            emit(json!({
+                "op": "undo_done",
+                "ok": outcome.ok,
+                "cancelled": outcome.cancelled,
+                "applied_steps": outcome.applied_steps,
+                "entry_id": entry_id,
+                "target_pid": target_pid,
+                "target_window": target_window,
+                "message": outcome.message,
+                "followup": followup,
+            }));
         });
         Ok(())
     }
@@ -659,7 +733,8 @@ impl App {
     ) -> Result<()> {
         ensure!(
             !text.trim().is_empty() && text.len() <= 2048,
-            "请简短描述要执行的操作"
+            "{}",
+            tr!("app.err.describe_action")
         );
         use interruption::Request;
         let cut = voice_final && std::mem::take(&mut self.cut_early);
@@ -689,7 +764,7 @@ impl App {
                 next
             }
             None if cut => {
-                self.warn("已暂停，未听清新的要求。");
+                self.warn(&tr!("app.warn.paused_unclear"));
                 return Ok(());
             }
             None => text,
@@ -701,7 +776,8 @@ impl App {
         }
         ensure!(
             !self.remote || matches!(cmd, Some(Intent::Confirm | Intent::Cancel | Intent::Clear)),
-            "请先结束实时通话或等待智能任务完成"
+            "{}",
+            tr!("app.err.finish_call_or_task")
         );
         if self.consent.waiting() && cmd == Some(Intent::Cancel) {
             self.clear_draft();
@@ -716,7 +792,8 @@ impl App {
                 if let Some(extra) = &self.computer_updates {
                     ensure!(
                         self.armed_fixture && self.only.is_some(),
-                        "请先授权这条补充录音"
+                        "{}",
+                        tr!("app.err.fixture_auth_required")
                     );
                     self.armed_fixture = false;
                     extra.add(text)?;
@@ -724,20 +801,20 @@ impl App {
                     timing::mark("visual_goal_updated");
                     self.show(json!({"op":"user","text":text}));
                     self.show(
-                        json!({"op":"computer_status","message":"已保留补充要求，正在重新判断下一步"}),
+                        json!({"op":"computer_status","message":tr!("app.status.amend_retained")}),
                     );
                     return Ok(());
                 }
-                bail!("上一步仍在处理，此指令没有排队");
+                bail!("{}", tr!("app.err.busy_command_not_queued"));
             }
             if self.consent.locked() {
-                bail!("上一步仍在处理，此指令没有排队");
+                bail!("{}", tr!("app.err.busy_command_not_queued"));
             }
             if duplex::is_pure_breath_filler(text) {
                 return Ok(());
             }
             self.show(json!({"op":"user","text":text}));
-            self.show(json!({"op":"status","transient":true,"message":"正在理解你的插话意图…"}));
+            self.show(json!({"op":"status","transient":true,"message":tr!("app.duplex.thinking")}));
             let (d_epoch, mut rx) = self.duplex.begin();
             let emit = self.callback(Lane::Duplex(d_epoch));
             let agent = self.agent.clone();
@@ -782,12 +859,13 @@ impl App {
         }
         ensure!(
             !file || cmd != Some(Intent::Confirm),
-            "录音不能确认操作，请检查后手动确认"
+            "{}",
+            tr!("app.err.recording_cannot_confirm")
         );
         if let Some(intent @ (Intent::Confirm | Intent::Cancel | Intent::Clear)) = cmd {
-            ensure!(self.bound, "没有等待确认的操作");
+            ensure!(self.bound, "{}", tr!("app.err.no_pending_action"));
             if intent == Intent::Confirm {
-                ensure!(self.pending, "没有等待确认的操作")
+                ensure!(self.pending, "{}", tr!("app.err.no_pending_action"))
             }
             self.pending = false;
             if intent == Intent::Confirm {
@@ -795,7 +873,7 @@ impl App {
             }
             return self.submit_window(intent, text);
         }
-        ensure!(!self.pending, "请先确认或取消当前操作");
+        ensure!(!self.pending, "{}", tr!("app.err.resolve_pending_first"));
         if !file
             && audio.is_none()
             && let Some(undo_cmd) = rollback::parse_undo_command(text)
@@ -817,7 +895,8 @@ impl App {
             ensure!(
                 self.prefs.speech == preferences::Speech::Helium
                     && helium::selected(&self.agent.choice),
-                "当前语音路径不能接收原声"
+                "{}",
+                tr!("app.err.no_raw_audio_route")
             );
         }
         let routing = decision::Routing {
@@ -862,7 +941,7 @@ impl App {
                 );
                 self.show(json!({"op":"task_queue","count":self.task_queue.len(),"added":goal,"position":position}));
             }
-            None => self.warn("排队任务已满或重复，请等当前任务完成后再说"),
+            None => self.warn(&tr!("app.queue.full_or_duplicate")),
         }
     }
     fn drain_task_queue(&mut self) {
@@ -919,7 +998,15 @@ impl App {
         let (tx, rx) = tokio::sync::watch::channel(Mode::Listen);
         self.planning = Some(tx);
         self.busy = true;
-        self.show(json!({"op":"working"}));
+        let goal_text = match &goal {
+            decision::Goal::Text(words)
+            | decision::Goal::VisualCall { text: words, .. }
+            | decision::Goal::Audio {
+                transcript: words, ..
+            } => words.clone(),
+            decision::Goal::Live(_) => String::new(),
+        };
+        self.show(json!({"op":"working","goal":goal_text}));
         let proxy = self.proxy.clone();
         let speak = self.callback(Lane::Plan(epoch));
         let agent = self.agent.clone();
@@ -927,14 +1014,7 @@ impl App {
             || computer_once
             || (matches!(&goal, decision::Goal::VisualCall { .. }) && self.computer_active()))
             && !self.consent.locked();
-        self.visual_goal = visual.then(|| match &goal {
-            decision::Goal::Text(words)
-            | decision::Goal::VisualCall { text: words, .. }
-            | decision::Goal::Audio {
-                transcript: words, ..
-            } => words.clone(),
-            decision::Goal::Live(_) => String::new(),
-        });
+        self.visual_goal = visual.then_some(goal_text);
         let authorized = self.run_direct;
         self.computer_updates = visual.then(computer::Updates::default);
         self.work_area = None;
@@ -952,7 +1032,7 @@ impl App {
         tokio::spawn(async move {
             let result = if let Some(updates) = updates {
                 if !authorized {
-                    Err(anyhow::anyhow!("本轮未获键鼠操作许可，未发送画面或执行"))
+                    Err(anyhow::anyhow!("{}", tr!("app.err.unpermitted_input")))
                 } else if computer::exchange::enabled() {
                     let mut rx = rx;
                     computer::exchange::run(goal, routing, &agent, updates, &mut rx, &speak)
@@ -974,8 +1054,16 @@ impl App {
                                 *read = p.field(t).await?;
                             }
                         }
-                        ensure!(!rx.has_changed().unwrap_or(true), "已停止，未执行字段操作");
-                        ensure!(updates.seal_if_idle(), "目标有新补充，本次字段修改已暂停");
+                        ensure!(
+                            !rx.has_changed().unwrap_or(true),
+                            "{}",
+                            tr!("app.err.field_stopped")
+                        );
+                        ensure!(
+                            updates.seal_if_idle(),
+                            "{}",
+                            tr!("app.err.field_paused_by_update")
+                        );
                         Ok(route)
                     }
                     .await
@@ -1023,7 +1111,7 @@ impl App {
                         outcome.actions,
                     );
                 }
-                let can_undo = self.journal.can_undo();
+                let can_undo = self.journal.can_undo_for(self.only);
                 self.target = Some(outcome.target);
                 self.armed_fixture = false;
                 self.run_direct = false;
@@ -1089,7 +1177,8 @@ impl App {
                 self.run_direct = preferences::direct(&cmd, self.run_direct, false, false);
                 ensure!(
                     self.only.is_none_or(|b| b == (t.pid, t.window_id)),
-                    "请求超出了已授权窗口"
+                    "{}",
+                    tr!("app.err.outside_authorized_window")
                 );
                 if self.bound
                     && self.scope == Some(scope)
@@ -1172,7 +1261,7 @@ impl App {
         let hide = intent == Intent::Confirm && self.scope == Some(Scope::Pointer);
         self.session
             .as_ref()
-            .context("请重新连接目标窗口")?
+            .context(tr!("app.err.reconnect_target"))?
             .submit(intent, caption.to_owned())?;
         self.executing = edit;
         if hide {
@@ -1181,7 +1270,7 @@ impl App {
         }
         self.busy = true;
         self.clear();
-        self.show(json!({"op":"working"}));
+        self.show(json!({"op":"working","goal":caption}));
         Ok(())
     }
     fn restore_panel(&mut self) {
@@ -1200,7 +1289,7 @@ impl App {
                 if self.voice_kind == "ptt" {
                     return Ok(());
                 }
-                ensure!(self.voice.is_none(), "请先挂断连续语音，再使用按住说话");
+                ensure!(self.voice.is_none(), "{}", tr!("app.err.hangup_before_ptt"));
                 self.start(Source::Push(self.device.clone()))?;
             } else if self.voice_kind == "ptt"
                 && let Some(v) = &self.voice
@@ -1227,10 +1316,10 @@ impl App {
                 }
             }
             Approve | Cancel if self.pending => self.submit(
-                if action == Approve {
-                    "确认"
+                &if action == Approve {
+                    tr!("app.action.confirm")
                 } else {
-                    "取消"
+                    tr!("app.action.cancel")
                 },
                 false,
             )?,
@@ -1247,24 +1336,35 @@ impl App {
     fn command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
             Command::Hotkeys { bindings } => {
-                ensure!(self.voice_kind != "ptt", "请先松开说话键");
+                ensure!(
+                    self.voice_kind != "ptt",
+                    "{}",
+                    tr!("app.err.release_ptt_key")
+                );
                 let result = self.shortcuts.save(bindings);
                 self.show(json!({"op":"keys","hotkeys":self.shortcuts.info(),"error":result.err().map(|e|e.to_string())}));
             }
             Command::Limit => {
                 ensure!(
                     !self.busy && !self.pending && !self.remote && self.planning.is_none(),
-                    "请等待当前任务结束"
+                    "{}",
+                    tr!("app.err.wait_current_task")
                 );
-                let t = self.target.as_ref().context("请先说出一个应用或任务")?;
-                self.only = Some((t.pid, t.window_id));
+                let t = self
+                    .target
+                    .as_ref()
+                    .context(tr!("app.err.say_app_or_task_first"))?;
+                let binding = (t.pid, t.window_id);
+                self.only = Some(binding);
+                self.journal.retain_target(binding);
                 self.clear_draft();
-                self.show(json!({"op":"limited","only":self.only}));
+                self.show(json!({"op":"limited","only":self.only,"can_undo":self.journal.can_undo_for(self.only)}));
             }
             Command::NewChat => {
                 ensure!(
                     !self.busy && !self.pending && !self.remote,
-                    "请先停止任务、处理审批或挂断通话"
+                    "{}",
+                    tr!("app.err.stop_before_new_chat")
                 );
                 self.reset();
                 self.journal.clear();
@@ -1318,7 +1418,7 @@ impl App {
                     "available":recognizer::model_dir().join("tokens.txt").is_file(),
                     "choice":self.agent.choice,"prefs":self.prefs,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only,
                     "heliumInstalled":helium::installed(),"canArm":!self.files.is_empty()&&self.fixture_scoped(),
-                    "exchange":computer::exchange::description(),"canUndo":self.journal.can_undo()}),
+                    "exchange":computer::exchange::description(),"canUndo":self.journal.can_undo_for(self.only)}),
                 );
                 if !self.consent.locked() && self.files.is_empty() {
                     if self.prefs.computer || self.prefs.share_text {
@@ -1336,7 +1436,7 @@ impl App {
                 if std::mem::take(&mut self.start_listening) {
                     if inputs.is_empty() {
                         self.show(json!({"op":"shortcut","action":"chat"}));
-                        self.warn("麦克风不可用，已打开文字输入");
+                        self.warn(&tr!("app.warn.mic_unavailable_text_open"));
                     } else {
                         self.listen(String::new())?;
                     }
@@ -1366,7 +1466,12 @@ impl App {
                 let emit = self.callback(Lane::View);
                 tokio::spawn(async move {
                     match host.catalog(&choice).await {
-                        Ok(data) => emit(data),
+                        Ok(mut data) => {
+                            let mut resolved = choice;
+                            preferences::apply_default_codex_model_to_catalog(&mut resolved, &data);
+                            data["choice"] = json!(resolved);
+                            emit(data);
+                        }
                         Err(err) => emit(json!({"op":"warning","message":err.to_string()})),
                     }
                 });
@@ -1379,7 +1484,8 @@ impl App {
                         && (!self.busy || self.computer_updates.is_some())
                         && !self.pending
                         && self.voice.is_none(),
-                    "请先限定临时画布并停止回放"
+                    "{}",
+                    tr!("app.err.fixture_scope_required")
                 );
                 self.armed_fixture = !self.armed_fixture;
                 self.show(json!({"op":"armed","value":self.armed_fixture}));
@@ -1387,7 +1493,8 @@ impl App {
             Command::Configure { prefs } => {
                 ensure!(
                     !self.busy && self.voice.is_none() && !self.pending,
-                    "请在本轮任务和语音结束后切换配置"
+                    "{}",
+                    tr!("app.err.limit_before_switch_config")
                 );
                 prefs.validate()?;
                 if self.consent.locked() {
@@ -1397,9 +1504,13 @@ impl App {
                             && !prefs.call_control
                             && !prefs.share_text
                             && prefs.choice == self.agent.choice,
-                        "仅限本机，不能启用远程服务"
+                        "{}",
+                        tr!("app.err.local_only_no_remote")
                     );
                 }
+                let language_changed = prefs.language != self.prefs.language;
+                let next_locale = i18n::detect(Some(&prefs.language));
+                let locale_changed = next_locale != i18n::locale();
                 if self.files.is_empty()
                     && !self.consent.locked()
                     && self.agent.host.desktop.is_none()
@@ -1416,7 +1527,16 @@ impl App {
                 {
                     self.agent.warm_in_background();
                 }
-                self.show(json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs}));
+                if language_changed || locale_changed {
+                    i18n::set_locale(next_locale);
+                    self.guide.set_title(&tr!("common.window.guide"));
+                    let _ = self.hud.load_html(&render_hud_html());
+                    let _ = self.overlay.load_html(&render_overlay_html());
+                } else {
+                    self.show(
+                        json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs}),
+                    );
+                }
             }
             Command::Undo => {
                 self.trigger_undo(1, None)?;
@@ -1424,7 +1544,8 @@ impl App {
             Command::QuickModel { agent, model } => {
                 ensure!(
                     !self.busy && !self.pending && !self.remote,
-                    "请在本轮任务或实时通话结束后切换模型"
+                    "{}",
+                    tr!("app.err.limit_before_switch_model")
                 );
                 self.consent.require_network()?;
                 let mut next_prefs = self.prefs.clone();
@@ -1444,12 +1565,7 @@ impl App {
                         tier: String::new(),
                     }
                 };
-                next_prefs.choice = next_choice;
-                if next_prefs.speech == preferences::Speech::Helium
-                    && !helium::selected(&next_prefs.choice)
-                {
-                    next_prefs.speech = preferences::Speech::Local;
-                }
+                normalize_quick_model_prefs(&mut next_prefs, next_choice);
                 next_prefs.validate()?;
                 if self.files.is_empty()
                     && !self.consent.locked()
@@ -1474,7 +1590,14 @@ impl App {
             }
             Command::Review { id, approve } => {
                 if self.pending && id == self.review_id {
-                    self.submit(if approve { "确认" } else { "取消" }, false)?;
+                    self.submit(
+                        &if approve {
+                            tr!("app.action.confirm")
+                        } else {
+                            tr!("app.action.cancel")
+                        },
+                        false,
+                    )?;
                 }
             }
             Command::Dismiss { id } => {
@@ -1498,24 +1621,32 @@ impl App {
             Command::Playback { index } => {
                 ensure!(
                     !self.busy && !self.pending && !self.consent.waiting(),
-                    "请先处理当前任务"
+                    "{}",
+                    tr!("app.err.finish_current_task")
                 );
                 self.start(Source::Playback(
                     self.files
                         .get(index)
-                        .context("仅允许试听已指定的录音")?
+                        .context(tr!("app.err.preview_only_assigned"))?
                         .clone(),
                 ))?;
             }
             Command::File { index } => {
                 timing::mark("playback_requested");
                 self.start(Source::File(
-                    self.files.get(index).context("音频文件不可用")?.clone(),
+                    self.files
+                        .get(index)
+                        .context(tr!("app.err.audio_file_unavailable"))?
+                        .clone(),
                 ))?;
             }
             Command::Call { device } => self.dial(device, None)?,
             Command::TestCall { index } => {
-                let f = self.files.get(index).context("缺少合成样本")?.clone();
+                let f = self
+                    .files
+                    .get(index)
+                    .context(tr!("app.err.no_synthetic_sample"))?
+                    .clone();
                 self.dial(String::new(), Some(f))?;
             }
             Command::RtcEvent { id, state, sdp } => {
@@ -1537,7 +1668,8 @@ impl App {
             Command::Ask { text } => {
                 ensure!(
                     !text.trim().is_empty() && text.len() <= 8192,
-                    "请先输入要交给 CueMesh 的任务"
+                    "{}",
+                    tr!("app.err.enter_cuemesh_task")
                 );
                 let pid = self.agent_target()?;
                 self.show(json!({"op":"user","text":text}));
@@ -1577,9 +1709,7 @@ impl App {
                 {
                     v.signal(Mode::Quiet)
                 }
-                if matches!(self.voice_kind, "mic" | "ptt") {
-                    self.show(json!({"op":"tts_barge_in"}));
-                }
+                self.show(json!({"op":"tts_barge_in"}));
                 if self.voice_kind == "sample" {
                     self.stop_voice(Mode::Hangup)
                 }
@@ -1611,7 +1741,21 @@ impl App {
                 }
                 return Ok(());
             }
-            Lane::Undo(id) if id != self.undo_epoch => return Ok(()),
+            Lane::Undo(id) if id != self.undo_epoch => {
+                if op == "undo_done"
+                    && let (Some(pid), Some(window), Some(entry_id), Some(applied)) = (
+                        value["target_pid"].as_u64(),
+                        value["target_window"].as_u64(),
+                        value["entry_id"].as_u64(),
+                        value["applied_steps"].as_u64(),
+                    )
+                    && applied > 0
+                {
+                    self.journal
+                        .consume_applied((pid as u32, window), entry_id, applied as usize);
+                }
+                return Ok(());
+            }
             Lane::Duplex(id) if !self.duplex.is_live(id) => return Ok(()),
             _ => (),
         }
@@ -1735,7 +1879,7 @@ impl App {
                                     "preview": diag::preview(text, 80),
                                 }),
                             );
-                            self.warn("疑似环境噪声或回声导致转写语种漂移，请靠近麦克风用中文或英文再说一次");
+                            self.warn(&tr!("app.warn.transcript_drift"));
                         }
                         use interruption::Request;
                         let cut = std::mem::take(&mut self.cut_early);
@@ -1754,7 +1898,7 @@ impl App {
                             Some(Request::Quiet) => return self.command(Command::Interrupt),
                             Some(Request::Hangup) => return self.command(Command::Hangup),
                             None if cut => {
-                                self.warn("已暂停，未听清新的要求。");
+                                self.warn(&tr!("app.warn.paused_unclear"));
                                 return Ok(());
                             }
                             None => (),
@@ -1762,14 +1906,15 @@ impl App {
                         let id = value["data"]["utteranceId"]
                             .as_str()
                             .filter(|s| !s.is_empty())
-                            .context("缺少语音编号")?;
+                            .context(tr!("app.err.missing_utterance_id"))?;
                         if self.live_utterance.as_deref() == Some(id) {
                             return Ok(());
                         }
                         if self.computer_active() && self.live_utterance.is_some() {
                             ensure!(
                                 self.live_goal.len() + text.len() <= 4096,
-                                "指令过长，暂停本轮任务"
+                                "{}",
+                                tr!("app.err.task_too_long")
                             );
                             self.live_goal.push('\n');
                             self.live_goal.push_str(text);
@@ -1786,7 +1931,7 @@ impl App {
                     Some("live.approval.requested") if self.computer_active() => {
                         timing::mark("voice_approval_required");
                         self.withdraw(true, true);
-                        self.warn("智能体请求额外权限，本地电脑操作已暂停。请在原会话核对。");
+                        self.warn(&tr!("app.warn.approval_required"));
                         return Ok(());
                     }
                     Some("live.interrupted" | "live.transcript.rejected") => {
@@ -1835,15 +1980,21 @@ impl App {
                             }
                             return extra.accept(&std::mem::take(&mut self.live_goal));
                         }
-                        ensure!(!self.pending && !self.busy, "已有操作在执行，此轮未排队");
+                        ensure!(
+                            !self.pending && !self.busy,
+                            "{}",
+                            tr!("app.err.active_operation_not_queued")
+                        );
                         if !self.files.is_empty() && !(self.armed_fixture && self.fixture_scoped())
                         {
-                            self.show(json!({"op":"status","message":"测试通话已收到智能体回复，未操作窗口"}));
+                            self.show(
+                                json!({"op":"status","message":tr!("app.status.test_call_reply")}),
+                            );
                             return Ok(());
                         }
                         let proposal = value["proposal"]
                             .as_str()
-                            .context("实时任务没有决定")?
+                            .context(tr!("app.err.live_call_no_decision"))?
                             .to_owned();
                         let input = if self.computer_active() {
                             decision::Goal::VisualCall {
@@ -1881,10 +2032,15 @@ impl App {
             }
             "result" => {
                 if value["pending"] == true && std::mem::take(&mut self.run_direct) {
-                    ensure!(self.bound && self.session.is_some(), "授权已释放，未执行");
+                    ensure!(
+                        self.bound && self.session.is_some(),
+                        "{}",
+                        tr!("app.err.permission_released")
+                    );
                     timing::mark("direct_admitted");
                     self.show(json!({"op":"direct","message":value["message"]}));
-                    return self.submit_window(Intent::Confirm, "已授权的可核验操作");
+                    return self
+                        .submit_window(Intent::Confirm, &tr!("app.window.authorized_action"));
                 }
                 self.run_direct = false;
                 self.executing = false;
@@ -1903,12 +2059,14 @@ impl App {
                 if value["pending"] != true
                     && value["unbound"] != true
                     && value["warning"] != true
+                    && value["mutated"] == true
                     && let Some(t) = self.target.clone()
                 {
-                    let summary = value["message"].as_str().unwrap_or("窗口操作").to_owned();
+                    let fallback = tr!("app.window.fallback_name");
+                    let summary = value["message"].as_str().unwrap_or(&fallback).to_owned();
                     self.journal.record(t, summary, 1);
                 }
-                value["can_undo"] = json!(self.journal.can_undo());
+                value["can_undo"] = json!(self.journal.can_undo_for(self.only));
                 if let Some(overlay) = value.get("overlay") {
                     let grid = overlay["grid"] == true;
                     let rect = serde_json::from_value(overlay["rect"].clone())?;
@@ -1954,7 +2112,9 @@ impl App {
                     self.show(
                         json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs}),
                     );
-                    self.show(json!({"op":"status","message":"当前网络连不通内置通话引擎，已自动切换 Desktop WebRTC 并重新拨号"}));
+                    self.show(
+                        json!({"op":"status","message":tr!("app.status.rtc_fallback_desktop")}),
+                    );
                     return self.dial(self.device.clone(), None);
                 }
             }
@@ -1986,7 +2146,7 @@ impl App {
                         self.show(json!({
                             "op": "status",
                             "transient": true,
-                            "message": "已识别为旁白，继续执行当前任务",
+                            "message": tr!("app.duplex.ignored_side_talk"),
                         }));
                     }
                     duplex::DuplexKind::Reply => {
@@ -2020,7 +2180,7 @@ impl App {
                             timing::mark("visual_goal_updated");
                             self.show(json!({
                                 "op": "computer_status",
-                                "message": format!("已合并补充要求：{}", diag::preview(&addition, 42)),
+                                "message": tr!("app.duplex.merged_addition", addition = diag::preview(&addition, 42)),
                             }));
                         } else if !addition.trim().is_empty() {
                             // The task it amended already finished; run it next.
@@ -2068,9 +2228,22 @@ impl App {
                 return Ok(());
             }
             "undo_done" => {
+                self.undo_cancel = None;
                 self.busy = false;
+                if let (Some(pid), Some(window), Some(entry_id), Some(applied)) = (
+                    value["target_pid"].as_u64(),
+                    value["target_window"].as_u64(),
+                    value["entry_id"].as_u64(),
+                    value["applied_steps"].as_u64(),
+                ) && applied > 0
+                {
+                    self.journal
+                        .consume_applied((pid as u32, window), entry_id, applied as usize);
+                }
                 let ok = value["ok"] == true;
-                let msg = value["message"].as_str().unwrap_or("已处理撤回").to_owned();
+                let cancelled = value["cancelled"] == true;
+                let fallback = tr!("app.rollback.default_done");
+                let msg = value["message"].as_str().unwrap_or(&fallback).to_owned();
                 let followup = value["followup"]
                     .as_str()
                     .map(str::trim)
@@ -2081,9 +2254,12 @@ impl App {
                     "message": msg,
                     "unbound": true,
                     "undone": ok,
-                    "can_undo": self.journal.can_undo(),
+                    "can_undo": self.journal.can_undo_for(self.only),
                 }));
-                if ok && let Some(next_goal) = followup {
+                if ok
+                    && !cancelled
+                    && let Some(next_goal) = followup
+                {
                     return self.submit(&next_goal, false);
                 }
                 return Ok(());
@@ -2228,7 +2404,7 @@ fn main() -> Result<()> {
         ensure!(args.len() >= 3, "--target PID WINDOW_ID");
         let pid = args[1].parse::<u32>()?;
         let hwnd = args[2].parse::<u64>()?;
-        ensure!(pid != 0 && hwnd != 0, "无效的应用绑定");
+        ensure!(pid != 0 && hwnd != 0, "{}", tr!("app.err.invalid_binding"));
         args.drain(0..3);
         Some((pid, hwnd))
     } else {
@@ -2245,7 +2421,8 @@ fn main() -> Result<()> {
                     | "--self-test"
                     | "--doctor"
             ),
-        "无效的启动参数"
+        "{}",
+        tr!("app.err.invalid_launch_args")
     );
     if args.first().is_some_and(|a| a == "--doctor") {
         let as_json = args.get(1).is_some_and(|flag| flag == "--json");
@@ -2262,7 +2439,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let desktop = if args.as_slice() == ["--desktop"] {
-        ensure!(only.is_none(), "不能同时使用桌面入口和命令行目标");
+        ensure!(
+            only.is_none(),
+            "{}",
+            tr!("app.err.desktop_and_target_conflict")
+        );
         Some(host::Desktop::read()?)
     } else {
         None
@@ -2326,8 +2507,9 @@ fn main() -> Result<()> {
             let _ = prior.send_event(EventMsg::Foreground(target));
         }
     });
-    if desktop.is_none() && files.is_empty() && only.is_none() {
-        let retired = platform::retire_previous_standalone("DCC Buddy · Voice");
+    let is_standalone = desktop.is_none() && files.is_empty() && only.is_none();
+    if is_standalone {
+        let retired = platform::retire_previous_standalone(VOICE_WINDOW_TITLE);
         if !retired.is_empty() {
             diag::record("app.retired_previous", json!({"pids": retired}));
         }
@@ -2336,7 +2518,7 @@ fn main() -> Result<()> {
     let shortcuts = hotkeys::Hotkeys::setup(move |id, pressed| {
         let _ = hot.send_event(EventMsg::Shortcut(id, pressed));
     });
-    let panel = WindowBuilder::new().with_title("DCC Buddy · Voice");
+    let panel = WindowBuilder::new().with_title(VOICE_WINDOW_TITLE);
     #[cfg(windows)]
     let panel = {
         let icon = Icon::from_resource(1, None).ok();
@@ -2353,6 +2535,10 @@ fn main() -> Result<()> {
         .with_resizable(false)
         .with_inner_size(LogicalSize::new(WIDTH, OPEN))
         .build(&event_loop)?;
+    #[cfg(windows)]
+    if is_standalone {
+        platform::mark_standalone(&panel);
+    }
     place_on_screen(&panel, true);
     let guide = WindowBuilder::new();
     #[cfg(windows)]
@@ -2370,21 +2556,7 @@ fn main() -> Result<()> {
     i18n::set_locale(i18n::detect(
         preferences::Preferences::stored_language().as_deref(),
     ));
-    let i18n_script = i18n_script();
-    let html = include_str!("../assets/hud.html")
-        .replace("__BUDDY__", include_str!("../assets/buddy.js"))
-        .replace("__STYLES__", include_str!("../assets/island.css"))
-        .replace("__SELECTOR__", include_str!("../assets/selector.js"))
-        .replace("__TOKENS__", TOKENS)
-        .replace(
-            "__CAT__",
-            &STANDARD.encode(include_bytes!("../assets/voice-cat.png")),
-        )
-        .replace(
-            "__ICON__",
-            &STANDARD.encode(include_bytes!("../assets/app-64.png")),
-        )
-        .replace("__I18N__", &i18n_script);
+    let html = render_hud_html();
     let mut web_context = WebContext::new(webview_data_dir());
     let hud = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_html(html)
@@ -2402,19 +2574,23 @@ fn main() -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     let hud = hud.build(&panel)?;
     #[cfg(target_os = "linux")]
-    let hud = hud.build_gtk(panel.default_vbox().context("缺少 GTK 窗口容器")?)?;
+    let hud = hud.build_gtk(
+        panel
+            .default_vbox()
+            .context(tr!("app.err.gtk_panel_container"))?,
+    )?;
     let overlay = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_html(
-            include_str!("../assets/overlay.html")
-                .replace("__TOKENS__", TOKENS)
-                .replace("__I18N__", &i18n_script),
-        )
+        .with_html(render_overlay_html())
         .with_transparent(true)
         .with_devtools(false);
     #[cfg(not(target_os = "linux"))]
     let overlay = overlay.build(&guide)?;
     #[cfg(target_os = "linux")]
-    let overlay = overlay.build_gtk(guide.default_vbox().context("缺少 GTK 指引容器")?)?;
+    let overlay = overlay.build_gtk(
+        guide
+            .default_vbox()
+            .context(tr!("app.err.gtk_guide_container"))?,
+    )?;
     platform::show_without_activation(&panel);
     let mut agent = live_call::Conversation::default();
     let start_listening = desktop.as_ref().is_some_and(|d| d.listen);
@@ -2477,6 +2653,7 @@ fn main() -> Result<()> {
         journal: rollback::ActionJournal::default(),
         partial_warmed_at: None,
         undo_epoch: 0,
+        undo_cancel: None,
         duplex: Default::default(),
         task_queue: Default::default(),
     };
@@ -2508,10 +2685,10 @@ fn main() -> Result<()> {
                 if changed && (app.busy || app.voice.is_some() || app.session.is_some()) {
                     app.stop_voice(Mode::Stop);
                     app.reset();
-                    app.warn("桌面会话或实例已切换。原操作已停止，请再点一次开启语音。");
+                    app.warn(&tr!("app.warn.reopened_switched"));
                     Ok(())
                 } else if app.busy || app.voice.is_some() || app.session.is_some() {
-                    app.warn("已唤出当前会话，正在进行的任务和目标保持不变");
+                    app.warn(&tr!("app.status.reopened_kept"));
                     Ok(())
                 } else {
                     if changed {
@@ -2528,7 +2705,7 @@ fn main() -> Result<()> {
                     app.show(json!({"op":"configured","choice":context.choice,"prefs":app.prefs}));
                     if context.listen && audio_io::disabled() {
                         app.show(json!({"op":"shortcut","action":"chat"}));
-                        app.warn("本次启动已禁用麦克风，已打开文字输入");
+                        app.warn(&tr!("app.warn.mic_disabled_text_open"));
                         Ok(())
                     } else if context.listen {
                         app.listen(String::new())
@@ -2577,4 +2754,57 @@ fn main() -> Result<()> {
             ControlFlow::Wait
         };
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_model_switches_codex_speech_to_local_and_clears_call_control() {
+        let mut prefs = preferences::Preferences {
+            speech: preferences::Speech::Codex,
+            direct: true,
+            computer: false,
+            call_control: true,
+            choice: host::Choice {
+                agent: "codex".into(),
+                model: "gpt-6.1-terra".into(),
+                effort: "low".into(),
+                tier: String::new(),
+            },
+            ..Default::default()
+        };
+        normalize_quick_model_prefs(&mut prefs, helium::choice());
+        assert_eq!(prefs.speech, preferences::Speech::Local);
+        assert!(!prefs.call_control);
+        assert!(!prefs.computer);
+        assert!(prefs.validate().is_ok());
+
+        // Preserve Computer Use toggle when switching to another non-Codex runtime.
+        let mut with_computer = preferences::Preferences {
+            speech: preferences::Speech::Codex,
+            direct: true,
+            computer: true,
+            call_control: false,
+            choice: host::Choice {
+                agent: "codex".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        normalize_quick_model_prefs(
+            &mut with_computer,
+            host::Choice {
+                agent: "claude".into(),
+                model: "opus".into(),
+                effort: String::new(),
+                tier: String::new(),
+            },
+        );
+        assert_eq!(with_computer.speech, preferences::Speech::Local);
+        assert!(!with_computer.call_control);
+        assert!(with_computer.computer);
+        assert!(with_computer.validate().is_ok());
+    }
 }

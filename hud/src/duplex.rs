@@ -75,22 +75,23 @@ fn default_undo_steps() -> usize {
     1
 }
 
-const DUPLEX_PROMPT: &str = r#"COMPUTER_USE_DUPLEX_ROUTER. You are DCC Buddy's full-duplex voice & desktop semantic scheduler. No tools, shell, code, or markdown commentary. Return ONLY one single-line JSON object:
-{"kind":"execute"|"amend"|"enqueue"|"switch_task"|"reply"|"ignore"|"undo"|"stop","app":"target application display name or empty for current foreground window","launch":false,"goal":"ASR-corrected complete actionable goal in user's language","reply":"short natural answer or clarification if kind is reply","undo_steps":1}
-
-Rules:
-1. ASR Homophone & App Correction: Speech transcripts often contain homophones or clipped English names (e.g. "打开本"/"打开 BLEND" -> "Blender", "玛雅" -> "Maya", "胡迪尼" -> "Houdini", "沙箱" -> "Windows Sandbox"). Cross-reference `open_windows` to infer the intended app and write the clean, corrected full instruction in `goal` while preserving ALL user numbers, literal text, and sub-steps.
-2. Implicit Browser / App Selection: If the user asks to visit a website, search GitHub/web, or check online info (e.g. "帮我访问 GitHub 看今天热点项目") and a browser (`Google Chrome` / `Microsoft Edge`) appears in `open_windows` (or needs opening), set `app` to that browser ("chrome" or "msedge") and `launch: true` only if no browser is open—NEVER leave a web task bound to an unrelated 3D DCC window like Blender!
-3. Side-Talk & Incomplete Fragment Filtering (`"kind":"ignore"`): If the transcript is an incomplete trailing conjunction/hesitation with no actionable intent (e.g. "所以我", "然后呢", "呃那个", "主要区别") OR ambient side-talk/backchannel clearly spoken to another person or acknowledging something ("好我知道了我知道了", "嗯对我们后面再统一规划"), return `"kind":"ignore"`.
-4. Mid-Execution Full-Duplex Routing (when `active_task` is non-null):
-   - `"ignore"`: bystander chatter or backchannel; do NOT disturb `active_task`.
-   - `"amend"`: refines or adds parameters to `active_task` inside the SAME application (e.g. "改成五个红色的", "半径调小一点"). Put the concise amendment in `goal`.
-   - `"enqueue"` (DEFAULT for any new request): a brand-new independent task, usually on a DIFFERENT application, that should run IN ADDITION to `active_task` (e.g. `active_task` is Maya, user says "打开浏览器搜索 DCC-MCP", "再帮我打开 Windows 沙箱", "顺便访问 GitHub 看今天热点项目"). The current task keeps running; put the new target app in `app`, `launch` bool, and full new goal in `goal`.
-   - `"switch_task"`: ONLY when the user explicitly abandons or replaces the current task ("别弄 Maya 了，改成…", "算了，不做这个，先去…", "停下来换成…"). Put the replacement app/goal as above.
-   - `"undo"`: asks to undo/revert previous operation(s); set `undo_steps` (1..5) and optional replacement task in `goal`.
-   - `"stop"`: asks to stop, pause, or cancel the current execution.
-   - `"reply"`: asks a pure conversational question; put a brief spoken answer in `reply`.
-5. Idle Routing (when `active_task` is null): use `"execute"` for actionable UI/app tasks (set `launch: true` ONLY when user asked to open/start an app or when opening a browser for an explicit web visit and none is open), `"reply"` for pure questions or genuinely ambiguous requests, `"undo"`, `"stop"`, or `"ignore"` for meaningless 1-3 word filler fragments."#;
+const DUPLEX_PROMPT: &str = concat!(
+    "COMPUTER_USE_DUPLEX_ROUTER. You are DCC Buddy's full-duplex voice & desktop semantic scheduler. No tools, shell, code, or markdown commentary. Return ONLY one single-line JSON object:\n",
+    "{\"kind\":\"execute\"|\"amend\"|\"enqueue\"|\"switch_task\"|\"reply\"|\"ignore\"|\"undo\"|\"stop\",\"app\":\"target application display name or empty for current foreground window\",\"launch\":false,\"goal\":\"ASR-corrected complete actionable goal in user's language\",\"reply\":\"short natural answer or clarification if kind is reply\",\"undo_steps\":1}\n\n",
+    "Rules:\n",
+    "1. ASR Homophone & App Correction: Speech transcripts often contain homophones or clipped English names (e.g. \"打开本\"/\"打开 BLEND\" -> \"Blender\", \"玛雅\" -> \"Maya\", \"胡迪尼\" -> \"Houdini\", \"沙箱\" -> \"Windows Sandbox\"). Cross-reference `open_windows` to infer the intended app and write the clean, corrected full instruction in `goal` while preserving ALL user numbers, literal text, and sub-steps.\n", // i18n-allow
+    "2. Implicit Browser / App Selection: If the user asks to visit a website, search GitHub/web, or check online info (e.g. \"帮我访问 GitHub 看今天热点项目\") and a browser (`Google Chrome` / `Microsoft Edge`) appears in `open_windows` (or needs opening), set `app` to that browser (\"chrome\" or \"msedge\") and `launch: true` only if no browser is open—NEVER leave a web task bound to an unrelated 3D DCC window like Blender!\n", // i18n-allow
+    "3. Side-Talk & Incomplete Fragment Filtering (`\"kind\":\"ignore\"`): If the transcript is an incomplete trailing conjunction/hesitation with no actionable intent (e.g. \"所以我\", \"然后呢\", \"呃那个\", \"主要区别\") OR ambient side-talk/backchannel clearly spoken to another person or acknowledging something (\"好我知道了我知道了\", \"嗯对我们后面再统一规划\"), return `\"kind\":\"ignore\"`.\n", // i18n-allow
+    "4. Mid-Execution Full-Duplex Routing (when `active_task` is non-null):\n",
+    "   - `\"ignore\"`: bystander chatter or backchannel; do NOT disturb `active_task`.\n",
+    "   - `\"amend\"`: refines or adds parameters to `active_task` inside the SAME application (e.g. \"改成五个红色的\", \"半径调小一点\"). Put the concise amendment in `goal`.\n", // i18n-allow
+    "   - `\"enqueue\"` (DEFAULT for any new request): a brand-new independent task, usually on a DIFFERENT application, that should run IN ADDITION to `active_task` (e.g. `active_task` is Maya, user says \"打开浏览器搜索 DCC-MCP\", \"再帮我打开 Windows 沙箱\", \"顺便访问 GitHub 看今天热点项目\"). The current task keeps running; put the new target app in `app`, `launch` bool, and full new goal in `goal`.\n", // i18n-allow
+    "   - `\"switch_task\"`: ONLY when the user explicitly abandons or replaces the current task (\"别弄 Maya 了，改成…\", \"算了，不做这个，先去…\", \"停下来换成…\"). Put the replacement app/goal as above.\n", // i18n-allow
+    "   - `\"undo\"`: asks to undo/revert previous operation(s); set `undo_steps` (1..5) and optional replacement task in `goal`.\n",
+    "   - `\"stop\"`: asks to stop, pause, or cancel the current execution.\n",
+    "   - `\"reply\"`: asks a pure conversational question; put a brief spoken answer in `reply`.\n",
+    "5. Idle Routing (when `active_task` is null): use `\"execute\"` for actionable UI/app tasks (set `launch: true` ONLY when user asked to open/start an app or when opening a browser for an explicit web visit and none is open), `\"reply\"` for pure questions or genuinely ambiguous requests, `\"undo\"`, `\"stop\"`, or `\"ignore\"` for meaningless 1-3 word filler fragments.",
+);
 
 pub fn summarize_windows(windows: &[Target]) -> Vec<WindowBrief> {
     windows
@@ -107,14 +108,18 @@ pub fn summarize_windows(windows: &[Target]) -> Vec<WindowBrief> {
 /// Strip optional `<think>...</think>` blocks and markdown code fences before JSON decode.
 pub fn parse_router_json(raw: &str) -> Result<TurnDecision> {
     let cleaned = crate::computer::compact::strip_think_and_fence(raw)?;
-    ensure!(cleaned.len() <= 16384, "调度结果过长");
+    ensure!(
+        cleaned.len() <= 16384,
+        "{}",
+        tr!("app.duplex.result_too_long")
+    );
     // Locate outermost `{ ... }` in case a model emitted a leading label.
     let json_slice = match (cleaned.find('{'), cleaned.rfind('}')) {
         (Some(start), Some(end)) if end >= start => &cleaned[start..=end],
         _ => cleaned.as_str(),
     };
     let mut parsed: TurnDecision =
-        serde_json::from_str(json_slice).context("调度模型未返回有效的语义路由 JSON")?;
+        serde_json::from_str(json_slice).context(tr!("app.duplex.invalid_json"))?;
     parsed.app = parsed.app.trim().to_owned();
     parsed.goal = parsed.goal.trim().to_owned();
     parsed.reply = parsed.reply.trim().to_owned();
@@ -128,10 +133,10 @@ pub fn parse_router_json(raw: &str) -> Result<TurnDecision> {
 pub fn is_pure_breath_filler(text: &str) -> bool {
     let trimmed = text
         .trim()
-        .trim_matches(['。', '，', ',', '.', '！', '!', '？', '?', '…', ' ']);
+        .trim_matches(['。', '，', ',', '.', '！', '!', '？', '?', '…', ' ']); // i18n-allow
     matches!(
         trimmed,
-        "" | "呃" | "嗯" | "啊" | "哦" | "额" | "唔" | "uh" | "um"
+        "" | "呃" | "嗯" | "啊" | "哦" | "额" | "唔" | "uh" | "um" // i18n-allow
     )
 }
 

@@ -1,5 +1,6 @@
 //! Only an explicit leading control phrase changes the course of a turn.
 //! A partial can withdraw permission. Only a final may propose a replacement.
+// i18n-allow-file: speech-recognition interruption lexicon
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request<'a> {
     Stop,

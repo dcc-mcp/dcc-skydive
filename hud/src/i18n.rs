@@ -128,7 +128,6 @@ pub fn t(key: &str) -> String {
 }
 
 /// Localized text with `{name}` placeholders substituted.
-#[allow(dead_code)] // Reached through `tr!` with arguments.
 pub fn tf(key: &str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
     let mut out = t(key);
     for (name, value) in args {

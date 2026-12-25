@@ -1,4 +1,5 @@
 //! Closed command language. Display labels and dictated strings are data, never code.
+// i18n-allow-file: speech-recognition command lexicon
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Intent {
     Stop,

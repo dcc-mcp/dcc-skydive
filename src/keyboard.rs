@@ -1,5 +1,6 @@
 //! Keyboard capability vocabulary shared by the CLI, model planner and speech UI.
 //! The pinned driver catalog describes syntax. It grants no native input.
+// i18n-allow-file: keyboard shortcut parsing lexicon
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 

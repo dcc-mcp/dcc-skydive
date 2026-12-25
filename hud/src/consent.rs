@@ -47,7 +47,7 @@ impl Gate {
         self.waiting.take().is_some()
     }
     pub fn require_network(&self) -> Result<()> {
-        ensure!(!self.local_only, "仅限本机，未连接智能规划或实时通话");
+        ensure!(!self.local_only, "{}", tr!("app.consent.local_only"));
         Ok(())
     }
     pub fn offer(
@@ -83,7 +83,8 @@ impl Gate {
         self.require_network()?;
         ensure!(
             self.waiting.as_ref().is_some_and(|d| d.id == id),
-            "此请求已失效"
+            "{}",
+            tr!("app.consent.stale")
         );
         let Some(d) = self.waiting.take() else {
             unreachable!()
@@ -93,7 +94,8 @@ impl Gate {
                 && d.window_epoch == window_epoch
                 && d.target == target
                 && &d.choice == choice,
-            "已过期或上下文已变化，未发送"
+            "{}",
+            tr!("app.consent.expired_or_changed")
         );
         Ok((
             d.text,

@@ -20,7 +20,7 @@ pub fn push(queue: &mut VecDeque<String>, goal: String) -> Option<usize> {
 
 fn normalize(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。！？、".contains(*c))
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。！？、".contains(*c)) // i18n-allow
         .flat_map(char::to_lowercase)
         .collect()
 }
