@@ -47,6 +47,14 @@ pub enum Error {
     InvalidResponse { path: String, detail: String },
 }
 
+impl Error {
+    /// HTTP 409 from CueMesh: the session still has an active or cancelling
+    /// run, or it is fenced for reconciliation.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Error::Request { detail, .. } if detail.starts_with("HTTP 409"))
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     base: reqwest::Url,

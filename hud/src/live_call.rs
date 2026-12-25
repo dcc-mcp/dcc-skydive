@@ -167,6 +167,11 @@ impl Conversation {
         });
     }
 
+    /// Forget a fenced router session so the next classification opens a new one.
+    pub async fn drop_router_session(&self) {
+        *self.router_session.lock().await = None;
+    }
+
     /// Dedicated lightweight session for full-duplex semantic turn routing so
     /// mid-execution speech classification never blocks behind an active VLM turn.
     pub async fn attach_router(&self, emit: &Emit) -> Result<(Client, String)> {

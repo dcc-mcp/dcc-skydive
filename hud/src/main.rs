@@ -231,7 +231,7 @@ struct App {
     journal: rollback::ActionJournal,
     partial_warmed_at: Option<Instant>,
     undo_epoch: u64,
-    duplex_epoch: u64,
+    duplex: duplex::Gate,
     task_queue: std::collections::VecDeque<String>,
 }
 
@@ -410,6 +410,9 @@ impl App {
             // An explicit stop/cancel cancels everything the user lined up.
             self.task_queue.clear();
             self.show(json!({"op":"task_queue","count":0}));
+        }
+        if !keep_input {
+            self.duplex.cancel_all();
         }
         if !keep_input {
             self.visual_goal = None;
@@ -722,8 +725,7 @@ impl App {
             }
             self.show(json!({"op":"user","text":text}));
             self.show(json!({"op":"status","transient":true,"message":"正在理解你的插话意图…"}));
-            self.duplex_epoch += 1;
-            let d_epoch = self.duplex_epoch;
+            let (d_epoch, mut rx) = self.duplex.begin();
             let emit = self.callback(Lane::Duplex(d_epoch));
             let agent = self.agent.clone();
             let utterance = text.to_owned();
@@ -733,7 +735,6 @@ impl App {
                 .map(|t| t.app_name.clone())
                 .unwrap_or_default();
             let active_goal = self.visual_goal.clone().unwrap_or_default();
-            let (_tx, mut rx) = tokio::sync::watch::channel(Mode::Listen);
             tokio::spawn(async move {
                 let windows = duplex::snapshot_windows_fast().await;
                 let active_brief = Some(duplex::ActiveTaskBrief {
@@ -1598,7 +1599,7 @@ impl App {
                 return Ok(());
             }
             Lane::Undo(id) if id != self.undo_epoch => return Ok(()),
-            Lane::Duplex(id) if id != self.duplex_epoch || !self.busy => return Ok(()),
+            Lane::Duplex(id) if !self.duplex.is_live(id) => return Ok(()),
             _ => (),
         }
         match op {
@@ -1915,11 +1916,21 @@ impl App {
                 self.remote = false;
             }
             "duplex_mid_turn" => {
+                if let Lane::Duplex(id) = lane {
+                    self.duplex.finish(id);
+                }
+                let raw = value["raw"].as_str().unwrap_or_default().to_owned();
                 if value["ok"] != true {
-                    let err_msg = value["error"]
-                        .as_str()
-                        .unwrap_or("插话语义判断超时，继续原任务");
-                    self.show(json!({"op":"warning","message":err_msg}));
+                    // Never lose what the user said: queue it and let the normal
+                    // planner decide once the current task is done.
+                    diag::record(
+                        "duplex.fallback_enqueue",
+                        json!({"error": diag::preview(value["error"].as_str().unwrap_or_default(), 140)}),
+                    );
+                    if !duplex::is_pure_breath_filler(&raw) {
+                        self.enqueue_task(raw);
+                        self.drain_task_queue();
+                    }
                     return Ok(());
                 }
                 let Ok(cls) =
@@ -1968,6 +1979,10 @@ impl App {
                                 "op": "computer_status",
                                 "message": format!("已合并补充要求：{}", diag::preview(&addition, 42)),
                             }));
+                        } else if !addition.trim().is_empty() {
+                            // The task it amended already finished; run it next.
+                            self.enqueue_task(addition);
+                            self.drain_task_queue();
                         }
                     }
                     duplex::DuplexKind::Enqueue | duplex::DuplexKind::Execute => {
@@ -1977,6 +1992,7 @@ impl App {
                             cls.goal
                         };
                         self.enqueue_task(new_goal);
+                        self.drain_task_queue();
                     }
                     duplex::DuplexKind::SwitchTask => {
                         let new_goal = if cls.goal.is_empty() {
@@ -2409,7 +2425,7 @@ fn main() -> Result<()> {
         journal: rollback::ActionJournal::default(),
         partial_warmed_at: None,
         undo_epoch: 0,
-        duplex_epoch: 0,
+        duplex: Default::default(),
         task_queue: Default::default(),
     };
     event_loop.run(move |event, _, flow| {

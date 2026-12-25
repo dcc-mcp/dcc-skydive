@@ -565,6 +565,50 @@ pub(crate) fn is_transient_poll_error(err: &dcc_skydive::cuemesh::Error) -> bool
     matches!(err, dcc_skydive::cuemesh::Error::Request { .. })
 }
 
+/// Longest wait for a session's previous run to settle before a new run is
+/// submitted. A cancelled run stays `cancel_requested` until the runtime
+/// acknowledges it, and CueMesh refuses new runs on that session with 409.
+const RUN_CONFLICT_BUDGET: Duration = Duration::from_secs(8);
+
+fn conflict_backoff(attempt: u32) -> Duration {
+    Duration::from_millis((200u64 << attempt.min(3)).min(1200))
+}
+
+/// Submit a run, waiting out a still-active or cancelling previous run on the
+/// same session instead of surfacing HTTP 409 to the user.
+async fn submit_run(
+    client: &dcc_skydive::cuemesh::Client,
+    session: &str,
+    prompt: &str,
+    context: Option<Value>,
+    options: Value,
+    mode: &mut watch::Receiver<Mode>,
+) -> Result<std::result::Result<Value, dcc_skydive::cuemesh::Error>> {
+    let started = Instant::now();
+    let mut attempt = 0u32;
+    loop {
+        let result = client
+            .scoped_run(session, prompt, context.clone(), options.clone())
+            .await;
+        match result {
+            Err(err) if err.is_conflict() && started.elapsed() < RUN_CONFLICT_BUDGET => {
+                if attempt == 0 {
+                    crate::timing::mark("run_conflict_wait");
+                    crate::diag::record("run.conflict_wait", json!({"session": session}));
+                }
+                let wait = conflict_backoff(attempt);
+                attempt += 1;
+                tokio::select! {
+                    biased;
+                    _ = mode.changed() => bail!("已停止"),
+                    _ = sleep(wait) => {}
+                }
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
 #[derive(Default)]
 struct SseBuffer {
     pending: String,
@@ -630,21 +674,56 @@ pub(crate) async fn ask_router(
     if opts["effort"].is_null() && agent.choice.agent == "codex" {
         opts["effort"] = json!("low");
     }
-    let run = client
-        .scoped_run(&session, prompt, Some(voice_text_context()), opts)
-        .await
-        .map_err(|err| {
-            let short = crate::diag::preview(&format!("{err:#}"), 130);
-            anyhow::anyhow!(
-                "运行器「{}」未接收本轮调度（{short}），可在底部一键切换 Claude / Codex",
-                agent.choice.agent
+    let run = match submit_run(
+        &client,
+        &session,
+        prompt,
+        Some(voice_text_context()),
+        opts.clone(),
+        mode,
+    )
+    .await?
+    {
+        Err(err) if err.is_conflict() => {
+            // The router session is still fenced; classify on a fresh one.
+            agent.drop_router_session().await;
+            let (client2, session2) = agent.attach_router(emit).await?;
+            let run = submit_run(
+                &client2,
+                &session2,
+                prompt,
+                Some(voice_text_context()),
+                opts,
+                mode,
             )
-        })?;
+            .await?;
+            return finish_router_run(&client2, &session2, run, agent, mode, emit).await;
+        }
+        other => other,
+    };
+    finish_router_run(&client, &session, run, agent, mode, emit).await
+}
+
+async fn finish_router_run(
+    client: &dcc_skydive::cuemesh::Client,
+    session: &str,
+    run: std::result::Result<Value, dcc_skydive::cuemesh::Error>,
+    agent: &Conversation,
+    mode: &mut watch::Receiver<Mode>,
+    emit: &Emit,
+) -> Result<String> {
+    let run = run.map_err(|err| {
+        let short = crate::diag::preview(&format!("{err:#}"), 130);
+        anyhow::anyhow!(
+            "运行器「{}」未接收本轮调度（{short}），可在底部一键切换 Claude / Codex",
+            agent.choice.agent
+        )
+    })?;
     let id = dcc_skydive::cuemesh::checked_id(run["id"].as_str().context("未收到调度任务回执")?)?;
     ensure!(run["session_id"] == session, "调度会话不匹配");
     await_run_output(
-        &client,
-        &session,
+        client,
+        session,
         id,
         &agent.choice.agent,
         Duration::from_secs(18),
@@ -695,15 +774,22 @@ where
         Some(voice_text_context())
     };
     ensure!(!mode.has_changed().unwrap_or(true), "已停止");
-    let run = client
-        .scoped_run(&session, prompt, context, agent.choice.run_options())
-        .await
+    let options = agent.choice.run_options();
+    let run = submit_run(&client, &session, prompt, context, options, mode)
+        .await?
         .map_err(|err| {
             let short = crate::diag::preview(&format!("{err:#}"), 130);
-            anyhow::anyhow!(
-                "运行器「{}」未接收此轮计划（{short}），可在底部一键切换其他模型或运行器",
-                agent.choice.agent
-            )
+            if err.is_conflict() {
+                anyhow::anyhow!(
+                    "上一步仍在运行器「{}」中收尾，等待超时（{short}），请稍后再试",
+                    agent.choice.agent
+                )
+            } else {
+                anyhow::anyhow!(
+                    "运行器「{}」未接收此轮计划（{short}），可在底部一键切换其他模型或运行器",
+                    agent.choice.agent
+                )
+            }
         })?;
     let id = dcc_skydive::cuemesh::checked_id(run["id"].as_str().context("未收到计划任务回执")?)?;
     crate::timing::mark("run_accepted");

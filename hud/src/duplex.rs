@@ -181,9 +181,62 @@ pub async fn snapshot_windows_fast() -> Vec<Target> {
     .unwrap_or_default()
 }
 
+/// Owns the stop signal of every in-flight mid-turn classification.
+///
+/// The sender must outlive the request that started it: a dropped sender makes
+/// `Receiver::changed()` resolve immediately, which the router treats as a
+/// stop and aborts before asking the model.
+#[derive(Default)]
+pub struct Gate {
+    next: u64,
+    live: std::collections::HashMap<u64, watch::Sender<Mode>>,
+}
+
+impl Gate {
+    /// Start a classification; several may run at once when the user speaks
+    /// repeatedly, and none cancels another.
+    pub fn begin(&mut self) -> (u64, watch::Receiver<Mode>) {
+        self.next += 1;
+        let (tx, rx) = watch::channel(Mode::Listen);
+        self.live.insert(self.next, tx);
+        (self.next, rx)
+    }
+    pub fn is_live(&self, id: u64) -> bool {
+        self.live.contains_key(&id)
+    }
+    /// Mark a classification as delivered. Returns whether it was still live.
+    pub fn finish(&mut self, id: u64) -> bool {
+        self.live.remove(&id).is_some()
+    }
+    /// Explicit stop: abort every pending classification and drop its result.
+    pub fn cancel_all(&mut self) {
+        for (_, tx) in self.live.drain() {
+            let _ = tx.send(Mode::Stop);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_keeps_the_stop_signal_alive_until_finished_or_cancelled() {
+        let mut gate = Gate::default();
+        let (a, rx_a) = gate.begin();
+        let (b, mut rx_b) = gate.begin();
+        // The caller has returned; the receiver must not look stopped.
+        assert_eq!(rx_a.has_changed().ok(), Some(false));
+        assert!(gate.is_live(a) && gate.is_live(b));
+        assert!(gate.finish(a));
+        assert!(!gate.finish(a));
+        assert!(gate.is_live(b));
+        gate.cancel_all();
+        assert!(!gate.is_live(b));
+        // Cancelling delivers Stop and releases the sender, so any waiter on
+        // `changed()` wakes and aborts.
+        assert_eq!(*rx_b.borrow_and_update(), Mode::Stop);
+    }
 
     #[test]
     fn parses_router_decisions_and_strips_think_blocks() {
