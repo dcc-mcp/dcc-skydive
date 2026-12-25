@@ -800,7 +800,14 @@ where
     let (client, session, _) = tokio::select! {
         biased;
         _=mode.changed()=>bail!("{}", tr!("planner.error.stopped_before_plan")),
-        result=agent.attach(None,emit)=>match result {
+        result = async {
+            if image.is_some() {
+                let (c, id) = agent.attach_visual(emit).await?;
+                Ok((c, id, None))
+            } else {
+                agent.attach(None, emit).await
+            }
+        } => match result {
             Ok(v) => v,
             Err(err) => {
                 let detail = format!("{err:#}");

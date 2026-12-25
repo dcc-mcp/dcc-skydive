@@ -289,6 +289,7 @@ struct App {
     undo_cancel: Option<tokio::sync::watch::Sender<bool>>,
     duplex: duplex::Gate,
     task_queue: std::collections::VecDeque<String>,
+    last_computer_activity: Option<Instant>,
 }
 
 impl App {
@@ -481,6 +482,10 @@ impl App {
             platform::yield_pointer(&self.panel, false);
             self.yielded = false;
         }
+        if !self.hidden_for_input {
+            platform::ensure_topmost(&self.panel);
+        }
+        self.last_computer_activity = Some(Instant::now());
         self.guide_yielded = false;
         self.computer_updates = None;
         self.live_goal.clear();
@@ -756,7 +761,30 @@ impl App {
             }
             Some(Request::Replace(next)) => {
                 self.revoke_for_replacement(cut);
+                if !self.task_queue.is_empty() {
+                    self.task_queue.clear();
+                    self.show(json!({"op":"task_queue","count":0}));
+                }
                 timing::mark("replacement_received");
+                if self.prefs.direct
+                    && (self.prefs.computer || self.prefs.share_text)
+                    && !file
+                    && !self.consent.locked()
+                {
+                    let routing = decision::Routing {
+                        known: None,
+                        only: self.only,
+                        allow_model: true,
+                        from_file: false,
+                        replacement: false,
+                    };
+                    self.plan_with_permission(
+                        decision::Goal::Text(next.to_owned()),
+                        routing,
+                        self.prefs.computer,
+                    );
+                    return Ok(());
+                }
                 if self.prefs.computer || self.visual_goal.is_some() {
                     return self.offer_replacement(next, file);
                 }
@@ -1093,6 +1121,7 @@ impl App {
         self.guide_yielded = false;
         self.computer_updates = None;
         self.executing = false;
+        self.last_computer_activity = Some(Instant::now());
         match result {
             Ok(decision::Decision::Computer(outcome)) => {
                 diag::record(
@@ -1726,6 +1755,18 @@ impl App {
             Lane::Plan(id) if id != self.plan_epoch => {
                 if op == "backend" {
                     self.show(value)
+                } else if op == "computer_yield"
+                    && value["active"] == false
+                    && (self.yielded || self.computer_updates.is_none())
+                {
+                    if self.yielded {
+                        platform::yield_pointer(&self.panel, false);
+                        self.yielded = false;
+                    }
+                    self.guide_yielded = false;
+                    if !self.hidden_for_input {
+                        platform::ensure_topmost(&self.panel);
+                    }
                 }
                 return Ok(());
             }
@@ -1760,6 +1801,16 @@ impl App {
             _ => (),
         }
         match op {
+            "enqueue_tasks" => {
+                if let Some(items) = value["tasks"].as_array() {
+                    for item in items {
+                        if let Some(goal) = item.as_str() {
+                            self.enqueue_task(goal.to_owned());
+                        }
+                    }
+                }
+                return Ok(());
+            }
             "computer_hud" => {
                 if let Ok(rect) = serde_json::from_value::<[i32; 4]>(value["rect"].clone()) {
                     self.hud_rect = Some(rect);
@@ -1779,6 +1830,7 @@ impl App {
             }
             "computer_yield" => {
                 let active = value["active"] == true;
+                self.last_computer_activity = Some(Instant::now());
                 if let Some(updates) = &self.computer_updates {
                     if let Ok(rect) = serde_json::from_value::<[i32; 4]>(value["rect"].clone())
                         && let Some(live_area) = panel_position::Rect::from_rect(rect)
@@ -1833,6 +1885,7 @@ impl App {
             }
             "computer_dispatch" => {
                 self.executing = true;
+                self.last_computer_activity = Some(Instant::now());
                 return Ok(());
             }
             "computer_bound" => {
@@ -1885,6 +1938,11 @@ impl App {
                         let cut = std::mem::take(&mut self.cut_early);
                         match interruption::parse(text) {
                             Some(action @ (Request::Stop | Request::Pause)) => {
+                                if !self.task_queue.is_empty() {
+                                    self.task_queue.clear();
+                                    self.show(json!({"op":"task_queue","count":0}));
+                                }
+                                self.duplex.cancel_all();
                                 if !cut {
                                     self.withdraw(true, action == Request::Pause);
                                 }
@@ -1892,7 +1950,31 @@ impl App {
                             }
                             Some(Request::Replace(next)) => {
                                 self.revoke_for_replacement(cut);
+                                if !self.task_queue.is_empty() {
+                                    self.task_queue.clear();
+                                    self.show(json!({"op":"task_queue","count":0}));
+                                }
+                                self.duplex.cancel_all();
                                 timing::mark("replacement_received");
+                                if self.prefs.direct
+                                    && (self.prefs.computer || self.prefs.share_text)
+                                    && self.files.is_empty()
+                                    && !self.consent.locked()
+                                {
+                                    let routing = decision::Routing {
+                                        known: None,
+                                        only: self.only,
+                                        allow_model: true,
+                                        from_file: false,
+                                        replacement: false,
+                                    };
+                                    self.plan_with_permission(
+                                        decision::Goal::Text(next.to_owned()),
+                                        routing,
+                                        self.prefs.computer,
+                                    );
+                                    return Ok(());
+                                }
                                 return self.offer_replacement(next, !self.files.is_empty());
                             }
                             Some(Request::Quiet) => return self.command(Command::Interrupt),
@@ -1962,17 +2044,57 @@ impl App {
                             && self.files.is_empty()
                         {
                             let proposal = value["proposal"].as_str().unwrap_or_default();
-                            if !computer::accepts_update(proposal) {
+                            let active_app = self.target.as_ref().map(|t| t.app_name.as_str());
+                            if !computer::accepts_update(proposal, active_app) {
                                 // Not an amendment of the running task: keep it
                                 // running and answer or queue what was said.
                                 extra.release();
                                 self.live_goal.clear();
-                                match computer::interjection(proposal) {
+                                match computer::interjection(proposal, active_app) {
                                     computer::Interjection::Reply(text) => {
                                         self.show(json!({"op":"assistant","message":text}));
                                     }
-                                    computer::Interjection::Task(goal) => {
-                                        self.enqueue_task(goal);
+                                    computer::Interjection::Tasks(list) => {
+                                        for goal in list {
+                                            self.enqueue_task(goal);
+                                        }
+                                    }
+                                    computer::Interjection::NeedsSplit(goal) => {
+                                        let (d_epoch, mut rx) = self.duplex.begin();
+                                        let emit = self.callback(Lane::Duplex(d_epoch));
+                                        let agent = self.agent.clone();
+                                        let active_app_owned = active_app.unwrap_or_default().to_owned();
+                                        let active_goal = self.visual_goal.clone().unwrap_or_default();
+                                        tokio::spawn(async move {
+                                            let windows = duplex::snapshot_windows_fast().await;
+                                            let active_brief = Some(duplex::ActiveTaskBrief {
+                                                app: active_app_owned,
+                                                goal: active_goal,
+                                            });
+                                            match duplex::classify_turn(
+                                                &agent,
+                                                &goal,
+                                                &windows,
+                                                active_brief,
+                                                &mut rx,
+                                                &emit,
+                                            )
+                                            .await
+                                            {
+                                                Ok(decision) => emit(json!({
+                                                    "op": "duplex_mid_turn",
+                                                    "ok": true,
+                                                    "decision": decision,
+                                                    "raw": goal,
+                                                })),
+                                                Err(err) => emit(json!({
+                                                    "op": "duplex_mid_turn",
+                                                    "ok": false,
+                                                    "error": format!("{err:#}"),
+                                                    "raw": goal,
+                                                })),
+                                            }
+                                        });
                                     }
                                     computer::Interjection::Ignore => {}
                                 }
@@ -2189,12 +2311,18 @@ impl App {
                         }
                     }
                     duplex::DuplexKind::Enqueue | duplex::DuplexKind::Execute => {
-                        let new_goal = if cls.goal.is_empty() {
-                            value["raw"].as_str().unwrap_or_default().to_owned()
+                        if !cls.tasks.is_empty() {
+                            for item in cls.tasks {
+                                self.enqueue_task(item);
+                            }
                         } else {
-                            cls.goal
-                        };
-                        self.enqueue_task(new_goal);
+                            let new_goal = if cls.goal.is_empty() {
+                                value["raw"].as_str().unwrap_or_default().to_owned()
+                            } else {
+                                cls.goal
+                            };
+                            self.enqueue_task(new_goal);
+                        }
                         self.drain_task_queue();
                     }
                     duplex::DuplexKind::SwitchTask => {
@@ -2656,6 +2784,7 @@ fn main() -> Result<()> {
         undo_cancel: None,
         duplex: Default::default(),
         task_queue: Default::default(),
+        last_computer_activity: None,
     };
     event_loop.run(move |event, _, flow| {
         let result = match event {
@@ -2724,9 +2853,38 @@ fn main() -> Result<()> {
                 app.hotkey(id, pressed)
             }
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
-            } => app.command(Command::Close),
+            } => {
+                if window_id != app.panel.id() {
+                    Ok(())
+                } else if platform::consume_retire_flag(&app.panel) {
+                    app.command(Command::Close)
+                } else if platform::alt_f4_down()
+                    || app.busy
+                    || app.executing
+                    || app.computer_updates.is_some()
+                    || app
+                        .last_computer_activity
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+                {
+                    diag::record(
+                        "window.close_blocked",
+                        json!({
+                            "alt_f4": platform::alt_f4_down(),
+                            "busy": app.busy,
+                            "executing": app.executing,
+                        }),
+                    );
+                    if !app.yielded && !app.hidden_for_input {
+                        platform::ensure_topmost(&app.panel);
+                    }
+                    Ok(())
+                } else {
+                    app.command(Command::Close)
+                }
+            }
             _ => Ok(()),
         };
         if let Err(err) = result {

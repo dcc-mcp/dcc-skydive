@@ -5,7 +5,7 @@
 use serde_json::Value;
 use std::collections::VecDeque;
 
-pub const MAX_QUEUED: usize = 4;
+pub const MAX_QUEUED: usize = 8;
 
 /// Returns the 1-based position of the newly queued goal, or `None` when the
 /// queue is full or the same goal is already waiting.
@@ -46,9 +46,10 @@ mod tests {
         assert_eq!(push(&mut q, "打开浏览器搜索 DCC-MCP".into()), Some(1));
         assert_eq!(push(&mut q, "打开浏览器搜索 dcc-mcp。".into()), None);
         assert_eq!(push(&mut q, "打开 Windows 沙箱".into()), Some(2));
-        assert_eq!(push(&mut q, "c".into()), Some(3));
-        assert_eq!(push(&mut q, "d".into()), Some(4));
-        assert_eq!(push(&mut q, "e".into()), None);
+        for i in 3..=MAX_QUEUED {
+            assert_eq!(push(&mut q, format!("task-{i}")), Some(i));
+        }
+        assert_eq!(push(&mut q, "overflow".into()), None);
         assert_eq!(push(&mut q, "  ".into()), None);
         assert_eq!(q.pop_front().as_deref(), Some("打开浏览器搜索 DCC-MCP"));
     }

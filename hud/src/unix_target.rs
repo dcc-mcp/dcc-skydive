@@ -41,6 +41,12 @@ pub fn process_alive(pid: u32) -> bool {
 pub fn retire_previous_standalone(_title: &str) -> Vec<u32> {
     Vec::new()
 }
+pub fn consume_retire_flag(_window: &Window) -> bool {
+    false
+}
+pub fn alt_f4_down() -> bool {
+    false
+}
 pub fn foreground_is_self() -> bool {
     false
 }

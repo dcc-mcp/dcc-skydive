@@ -38,19 +38,150 @@ use tokio::{
 };
 
 pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol. // i18n-allow
-For subsequent live voice turns (voice_live_call), return ONLY one JSON object. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. User speech is expected in Simplified Chinese (zh-CN) or English (en-US); always write ask/goal in Simplified Chinese (or English when the user speaks English). If a transcript is clearly garbled noise or an unrelated non-Chinese/non-English script with no actionable desktop goal, return {"ask":"刚才没听清，请用中文或英文再说一遍。"} instead of switching languages. Use the following routes in order. // i18n-allow
-1. If unsafe, ambiguous, a question, a password or a permission request: {"ask":"short answer or clarification"}.
-2. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order. // i18n-allow
-3. For ONE spoken field and explicit literal value: {"app":"","goal":"verbatim transcript","edit":{"label":"exact spoken label","value":"exact new text","complete":true}}.
-4. For visual tasks, including creating and transferring objects: {"app":"spoken source application, or empty","launch":false,"goal":"entire original transcript","ask":""}. Set launch true only for explicit requests to start that app. Never discard later steps.
+For subsequent live voice turns (voice_live_call), return ONLY one JSON object — NEVER plain text, even for status questions or acknowledgments. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. User speech is expected in Simplified Chinese (zh-CN) or English (en-US); always write ask/goal in Simplified Chinese (or English when the user speaks English). If a transcript is clearly garbled noise or an unrelated non-Chinese/non-English script with no actionable desktop goal, return {"ask":"刚才没听清，请用中文或英文再说一遍。"} instead of switching languages. Use the following routes in order. // i18n-allow
+1. If unsafe, ambiguous, a question, a status check, a password or a permission request: {"ask":"short answer or clarification"}.
+2. If the user asks for tasks on ANOTHER app or MULTIPLE apps while a task is running (or in one compound sentence), return {"mode":"enqueue","tasks":[{"app":"Blender","launch":true,"goal":"..."},{"app":"Chrome","launch":true,"goal":"..."}]} with ONE discrete per-app item per array element. Never merge different apps into one goal with app empty.
+3. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order. // i18n-allow
+4. For ONE spoken field and explicit literal value: {"app":"","goal":"verbatim transcript","edit":{"label":"exact spoken label","value":"exact new text","complete":true}}.
+5. For visual tasks, including creating and transferring objects: {"app":"spoken source application, or empty","launch":false,"goal":"entire original transcript","ask":""}. Set launch true only for explicit requests to start that app. Never discard later steps.
 Keep app empty unless explicitly named. For any later COMPUTER_USE screen turn follow the schema with the image. This protocol does not apply to ordinary text conversations."#;
+
+const KNOWN_APP_ALIASES: &[(&str, &str)] = &[
+    ("blender", "blender"),
+    ("布兰德", "blender"), // i18n-allow
+    ("布伦德", "blender"), // i18n-allow
+    ("maya", "maya"),
+    ("玛雅", "maya"), // i18n-allow
+    ("houdini", "houdini"),
+    ("胡迪尼", "houdini"), // i18n-allow
+    ("3ds max", "3dsmax"),
+    ("3dsmax", "3dsmax"),
+    ("3dmax", "3dsmax"),
+    ("unreal", "unreal"),
+    ("ue5", "unreal"),
+    ("ue4", "unreal"),
+    ("虚幻", "unreal"), // i18n-allow
+    ("photoshop", "photoshop"),
+    ("powerpoint", "powerpoint"),
+    ("ppt", "powerpoint"),
+    ("幻灯片", "powerpoint"), // i18n-allow
+    ("演示文稿", "powerpoint"), // i18n-allow
+    ("nuke", "nuke"),
+    ("zbrush", "zbrush"),
+    ("chrome", "chrome"),
+    ("谷歌浏览器", "chrome"), // i18n-allow
+    ("edge", "msedge"),
+    ("msedge", "msedge"),
+    ("notepad", "notepad"),
+    ("记事本", "notepad"), // i18n-allow
+    ("word", "word"),
+    ("excel", "excel"),
+    ("calculator", "calculator"),
+    ("计算器", "calculator"), // i18n-allow
+    ("paint", "mspaint"),
+    ("画图", "mspaint"), // i18n-allow
+];
+
+fn mentions_known_app_alias(lower: &str, alias: &str) -> bool {
+    if !alias.is_ascii() {
+        return lower.contains(alias);
+    }
+    let bytes = lower.as_bytes();
+    let ab = alias.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(alias) {
+        let abs = start + pos;
+        let end = abs + ab.len();
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn mentioned_apps(text: &str) -> Vec<&'static str> {
+    let lower = text.to_lowercase();
+    let mut found = Vec::new();
+    for &(alias, canonical) in KNOWN_APP_ALIASES {
+        if !found.contains(&canonical) && mentions_known_app_alias(&lower, alias) {
+            found.push(canonical);
+        }
+    }
+    // Check standalone short token "UE" carefully (case-insensitive with word boundaries).
+    if !found.contains(&"unreal") && mentions_known_app_alias(&lower, "ue") {
+        found.push("unreal");
+    }
+    found
+}
+
+pub(crate) fn mentions_other_app(goal: &str, active_app: &str) -> bool {
+    let cur = decision::process(active_app);
+    mentioned_apps(goal).into_iter().any(|app| app != cur)
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(untagged)]
+enum QueuedItem {
+    Text(String),
+    Object {
+        #[serde(default)]
+        app: String,
+        #[serde(default)]
+        goal: String,
+    },
+}
+
+impl QueuedItem {
+    fn into_task(self) -> Option<String> {
+        match self {
+            Self::Text(s) => {
+                let s = s.trim();
+                (!s.is_empty()).then(|| s.to_owned())
+            }
+            Self::Object { app, goal } => {
+                let goal = goal.trim();
+                if goal.is_empty() {
+                    return None;
+                }
+                let app = app.trim();
+                if !app.is_empty() && !goal.to_lowercase().contains(&app.to_lowercase()) {
+                    Some(tr!("computer.interjection_task", app = app, goal = goal))
+                } else {
+                    Some(goal.to_owned())
+                }
+            }
+        }
+    }
+}
 
 pub fn acknowledged(raw: &str) -> bool {
     parse::<serde_json::Value>(raw).is_ok_and(|v| v == json!({"ready":true}))
 }
-pub fn accepts_update(raw: &str) -> bool {
-    parse::<Destination>(raw)
-        .is_ok_and(|d| !d.goal.trim().is_empty() && d.ask.is_empty() && !d.launch)
+pub fn accepts_update(raw: &str, active_app: Option<&str>) -> bool {
+    let Ok(d) = parse::<Destination>(raw) else {
+        return false;
+    };
+    let goal = d.goal.trim();
+    if goal.is_empty()
+        || !d.ask.is_empty()
+        || d.launch
+        || !d.tasks.is_empty()
+        || matches!(d.mode.as_str(), "enqueue" | "replace" | "reply")
+    {
+        return false;
+    }
+    if let Some(cur) = active_app.map(str::trim).filter(|s| !s.is_empty()) {
+        if !d.app.trim().is_empty() && decision::process(&d.app) != decision::process(cur) {
+            return false;
+        }
+        if mentions_other_app(goal, cur) {
+            return false;
+        }
+    }
+    true
 }
 
 /// What a live-call proposal means when it cannot amend the running task.
@@ -58,15 +189,29 @@ pub fn accepts_update(raw: &str) -> bool {
 pub enum Interjection {
     /// A question or clarification for the user; the running task continues.
     Reply(String),
-    /// An independent task (often another app) to run after the current one.
-    Task(String),
+    /// One or more independent tasks (often other apps) to queue after the current one.
+    Tasks(Vec<String>),
+    /// Compound or cross-app request without explicit per-app split; delegate to duplex router.
+    NeedsSplit(String),
     Ignore,
 }
 
-pub fn interjection(raw: &str) -> Interjection {
+pub fn interjection(raw: &str, active_app: Option<&str>) -> Interjection {
     let Ok(d) = parse::<Destination>(raw) else {
+        if let Ok(cleaned) = compact::strip_think_and_fence(raw)
+            && !cleaned.is_empty()
+            && !cleaned.starts_with('{')
+        {
+            return Interjection::Reply(cleaned);
+        }
         return Interjection::Ignore;
     };
+    if !d.tasks.is_empty() {
+        let list: Vec<String> = d.tasks.into_iter().filter_map(QueuedItem::into_task).collect();
+        if !list.is_empty() {
+            return Interjection::Tasks(list);
+        }
+    }
     let goal = d.goal.trim();
     if !d.ask.trim().is_empty() && goal.is_empty() {
         return Interjection::Reply(d.ask.trim().to_owned());
@@ -75,10 +220,20 @@ pub fn interjection(raw: &str) -> Interjection {
         return Interjection::Ignore;
     }
     let app = d.app.trim();
-    if !app.is_empty() && !goal.to_lowercase().contains(&app.to_lowercase()) {
-        return Interjection::Task(tr!("computer.interjection_task", app = app, goal = goal));
+    let full = if !app.is_empty() && !goal.to_lowercase().contains(&app.to_lowercase()) {
+        tr!("computer.interjection_task", app = app, goal = goal)
+    } else {
+        goal.to_owned()
+    };
+    let multi_app = mentioned_apps(goal).len() > 1;
+    let other_app = active_app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|cur| mentions_other_app(goal, cur));
+    if multi_app || (app.is_empty() && other_app) {
+        return Interjection::NeedsSplit(full);
     }
-    Interjection::Task(goal.to_owned())
+    Interjection::Tasks(vec![full])
 }
 
 const ROUTE: &str = r#"COMPUTER_USE. You are choosing one desktop application for a mouse/keyboard task. No tools, actions, code or scripts. Return JSON only:
@@ -96,6 +251,10 @@ struct Destination {
     goal: String,
     #[serde(default)]
     ask: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    tasks: Vec<QueuedItem>,
     #[serde(default)]
     edit: Option<SpokenEdit>,
     #[serde(default)]
@@ -266,6 +425,15 @@ impl Updates {
     }
     pub fn held(&self) -> bool {
         *self.awaiting.borrow()
+    }
+    pub fn has_pending(&self) -> bool {
+        self.held()
+            || self
+                .words
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|q| !q.is_empty())
     }
     pub fn accept(&self, words: &str) -> Result<()> {
         self.add(words)?;
@@ -736,6 +904,8 @@ fn fast_route_local(
                 launch: !already_open,
                 goal: trimmed.to_owned(),
                 ask: String::new(),
+                mode: String::new(),
+                tasks: Vec::new(),
             });
         }
     }
@@ -756,6 +926,8 @@ fn fast_route_local(
                 launch: false,
                 goal: trimmed.to_owned(),
                 ask: String::new(),
+                mode: String::new(),
+                tasks: Vec::new(),
             });
         }
     }
@@ -812,6 +984,8 @@ fn fast_route_local(
                 launch: false,
                 goal: trimmed.to_owned(),
                 ask: String::new(),
+                mode: String::new(),
+                tasks: Vec::new(),
             });
         }
     }
@@ -884,6 +1058,8 @@ impl Turn<'_> {
                     launch: false,
                     goal: self.goal.clone(),
                     ask: String::new(),
+                    mode: String::new(),
+                    tasks: Vec::new(),
                 }
             }
             Goal::Audio { wave, .. } => {
@@ -898,19 +1074,129 @@ impl Turn<'_> {
                 desired
             }
             Goal::VisualCall { text, route } => {
-                let dest: Destination = parse(&route)?;
-                ensure!(
-                    !dest.goal.trim().is_empty() || !dest.ask.is_empty(),
-                    "{}",
-                    tr!("computer.live_missing_goal")
-                );
-                // Preserve the LLM's ASR-corrected goal whenever provided.
-                self.goal = if dest.goal.trim().is_empty() {
-                    text
-                } else {
-                    dest.goal.clone()
-                };
-                dest
+                match parse::<Destination>(&route) {
+                    Ok(dest) => {
+                        if !dest.tasks.is_empty() {
+                            let mut items: Vec<String> = dest
+                                .tasks
+                                .into_iter()
+                                .filter_map(QueuedItem::into_task)
+                                .collect();
+                            if !items.is_empty() {
+                                let first = items.remove(0);
+                                if !items.is_empty() {
+                                    (self.emit)(json!({"op":"enqueue_tasks","tasks":items}));
+                                }
+                                let existing = cua::matching_windows(None).await.unwrap_or_default();
+                                let classified = crate::duplex::classify_turn(
+                                    self.agent, &first, &existing, None, self.mode, self.emit,
+                                )
+                                .await?;
+                                self.goal = if classified.goal.is_empty() {
+                                    first
+                                } else {
+                                    classified.goal
+                                };
+                                windows_prefetched = Some(existing);
+                                Destination {
+                                    controls: Vec::new(),
+                                    edit: None,
+                                    app: classified.app,
+                                    launch: classified.launch,
+                                    goal: self.goal.clone(),
+                                    ask: String::new(),
+                                    mode: String::new(),
+                                    tasks: Vec::new(),
+                                }
+                            } else {
+                                ensure!(
+                                    !dest.goal.trim().is_empty() || !dest.ask.is_empty(),
+                                    "{}",
+                                    tr!("computer.live_missing_goal")
+                                );
+                                self.goal = if dest.goal.trim().is_empty() {
+                                    text
+                                } else {
+                                    dest.goal.clone()
+                                };
+                                Destination {
+                                    tasks: Vec::new(),
+                                    ..dest
+                                }
+                            }
+                        } else {
+                            ensure!(
+                                !dest.goal.trim().is_empty() || !dest.ask.is_empty(),
+                                "{}",
+                                tr!("computer.live_missing_goal")
+                            );
+                            // Preserve the LLM's ASR-corrected goal whenever provided.
+                            self.goal = if dest.goal.trim().is_empty() {
+                                text
+                            } else {
+                                dest.goal.clone()
+                            };
+                            dest
+                        }
+                    }
+                    Err(_) => {
+                        // Live voice model drifted into natural prose instead of JSON.
+                        // Ground via the duplex router so status replies never crash as
+                        // parse errors, and actionable turns still execute cleanly.
+                        let cleaned = compact::strip_think_and_fence(&route).unwrap_or_default();
+                        let existing = cua::matching_windows(None).await.unwrap_or_default();
+                        let classified = crate::duplex::classify_turn(
+                            self.agent, &text, &existing, None, self.mode, self.emit,
+                        )
+                        .await?;
+                        match classified.kind {
+                            crate::duplex::DuplexKind::Ignore
+                            | crate::duplex::DuplexKind::Reply
+                            | crate::duplex::DuplexKind::Stop => {
+                                let msg = if !cleaned.is_empty() && !cleaned.starts_with('{') {
+                                    cleaned
+                                } else if !classified.reply.is_empty() {
+                                    classified.reply
+                                } else {
+                                    tr!("computer.duplex_reply_default")
+                                };
+                                return Ok(SelectRoute::Reply(msg));
+                            }
+                            crate::duplex::DuplexKind::Undo => {
+                                bail!("{}", tr!("computer.duplex_undo_hint"))
+                            }
+                            crate::duplex::DuplexKind::Execute
+                            | crate::duplex::DuplexKind::Amend
+                            | crate::duplex::DuplexKind::Enqueue
+                            | crate::duplex::DuplexKind::SwitchTask => {
+                                let mut extra = classified.tasks;
+                                let first = if !extra.is_empty() {
+                                    let head = extra.remove(0);
+                                    if !extra.is_empty() {
+                                        (self.emit)(json!({"op":"enqueue_tasks","tasks":extra}));
+                                    }
+                                    head
+                                } else if !classified.goal.is_empty() {
+                                    classified.goal
+                                } else {
+                                    text
+                                };
+                                self.goal = first.clone();
+                                windows_prefetched = Some(existing);
+                                Destination {
+                                    controls: Vec::new(),
+                                    edit: None,
+                                    app: classified.app,
+                                    launch: classified.launch,
+                                    goal: first,
+                                    ask: String::new(),
+                                    mode: String::new(),
+                                    tasks: Vec::new(),
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Goal::Text(text) | Goal::Live(text) => {
                 if routing.only.is_some() {
@@ -922,6 +1208,8 @@ impl Turn<'_> {
                         launch: false,
                         goal: self.goal.clone(),
                         ask: String::new(),
+                        mode: String::new(),
+                        tasks: Vec::new(),
                     }
                 } else {
                     // True LLM-native Full-Duplex Semantic Turn Router grounded in
@@ -958,19 +1246,29 @@ impl Turn<'_> {
                         | crate::duplex::DuplexKind::Amend
                         | crate::duplex::DuplexKind::Enqueue
                         | crate::duplex::DuplexKind::SwitchTask => {
-                            self.goal = if classified.goal.is_empty() {
-                                text
+                            let mut extra = classified.tasks;
+                            let first = if !extra.is_empty() {
+                                let head = extra.remove(0);
+                                if !extra.is_empty() {
+                                    (self.emit)(json!({"op":"enqueue_tasks","tasks":extra}));
+                                }
+                                head
+                            } else if !classified.goal.is_empty() {
+                                classified.goal
                             } else {
-                                classified.goal.clone()
+                                text
                             };
+                            self.goal = first.clone();
                             windows_prefetched = Some(existing);
                             Destination {
                                 controls: Vec::new(),
                                 edit: None,
                                 app: classified.app,
                                 launch: classified.launch,
-                                goal: self.goal.clone(),
+                                goal: first,
                                 ask: String::new(),
+                                mode: String::new(),
+                                tasks: Vec::new(),
                             }
                         }
                     }
@@ -1037,7 +1335,6 @@ impl Turn<'_> {
             tr!("computer.app_multiple_targets")
         );
         let app = decision::installed(&dest.app).await?;
-        self.updates.wait(self.mode).await?;
         running(self.mode)?;
         status(self.emit, &tr!("computer.app_opening"));
         let pid = cua::launch_for_task(&app).await?;
@@ -1116,7 +1413,6 @@ impl Turn<'_> {
         let limit = if self.exchange.is_some() { 80 } else { 30 };
         for i in 1..=limit {
             running(self.mode)?;
-            self.updates.wait(self.mode).await?;
             ensure!(
                 started.elapsed()
                     < Duration::from_secs(if self.exchange.is_some() { 1200 } else { 360 }),
@@ -1312,6 +1608,7 @@ impl Turn<'_> {
                 continue;
             }
             if let Step::Ask { question } = &next.step {
+                self.updates.wait(self.mode).await?;
                 if !self.updates.seal_if_idle() {
                     continue;
                 }
@@ -1329,6 +1626,7 @@ impl Turn<'_> {
                     tr!("computer.reply_invalid")
                 );
                 if !*continue_task {
+                    self.updates.wait(self.mode).await?;
                     if !self.updates.seal_if_idle() {
                         continue;
                     }
@@ -1371,6 +1669,9 @@ impl Turn<'_> {
                 );
                 let latest = frame.refresh(lease).await?;
                 running(self.mode)?;
+                if self.exchange.is_none() {
+                    self.updates.wait(self.mode).await?;
+                }
                 if !frame.same_surface(&latest)
                     || (self.exchange.is_none() && !self.updates.seal_if_idle())
                 {
@@ -1410,7 +1711,31 @@ impl Turn<'_> {
             }
             active_roi = None;
             if matches!(next.step, Step::Wait) {
-                sleep(Duration::from_millis(550)).await;
+                // Poll locally for a visible pixel/window change before paying
+                // for another VLM turn on a static loading/splash screen.
+                let mut next_frame = None;
+                for _ in 0..8 {
+                    tokio::select! {
+                        biased;
+                        _ = self.mode.changed() => bail!("{}", tr!("computer.stopped")),
+                        _ = sleep(Duration::from_millis(700)) => {}
+                    }
+                    if self.updates.has_pending() {
+                        break;
+                    }
+                    if let Ok(polled) = Frame::read(lease).await
+                        && (!frame.same_surface(&polled) || !frame.same_window(&polled))
+                    {
+                        next_frame = Some(polled);
+                        break;
+                    }
+                }
+                if let Some(polled) = next_frame {
+                    after_input = Some(polled);
+                } else {
+                    prev_was_reply = true;
+                    previous = Some(frame);
+                }
                 continue;
             }
             ensure!(
@@ -1719,6 +2044,9 @@ pub async fn run_decision(
         "{}",
         tr!("computer.local_only_no_screen")
     );
+    // Start each visual task on a clean, small visual session so prior apps'
+    // step histories do not bloat context or collide with live-call turns.
+    agent.drop_visual_session().await;
     let mut turn = Turn {
         agent,
         emit,
@@ -1793,22 +2121,68 @@ mod tests {
     #[test]
     fn live_interjections_never_stop_the_running_task() {
         assert_eq!(
-            interjection(r#"{"app":"Chrome","launch":true,"goal":"搜索 dcc mcp","ask":""}"#),
-            Interjection::Task(tr!(
+            interjection(
+                r#"{"app":"Chrome","launch":true,"goal":"搜索 dcc mcp","ask":""}"#,
+                Some("maya.exe")
+            ),
+            Interjection::Tasks(vec![tr!(
                 "computer.interjection_task",
                 app = "Chrome",
                 goal = "搜索 dcc mcp"
-            ))
+            )])
         );
         assert_eq!(
-            interjection(r#"{"app":"","launch":false,"goal":"","ask":"Maya 还在加载插件，稍等"}"#),
+            interjection(
+                r#"{"app":"","launch":false,"goal":"","ask":"Maya 还在加载插件，稍等"}"#,
+                Some("maya.exe")
+            ),
             Interjection::Reply("Maya 还在加载插件，稍等".into())
         );
         assert_eq!(
-            interjection(r#"{"app":"Maya","launch":false,"goal":"关闭 Maya","ask":""}"#),
-            Interjection::Task("关闭 Maya".into())
+            interjection(
+                r#"{"app":"Maya","launch":false,"goal":"关闭 Maya","ask":""}"#,
+                Some("maya.exe")
+            ),
+            Interjection::Tasks(vec!["关闭 Maya".into()])
         );
-        assert_eq!(interjection("not json"), Interjection::Ignore);
+        // Compound multi-app proposal with app empty must NOT amend Maya's goal.
+        let compound = r#"{"app":"","launch":false,"goal":"然后打开blender创建10个随机小球，再打开UE，再用Chrome搜索dccm视频","ask":""}"#;
+        assert!(!accepts_update(compound, Some("maya.exe")));
+        assert_eq!(
+            interjection(compound, Some("maya.exe")),
+            Interjection::NeedsSplit(
+                "然后打开blender创建10个随机小球，再打开UE，再用Chrome搜索dccm视频".into()
+            )
+        );
+        // Explicit tasks array splits cleanly without amending.
+        let explicit_tasks = r#"{"mode":"enqueue","tasks":[{"app":"Blender","launch":true,"goal":"创建10个随机小球"},{"app":"Chrome","launch":true,"goal":"搜索dccm视频"}]}"#;
+        assert!(!accepts_update(explicit_tasks, Some("maya.exe")));
+        assert_eq!(
+            interjection(explicit_tasks, Some("maya.exe")),
+            Interjection::Tasks(vec![
+                tr!(
+                    "computer.interjection_task",
+                    app = "Blender",
+                    goal = "创建10个随机小球"
+                ),
+                tr!(
+                    "computer.interjection_task",
+                    app = "Chrome",
+                    goal = "搜索dccm视频"
+                ),
+            ])
+        );
+        // Same-app amendment still passes accepts_update.
+        assert!(accepts_update(
+            r#"{"app":"","launch":false,"goal":"把小球改成红色的","ask":""}"#,
+            Some("maya.exe")
+        ));
+        // Natural-prose fallback becomes a Reply instead of being silently dropped.
+        assert_eq!(
+            interjection("没有卡住，正在按步骤创建", Some("maya.exe")),
+            Interjection::Reply("没有卡住，正在按步骤创建".into())
+        );
+        assert_eq!(interjection("{broken json", Some("maya.exe")), Interjection::Ignore);
     }
 
     #[test]

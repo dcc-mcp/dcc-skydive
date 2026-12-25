@@ -15,13 +15,14 @@ use windows_sys::Win32::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         QueryFullProcessImageNameW, WaitForSingleObject,
     },
+    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F4, VK_MENU},
     UI::WindowsAndMessaging::{
         EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
         GetCursorPos, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowTextW,
-        GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW, SW_HIDE,
-        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetPropW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TRANSPARENT,
+        GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW,
+        RemovePropW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     },
 };
 
@@ -68,12 +69,17 @@ fn process_is_voice_exe(pid: u32) -> bool {
 /// instances so `--target` / `--desktop` / `--voice-files` sessions are never
 /// retired when a new standalone window launches.
 const STANDALONE_PROP: &str = "DCCBuddy.Voice.Standalone";
+const RETIRE_PROP: &str = "DCCBuddy.Voice.Retire";
 
-fn standalone_prop_utf16() -> Vec<u16> {
-    std::ffi::OsStr::new(STANDALONE_PROP)
+fn prop_utf16(name: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(name)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn standalone_prop_utf16() -> Vec<u16> {
+    prop_utf16(STANDALONE_PROP)
 }
 
 /// Tag this window as a standalone voice instance.
@@ -84,6 +90,26 @@ pub fn mark_standalone(win: &Window) {
     unsafe {
         SetPropW(hwnd, prop.as_ptr(), 1usize as _);
     }
+}
+
+/// Check and clear the cooperative retire flag placed by a newer standalone instance.
+pub fn consume_retire_flag(win: &Window) -> bool {
+    let prop = prop_utf16(RETIRE_PROP);
+    let hwnd = win.hwnd() as _;
+    // SAFETY: `win` owns `hwnd`, `prop` is NUL-terminated UTF-16 valid for both calls.
+    unsafe {
+        let marked = !GetPropW(hwnd, prop.as_ptr()).is_null();
+        if marked {
+            RemovePropW(hwnd, prop.as_ptr());
+        }
+        marked
+    }
+}
+
+/// Returns true when Alt+F4 is currently held on the keyboard.
+pub fn alt_f4_down() -> bool {
+    // SAFETY: read-only OS keyboard state query.
+    unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 && GetAsyncKeyState(VK_F4 as i32) < 0 }
 }
 
 struct WindowCollector {
@@ -134,13 +160,15 @@ pub fn retire_previous_standalone(title: &str) -> Vec<u32> {
     unsafe {
         EnumWindows(Some(collect_voice_windows), (&raw mut collector) as LPARAM);
     }
+    let retire_prop = prop_utf16(RETIRE_PROP);
     let mut pids = Vec::new();
     for (hwnd, pid) in collector.matches {
         if !pids.contains(&pid) {
             pids.push(pid);
         }
-        // SAFETY: cooperative WM_CLOSE to a verified `dcc-buddy-voice.exe` top-level window.
+        // SAFETY: mark and send cooperative WM_CLOSE to a verified `dcc-buddy-voice.exe` top-level window.
         unsafe {
+            SetPropW(hwnd, retire_prop.as_ptr(), 1usize as _);
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
     }
@@ -283,7 +311,7 @@ pub fn yield_pointer(win: &Window, active: bool) {
             SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
             SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
         } else {
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
         }
     }
 }

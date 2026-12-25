@@ -23,8 +23,8 @@ fn prefix(raw: &str) -> &str {
     }
     s
 }
-fn cut(s: &str) -> Option<&str> {
-    [
+fn cut_once(s: &str) -> Option<&str> {
+    if let Some(rest) = [
         "我不需要了",
         "不需要了",
         "不要了",
@@ -45,6 +45,42 @@ fn cut(s: &str) -> Option<&str> {
     ]
     .iter()
     .find_map(|p| s.strip_prefix(p).map(trim))
+    {
+        return Some(rest);
+    }
+    let lower = s.to_ascii_lowercase();
+    for p in ["never mind", "cancel that", "stop this"] {
+        if let Some(rest) = lower.strip_prefix(p) {
+            return Some(trim(&s[s.len() - rest.len()..]));
+        }
+    }
+    // Strip an explicit task-cancellation clause such as "取消 Maya 这个任务。"
+    // up to the next clause delimiter.
+    if s.starts_with("取消") {
+        let split_at = s.find(['。', '！', '!', '，', ',', '；', ';', '.']).unwrap_or(s.len());
+        let clause = trim(&s[..split_at]);
+        if ["任务", "操作", "步骤", "这个"]
+            .iter()
+            .any(|end| clause.ends_with(end))
+        {
+            return Some(trim(&s[split_at..]));
+        }
+    }
+    if lower.starts_with("cancel ") {
+        let split_at = s.find(['。', '！', '!', '，', ',', '；', ';', '.']).unwrap_or(s.len());
+        let clause = trim(&lower[..split_at]);
+        if clause.ends_with("task") || clause.ends_with("operation") {
+            return Some(trim(&s[split_at..]));
+        }
+    }
+    None
+}
+fn cut(s: &str) -> Option<&str> {
+    let mut rest = cut_once(s)?;
+    while let Some(next) = cut_once(rest) {
+        rest = next;
+    }
+    Some(rest)
 }
 pub fn early(text: &str) -> bool {
     let s = prefix(text);
@@ -72,6 +108,7 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
         return Some(Stop);
     }
     let tail = cut(s)?;
+    let tail_lower = tail.to_ascii_lowercase();
     for word in [
         "改成",
         "改为",
@@ -82,6 +119,9 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
         "请改为",
         "帮我改成",
         "重新",
+        "然后",
+        "再",
+        "接下来",
     ] {
         if let Some(next) = tail.strip_prefix(word).map(trim)
             && !next.is_empty()
@@ -98,6 +138,34 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
             }
             return Some(Replace(next));
         }
+    }
+    for word in ["and then ", "then ", "instead "] {
+        if let Some(rest) = tail_lower.strip_prefix(word) {
+            let next = trim(&tail[tail.len() - rest.len()..]);
+            if !next.is_empty() {
+                return Some(Replace(next));
+            }
+        }
+    }
+    if !tail.is_empty()
+        && ([
+            "现在", "先", "帮我", "请", "去", "打开", "关闭", "关掉", "退掉",
+        ]
+        .iter()
+        .any(|p| tail.starts_with(p))
+            || ["now ", "please ", "close ", "open "]
+                .iter()
+                .any(|p| tail_lower.starts_with(p)))
+        && !matches!(
+            crate::intent::parse(tail),
+            Some(
+                crate::intent::Intent::Confirm
+                    | crate::intent::Intent::Cancel
+                    | crate::intent::Intent::Stop
+            )
+        )
+    {
+        return Some(Replace(tail));
     }
     Some(Stop)
 }
@@ -154,5 +222,18 @@ mod tests {
         assert_eq!(parse("先停一下"), Some(Request::Pause));
         assert_eq!(parse("停止播放"), Some(Request::Quiet));
         assert_eq!(parse("挂断"), Some(Request::Hangup));
+        assert_eq!(
+            parse("算了,不需要了,取消 Maya这个任务。然后先把Maya关闭吧"),
+            Some(Request::Replace("先把Maya关闭吧"))
+        );
+        assert_eq!(
+            parse("算了，取消当前任务，帮我关闭 Maya"),
+            Some(Request::Replace("帮我关闭 Maya"))
+        );
+        assert_eq!(parse("算了，取消 Maya 这个任务"), Some(Request::Stop));
+        assert_eq!(
+            parse("不要了，关闭 Maya"),
+            Some(Request::Replace("关闭 Maya"))
+        );
     }
 }

@@ -67,6 +67,8 @@ pub struct TurnDecision {
     pub goal: String,
     #[serde(default)]
     pub reply: String,
+    #[serde(default)]
+    pub tasks: Vec<String>,
     #[serde(default = "default_undo_steps")]
     pub undo_steps: usize,
 }
@@ -77,20 +79,21 @@ fn default_undo_steps() -> usize {
 
 const DUPLEX_PROMPT: &str = concat!(
     "COMPUTER_USE_DUPLEX_ROUTER. You are DCC Buddy's full-duplex voice & desktop semantic scheduler. No tools, shell, code, or markdown commentary. Return ONLY one single-line JSON object:\n",
-    "{\"kind\":\"execute\"|\"amend\"|\"enqueue\"|\"switch_task\"|\"reply\"|\"ignore\"|\"undo\"|\"stop\",\"app\":\"target application display name or empty for current foreground window\",\"launch\":false,\"goal\":\"ASR-corrected complete actionable goal in user's language\",\"reply\":\"short natural answer or clarification if kind is reply\",\"undo_steps\":1}\n\n",
+    "{\"kind\":\"execute\"|\"amend\"|\"enqueue\"|\"switch_task\"|\"reply\"|\"ignore\"|\"undo\"|\"stop\",\"app\":\"target application display name or empty for current foreground window\",\"launch\":false,\"goal\":\"ASR-corrected complete actionable goal in user's language\",\"reply\":\"short natural answer or clarification if kind is reply\",\"tasks\":[],\"undo_steps\":1}\n\n",
     "Rules:\n",
     "1. ASR Homophone & App Correction: Speech transcripts often contain homophones or clipped English names (e.g. \"打开本\"/\"打开 BLEND\" -> \"Blender\", \"玛雅\" -> \"Maya\", \"胡迪尼\" -> \"Houdini\", \"沙箱\" -> \"Windows Sandbox\"). Cross-reference `open_windows` to infer the intended app and write the clean, corrected full instruction in `goal` while preserving ALL user numbers, literal text, and sub-steps.\n", // i18n-allow
     "2. Implicit Browser / App Selection: If the user asks to visit a website, search GitHub/web, or check online info (e.g. \"帮我访问 GitHub 看今天热点项目\") and a browser (`Google Chrome` / `Microsoft Edge`) appears in `open_windows` (or needs opening), set `app` to that browser (\"chrome\" or \"msedge\") and `launch: true` only if no browser is open—NEVER leave a web task bound to an unrelated 3D DCC window like Blender!\n", // i18n-allow
-    "3. Side-Talk & Incomplete Fragment Filtering (`\"kind\":\"ignore\"`): If the transcript is an incomplete trailing conjunction/hesitation with no actionable intent (e.g. \"所以我\", \"然后呢\", \"呃那个\", \"主要区别\") OR ambient side-talk/backchannel clearly spoken to another person or acknowledging something (\"好我知道了我知道了\", \"嗯对我们后面再统一规划\"), return `\"kind\":\"ignore\"`.\n", // i18n-allow
-    "4. Mid-Execution Full-Duplex Routing (when `active_task` is non-null):\n",
+    "3. Compound Multi-App Decomposition: If a single utterance contains multiple independent tasks across DIFFERENT applications (e.g. \"打开 Blender 创建 10 个随机小球，再打开 UE，再用 Chrome 搜索 dccm 视频\"), return \"kind\":\"enqueue\" (when `active_task` is non-null) or \"kind\":\"execute\" (when idle) and split them into `tasks`, one self-contained per-app task per element (e.g. [\"打开 Blender 并创建 10 个随机小球\", \"打开 Unreal Engine\", \"用 Chrome 搜索 dccm 视频\"]). When idle, also put the first task in `app`/`launch`/`goal`.\n", // i18n-allow
+    "4. Side-Talk & Incomplete Fragment Filtering (`\"kind\":\"ignore\"`): If the transcript is an incomplete trailing conjunction/hesitation with no actionable intent (e.g. \"所以我\", \"然后呢\", \"呃那个\", \"主要区别\") OR ambient side-talk/backchannel clearly spoken to another person or acknowledging something (\"好我知道了我知道了\", \"嗯对我们后面再统一规划\"), return `\"kind\":\"ignore\"`.\n", // i18n-allow
+    "5. Mid-Execution Full-Duplex Routing (when `active_task` is non-null):\n",
     "   - `\"ignore\"`: bystander chatter or backchannel; do NOT disturb `active_task`.\n",
     "   - `\"amend\"`: refines or adds parameters to `active_task` inside the SAME application (e.g. \"改成五个红色的\", \"半径调小一点\"). Put the concise amendment in `goal`.\n", // i18n-allow
-    "   - `\"enqueue\"` (DEFAULT for any new request): a brand-new independent task, usually on a DIFFERENT application, that should run IN ADDITION to `active_task` (e.g. `active_task` is Maya, user says \"打开浏览器搜索 DCC-MCP\", \"再帮我打开 Windows 沙箱\", \"顺便访问 GitHub 看今天热点项目\"). The current task keeps running; put the new target app in `app`, `launch` bool, and full new goal in `goal`.\n", // i18n-allow
+    "   - `\"enqueue\"` (DEFAULT for any new request): a brand-new independent task, usually on a DIFFERENT application, that should run IN ADDITION to `active_task` (e.g. `active_task` is Maya, user says \"打开浏览器搜索 DCC-MCP\", \"再帮我打开 Windows 沙箱\", \"顺便访问 GitHub 看今天热点项目\"). The current task keeps running; put the new target app in `app`, `launch` bool, and full new goal in `goal` (or split into `tasks` if multiple apps).\n", // i18n-allow
     "   - `\"switch_task\"`: ONLY when the user explicitly abandons or replaces the current task (\"别弄 Maya 了，改成…\", \"算了，不做这个，先去…\", \"停下来换成…\"). Put the replacement app/goal as above.\n", // i18n-allow
     "   - `\"undo\"`: asks to undo/revert previous operation(s); set `undo_steps` (1..5) and optional replacement task in `goal`.\n",
     "   - `\"stop\"`: asks to stop, pause, or cancel the current execution.\n",
     "   - `\"reply\"`: asks a pure conversational question; put a brief spoken answer in `reply`.\n",
-    "5. Idle Routing (when `active_task` is null): use `\"execute\"` for actionable UI/app tasks (set `launch: true` ONLY when user asked to open/start an app or when opening a browser for an explicit web visit and none is open), `\"reply\"` for pure questions or genuinely ambiguous requests, `\"undo\"`, `\"stop\"`, or `\"ignore\"` for meaningless 1-3 word filler fragments.",
+    "6. Idle Routing (when `active_task` is null): use `\"execute\"` for actionable UI/app tasks (set `launch: true` ONLY when user asked to open/start an app or when opening a browser for an explicit web visit and none is open), `\"reply\"` for pure questions or genuinely ambiguous requests, `\"undo\"`, `\"stop\"`, or `\"ignore\"` for meaningless 1-3 word filler fragments.",
 );
 
 pub fn summarize_windows(windows: &[Target]) -> Vec<WindowBrief> {
@@ -123,6 +126,12 @@ pub fn parse_router_json(raw: &str) -> Result<TurnDecision> {
     parsed.app = parsed.app.trim().to_owned();
     parsed.goal = parsed.goal.trim().to_owned();
     parsed.reply = parsed.reply.trim().to_owned();
+    parsed.tasks = parsed
+        .tasks
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     parsed.undo_steps = parsed.undo_steps.clamp(1, 5);
     Ok(parsed)
 }
@@ -270,6 +279,20 @@ The user said "呃帮我打开本创建十个随机的小球". In open_windows w
         assert_eq!(switch.kind, DuplexKind::SwitchTask);
         assert_eq!(switch.app, "chrome");
         assert_eq!(switch.goal, "在 Chrome 中访问 GitHub 查看今日热点项目");
+
+        let multi = parse_router_json(
+            r#"{"kind":"enqueue","tasks":[" 打开 Blender 并创建 10 个随机小球 ","","打开 UE","用 Chrome 搜索 dccm 视频"]}"#,
+        )
+        .unwrap();
+        assert_eq!(multi.kind, DuplexKind::Enqueue);
+        assert_eq!(
+            multi.tasks,
+            vec![
+                "打开 Blender 并创建 10 个随机小球",
+                "打开 UE",
+                "用 Chrome 搜索 dccm 视频",
+            ]
+        );
     }
 
     #[test]

@@ -291,9 +291,11 @@ impl Step {
                 let ctrl = chord
                     .iter()
                     .any(|k| k.to_lowercase().contains("ctrl") || k == "Cmd");
+                let alt = chord.iter().any(|k| k.eq_ignore_ascii_case("Alt"));
                 ensure!(
                     !chord.iter().any(|k| k.ends_with("Win")
                         || matches!(k.as_str(), "Delete" | "PrintScreen" | "Escape"))
+                        && !(alt && main.eq_ignore_ascii_case("F4"))
                         && !(ctrl
                             && matches!(
                                 main.as_str(),

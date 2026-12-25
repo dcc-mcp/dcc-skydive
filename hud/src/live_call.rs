@@ -30,6 +30,7 @@ pub struct Conversation {
     contract: Arc<Mutex<Option<(String, crate::host::Choice)>>>,
     session: Arc<Mutex<Option<BoundSession>>>,
     router_session: Arc<Mutex<Option<BoundSession>>>,
+    visual_session: Arc<Mutex<Option<BoundSession>>>,
     fresh: bool,
 }
 struct BoundSession {
@@ -178,6 +179,7 @@ impl Conversation {
         self.contract = Arc::default();
         self.session = Arc::default();
         self.router_session = Arc::default();
+        self.visual_session = Arc::default();
         self.audio_session = Default::default();
         self.fresh = true;
     }
@@ -191,6 +193,7 @@ impl Conversation {
             if agent_changed {
                 self.session = Arc::default();
                 self.router_session = Arc::default();
+                self.visual_session = Arc::default();
                 self.audio_session = Default::default();
             }
         }
@@ -226,6 +229,69 @@ impl Conversation {
     /// Forget a fenced router session so the next classification opens a new one.
     pub async fn drop_router_session(&self) {
         *self.router_session.lock().await = None;
+    }
+
+    /// Forget the visual Computer Use session so the next task starts with a
+    /// small, clean context without accumulated previous-app step history.
+    pub async fn drop_visual_session(&self) {
+        *self.visual_session.lock().await = None;
+    }
+
+    /// Dedicated CueMesh session for visual Computer Use steps so image turns
+    /// never bloat the live-call session, drift its JSON setup contract, or
+    /// collide with voice turns via HTTP 409.
+    pub async fn attach_visual(&self, emit: &Emit) -> Result<(Client, String)> {
+        if self.host.desktop.is_some()
+            || std::env::var_os("DCC_BUDDY_SESSION").is_some()
+            || crate::helium::selected(&self.choice)
+        {
+            let (client, id, _) = self.attach(None, emit).await?;
+            return Ok((client, id));
+        }
+        let want_computer = self.computer;
+        let mut slot = self.visual_session.lock().await;
+        let reusable = slot
+            .as_ref()
+            .is_some_and(|active| !want_computer || active.computer_profile);
+        let client = if reusable {
+            slot.as_ref()
+                .expect("reusable visual session")
+                .client
+                .clone()
+        } else {
+            self.host
+                .start_conversation(&self.choice, want_computer)
+                .await?
+        };
+        let identity = client.handshake().await?;
+        let account = format!(
+            "{}:{}",
+            identity.account.account_id, identity.account.subject_id
+        );
+        if let Some(active) = slot.as_ref().filter(|_| reusable) {
+            ensure!(
+                active.account == account,
+                "{}",
+                tr!("voice.call.account_changed")
+            );
+            return Ok((client, active.id.clone()));
+        }
+        let agent = self.choice.agent.clone();
+        crate::host::wait_for_agent(&client, &agent, emit).await?;
+        let session = client.open_session(None, &agent).await?;
+        ensure!(
+            session.agent_id.is_empty() || session.agent_id == agent,
+            "{}",
+            tr!("voice.call.session_wrong_agent")
+        );
+        checked_id(&session.id)?;
+        *slot = Some(BoundSession {
+            id: session.id.clone(),
+            account,
+            client: client.clone(),
+            computer_profile: want_computer,
+        });
+        Ok((client, session.id))
     }
 
     /// Dedicated lightweight session for full-duplex semantic turn routing so
@@ -1117,11 +1183,15 @@ mod tests {
             r#"{"ready":true,"execute":true}"#
         ));
         assert!(!crate::computer::acknowledged("Done"));
-        assert!(crate::computer::accepts_update(r#"{"goal":"用蓝色"}"#));
+        assert!(crate::computer::accepts_update(r#"{"goal":"用蓝色"}"#, None));
         assert!(!crate::computer::accepts_update(
-            r#"{"goal":"用蓝色","launch":true}"#
+            r#"{"goal":"用蓝色","launch":true}"#,
+            None
         ));
-        assert!(!crate::computer::accepts_update(r#"{"ask":"哪个文档？"}"#));
+        assert!(!crate::computer::accepts_update(
+            r#"{"ask":"哪个文档？"}"#,
+            None
+        ));
     }
     #[test]
     fn visual_calls_have_only_one_authorized_executor() {
