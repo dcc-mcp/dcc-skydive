@@ -20,5 +20,8 @@ foreach ($name in 'sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_provide
     if ($from -ne $to) { Copy-Item -LiteralPath $from -Destination $to -Force }
 }
 Write-Host "Running native client suite from $directory"
-& $exe --include-ignored --skip configured_ --nocapture | Out-Host
+# The default-microphone probe requires a real audio capture device and Windows
+# microphone permission; CI runners do not provide one. Keep it available for
+# manual `cargo test -- --ignored capture_probe_default_mic` diagnosis.
+& $exe --include-ignored --skip configured_ --skip capture_probe_default_mic --nocapture | Out-Host
 if ($LASTEXITCODE) {throw "Native HUD tests failed with status $LASTEXITCODE"}
