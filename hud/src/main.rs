@@ -1897,6 +1897,12 @@ impl App {
             }
             "ended" => {
                 self.preview = None;
+                // The built-in engine could not open any audio path on this
+                // network (typically UDP blocked). Fall back once to the
+                // browser engine, remember it, and redial without a dead end.
+                let fallback = self.voice_kind == "rtc"
+                    && value["rtc_unreachable"] == true
+                    && self.prefs.media == preferences::Media::Rust;
                 if self.voice_kind == "rtc" {
                     self.live_goal.clear();
                     self.armed_fixture = false;
@@ -1914,6 +1920,20 @@ impl App {
                 self.voice_kind = "";
                 self.voice = None;
                 self.remote = false;
+                if fallback {
+                    diag::record("rtc.fallback_desktop", json!({"from": "rust"}));
+                    self.prefs.media = preferences::Media::Desktop;
+                    if let Err(e) = self.prefs.store() {
+                        diag::record("prefs.store_failed", json!({"error": format!("{e:#}")}));
+                    }
+                    value["error"] = Value::Null;
+                    self.show(value);
+                    self.show(
+                        json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs}),
+                    );
+                    self.show(json!({"op":"status","message":"当前网络连不通内置通话引擎，已自动切换 Desktop WebRTC 并重新拨号"}));
+                    return self.dial(self.device.clone(), None);
+                }
             }
             "duplex_mid_turn" => {
                 if let Lane::Duplex(id) = lane {

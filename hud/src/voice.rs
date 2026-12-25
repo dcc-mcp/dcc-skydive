@@ -89,7 +89,11 @@ impl Voice {
                     Source::Desktop(dial) => dial.run(rx, &emit, output).await,
                     Source::Text(c, pid, text) => c.text(pid, text, rx, &emit).await,
                 };
-                emit(json!({"op":"ended","error":res.err().map(|e|e.to_string())}));
+                let rtc_unreachable = res.as_ref().err().is_some_and(|e| {
+                    e.chain()
+                        .any(|c| c.is::<crate::webrtc_peer::IceUnreachable>())
+                });
+                emit(json!({"op":"ended","error":res.err().map(|e|e.to_string()),"rtc_unreachable":rtc_unreachable}));
             })
         });
         Self(tx)
