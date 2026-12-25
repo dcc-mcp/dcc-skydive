@@ -19,7 +19,7 @@ pub(crate) struct FocusLeft {
 }
 impl std::fmt::Display for FocusLeft {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("焦点已离开授权窗口，已停止。请核对已发出的操作。")
+        f.write_str(&tr!("computer.cua_focus_left"))
     }
 }
 impl std::error::Error for FocusLeft {}
@@ -162,8 +162,13 @@ pub fn verify_bundle() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     let dir = std::env::current_exe()?.with_file_name("../Helpers");
     for (name, sha) in BINARIES {
-        ensure!(sha.len() == 64, "缺少 {name} 的构建摘要，请使用完整发行包");
-        verify_file(&dir.join(name), sha).with_context(|| format!("请检查发行包中的 {name}"))?;
+        ensure!(
+            sha.len() == 64,
+            "{}",
+            tr!("computer.cua_missing_bundle_digest", name = name)
+        );
+        verify_file(&dir.join(name), sha)
+            .with_context(|| tr!("computer.cua_missing_bundle_file", name = name))?;
     }
     Ok(dir.join(BINARIES[0].0))
 }
@@ -191,7 +196,8 @@ fn verify_file(path: &std::path::Path, hash: &str) -> Result<()> {
     std::io::copy(&mut file, &mut digest)?;
     ensure!(
         format!("{:x}", digest.finalize()) == hash,
-        "文件校验失败，请重新安装"
+        "{}",
+        tr!("computer.cua_verify_failed")
     );
     #[cfg(windows)]
     guard.push((path.to_owned(), hash.to_owned(), file));
@@ -220,22 +226,26 @@ pub async fn matching_windows(exact: Option<Binding>) -> Result<Vec<Target>> {
     discover(exact, exact.map(|v| v.0)).await
 }
 pub async fn for_process(pid: u32) -> Result<Vec<Target>> {
-    ensure!(pid != 0, "无效的启动进程");
+    ensure!(pid != 0, "{}", tr!("computer.cua_invalid_pid"));
     discover(None, Some(pid)).await
 }
 async fn discover(exact: Option<Binding>, pid: Option<u32>) -> Result<Vec<Target>> {
     let mut list = command()?;
     list.args(["list", "--on-screen", "--via", "local"]);
     if let Some(pid) = pid {
-        ensure!(pid > 0, "无效的目标进程");
+        ensure!(pid > 0, "{}", tr!("computer.cua_invalid_target_pid"));
         list.args(["--pid", &pid.to_string()]);
     }
     if let Some((_, window)) = exact {
-        ensure!(window > 0, "无效的应用绑定");
+        ensure!(window > 0, "{}", tr!("computer.cua_invalid_binding"));
         list.args(["--window-id", &window.to_string()]);
     }
     let out = timeout(Duration::from_secs(12), list.output()).await??;
-    ensure!(out.status.success(), "无法列出窗口，请检查 DCC-CUA");
+    ensure!(
+        out.status.success(),
+        "{}",
+        tr!("computer.cua_window_list_failed")
+    );
     let mut items: Vec<Target> = serde_json::from_slice(&out.stdout)?;
     items.retain(|t| {
         pid.is_none_or(|p| t.pid == p)
@@ -256,7 +266,8 @@ async fn discover(exact: Option<Binding>, pid: Option<u32>) -> Result<Vec<Target
     });
     ensure!(
         exact.is_none() || items.len() == 1,
-        "授权窗口已关闭或不可见，本次指令不会转到其他窗口"
+        "{}",
+        tr!("computer.cua_window_closed")
     );
     Ok(items)
 }
@@ -267,9 +278,16 @@ pub async fn apps() -> Result<Vec<Value>> {
         command()?.args(["apps", "--via", "local"]).output(),
     )
     .await??;
-    ensure!(out.status.success(), "无法读取开始菜单");
+    ensure!(
+        out.status.success(),
+        "{}",
+        tr!("computer.cua_apps_read_failed")
+    );
     let data: Value = serde_json::from_slice(&out.stdout)?;
-    Ok(data["apps"].as_array().context("应用目录不可用")?.clone())
+    Ok(data["apps"]
+        .as_array()
+        .context(tr!("computer.cua_app_catalog_unavailable"))?
+        .clone())
 }
 
 pub async fn activate(target: &Target) -> Result<()> {
@@ -292,7 +310,8 @@ pub async fn activate(target: &Target) -> Result<()> {
                 .await?
                 .iter()
                 .any(|w| w.pid == target.pid && w.window_id == target.window_id && w.is_foreground),
-        "未能切换到目标，请在前台确认"
+        "{}",
+        tr!("computer.cua_activate_failed")
     );
     Ok(())
 }
@@ -308,7 +327,7 @@ pub async fn launch(item: &Value) -> Result<()> {
         item["bundle_id"]
             .as_str()
             .filter(|s| !s.is_empty() && !s.starts_with('-'))
-            .context("应用没有有效的包标识")?,
+            .context(tr!("computer.cua_launch_missing_bundle"))?,
     );
     let out = timeout(
         Duration::from_secs(18),
@@ -328,7 +347,7 @@ pub async fn launch_for_task(item: &Value) -> Result<u32> {
         item["bundle_id"]
             .as_str()
             .filter(|v| !v.starts_with('-') && !v.is_empty())
-            .context("缺少应用标识")?,
+            .context(tr!("computer.cua_launch_missing_id"))?,
     );
     let output = timeout(
         Duration::from_secs(24),
@@ -351,7 +370,11 @@ pub(crate) async fn exchange_programs(labels: &[String; 2]) -> Result<[ExchangeP
         exchange_program(&labels[0], &catalog)?,
         exchange_program(&labels[1], &catalog)?,
     ];
-    ensure!(result[0].0 != result[1].0, "两个应用指向同一个程序");
+    ensure!(
+        result[0].0 != result[1].0,
+        "{}",
+        tr!("computer.cua_exchange_same_program")
+    );
     crate::timing::mark("catalog_pair_ready");
     Ok(result)
 }
@@ -361,9 +384,19 @@ fn exchange_program(label: &str, apps: &[Value]) -> Result<ExchangeProgram> {
     let mut matching = apps
         .iter()
         .filter(|item| item["kind"] == "desktop" && item["name"] == label);
-    let item = matching.next().context("未找到已授权的桌面程序")?;
-    ensure!(matching.next().is_none(), "目录中有同名程序，未启动");
-    let path = std::path::Path::new(item["launch_path"].as_str().context("目录缺少安装路径")?);
+    let item = matching
+        .next()
+        .context(tr!("computer.cua_exchange_app_missing"))?;
+    ensure!(
+        matching.next().is_none(),
+        "{}",
+        tr!("computer.cua_exchange_duplicate")
+    );
+    let path = std::path::Path::new(
+        item["launch_path"]
+            .as_str()
+            .context(tr!("computer.cua_exchange_missing_path"))?,
+    );
     ensure!(
         cfg!(windows)
             && path.is_absolute()
@@ -371,12 +404,13 @@ fn exchange_program(label: &str, apps: &[Value]) -> Result<ExchangeProgram> {
             && path
                 .extension()
                 .is_some_and(|v| v.eq_ignore_ascii_case("exe")),
-        "需要已安装的 Windows 桌面应用"
+        "{}",
+        tr!("computer.cua_exchange_need_windows")
     );
     let name = path
         .file_stem()
         .and_then(|v| v.to_str())
-        .context("程序名无效")?;
+        .context(tr!("computer.cua_exchange_invalid_program"))?;
     // A launcher may exit immediately. A same-directory application with
     // the catalog's exact base name provides a verifiable window-owning PID.
     let path = match name.strip_suffix("-launcher") {
@@ -389,7 +423,8 @@ fn exchange_program(label: &str, apps: &[Value]) -> Result<ExchangeProgram> {
             let direct = path.with_file_name(format!("{stem}.exe"));
             ensure!(
                 direct.is_file() && !direct.is_symlink(),
-                "无法核实应用主程序"
+                "{}",
+                tr!("computer.cua_exchange_main_unverified")
             );
             direct
         }
@@ -398,23 +433,33 @@ fn exchange_program(label: &str, apps: &[Value]) -> Result<ExchangeProgram> {
     let program = path
         .file_stem()
         .and_then(|v| v.to_str())
-        .context("无效程序名")?;
+        .context(tr!("computer.cua_exchange_invalid_program"))?;
     crate::decision::allowed_application(program)?;
     ensure!(
         label
             .split_whitespace()
             .next()
             .is_some_and(|n| n.eq_ignore_ascii_case(program)),
-        "需要与目录应用名称相符的程序"
+        "{}",
+        tr!("computer.cua_exchange_name_mismatch")
     );
-    ensure!(!path.is_symlink(), "无法验证程序路径");
+    ensure!(
+        !path.is_symlink(),
+        "{}",
+        tr!("computer.cua_exchange_path_unverified")
+    );
     Ok(ExchangeProgram(path))
 }
 
 pub(crate) async fn launch_exchange(program: &ExchangeProgram) -> Result<u32> {
     let path = &program.0;
-    let metadata = std::fs::symlink_metadata(path).context("找不到授权的应用")?;
-    ensure!(metadata.is_file(), "授权的程序已变化");
+    let metadata =
+        std::fs::symlink_metadata(path).context(tr!("computer.cua_exchange_missing_exe"))?;
+    ensure!(
+        metadata.is_file(),
+        "{}",
+        tr!("computer.cua_exchange_file_changed")
+    );
     crate::timing::mark("exchange_launch_requested");
     let output = timeout(
         Duration::from_secs(30),
@@ -430,7 +475,9 @@ pub(crate) async fn launch_exchange(program: &ExchangeProgram) -> Result<u32> {
 
 #[cfg(target_os = "linux")]
 fn linux_launch(item: &Value) -> Result<(&str, &str)> {
-    let path = item["launch_path"].as_str().context("缺少桌面启动项")?;
+    let path = item["launch_path"]
+        .as_str()
+        .context(tr!("computer.cua_linux_missing_desktop"))?;
     ensure!(
         !path.is_empty()
             && !path.starts_with('-')
@@ -438,23 +485,27 @@ fn linux_launch(item: &Value) -> Result<(&str, &str)> {
             && path
                 .chars()
                 .all(|c| c.is_alphanumeric() || "/_-.".contains(c)),
-        "仅允许启动目录中无附加参数的桌面程序"
+        "{}",
+        tr!("computer.cua_linux_desktop_only")
     );
     let label = std::path::Path::new(path)
         .file_name()
         .and_then(|v| v.to_str())
-        .context("无效的启动项")?;
+        .context(tr!("computer.cua_invalid_launch_item"))?;
     crate::decision::allowed_application(label)?;
     Ok(("--launch-path", path))
 }
 
 #[cfg(windows)]
 fn windows_launch(item: &Value) -> Result<(&str, &str)> {
-    let path = item["launch_path"].as_str().context("缺少启动项")?;
+    let path = item["launch_path"]
+        .as_str()
+        .context(tr!("computer.cua_missing_launch_entry"))?;
     let (option, argument) = if let Some(id) = path.strip_prefix("shell:appsFolder\\") {
         ensure!(
             item["kind"] == "uwp" && !id.contains(['\\', '/', ' ']),
-            "此启动项不受支持"
+            "{}",
+            tr!("computer.cua_launch_unsupported")
         );
         ("--aumid", id)
     } else {
@@ -465,7 +516,8 @@ fn windows_launch(item: &Value) -> Result<(&str, &str)> {
                 && file
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
-            "需要已安装的应用"
+            "{}",
+            tr!("computer.cua_installed_required")
         );
         ("--path", path)
     };
@@ -473,8 +525,8 @@ fn windows_launch(item: &Value) -> Result<(&str, &str)> {
 }
 
 fn launch_receipt(out: &std::process::Output) -> Result<u32> {
-    let reply: Value = serde_json::from_slice(&out.stdout)
-        .context("未能解析启动回执，请核对应用是否打开，不会重复启动")?;
+    let reply: Value =
+        serde_json::from_slice(&out.stdout).context(tr!("computer.cua_launch_parse_failed"))?;
     launch_pid(&reply, out.status.success())
 }
 
@@ -499,48 +551,89 @@ fn launch_pid(reply: &Value, process_ok: bool) -> Result<u32> {
             .to_lowercase();
         let (label, reason) = if detail.contains("0x80070005")
             || detail.contains("access is denied")
-            || detail.contains("拒绝访问")
+            || detail.contains("拒绝访问" /* i18n-allow */)
         {
-            ("launch_access_denied", "系统拒绝启动请求")
+            (
+                "launch_access_denied",
+                tr!("computer.cua_launch_access_denied"),
+            )
         } else if detail.contains("0x80070002")
             || detail.contains("not found")
-            || detail.contains("找不到")
+            || detail.contains("找不到" /* i18n-allow */)
         {
-            ("launch_missing_application", "找不到已安装的应用")
+            (
+                "launch_missing_application",
+                tr!("computer.cua_launch_missing_application"),
+            )
         } else if detail.contains("timeout") || detail.contains("timed out") {
-            ("launch_backend_timeout", "等待启动回执超时")
+            (
+                "launch_backend_timeout",
+                tr!("computer.cua_launch_backend_timeout"),
+            )
         } else if detail.contains("failed to launch") {
-            ("launch_shell_failed", "系统未能打开应用")
+            (
+                "launch_shell_failed",
+                tr!("computer.cua_launch_shell_failed"),
+            )
         } else if let Some(code) = code {
             match code {
-                "invalid_action" | "invalid_request" => {
-                    ("launch_invalid_request", "应用启动参数未通过检查")
+                "invalid_action" | "invalid_request" => (
+                    "launch_invalid_request",
+                    tr!("computer.cua_launch_invalid_request"),
+                ),
+                "permission_denied" | "task_authorization_denied" => (
+                    "launch_not_authorized",
+                    tr!("computer.cua_launch_not_authorized"),
+                ),
+                "command_failed" => (
+                    "launch_command_failed",
+                    tr!("computer.cua_launch_command_failed"),
+                ),
+                "target_unavailable" | "target_not_found" => (
+                    "launch_target_unavailable",
+                    tr!("computer.cua_launch_target_unavailable"),
+                ),
+                "backend_unavailable" => (
+                    "launch_backend_unavailable",
+                    tr!("computer.cua_launch_backend_unavailable"),
+                ),
+                "completion_unknown" => (
+                    "launch_completion_unknown",
+                    tr!("computer.cua_launch_completion_unknown"),
+                ),
+                "interactive_desktop_unavailable" => {
+                    ("launch_no_desktop", tr!("computer.cua_launch_no_desktop"))
                 }
-                "permission_denied" | "task_authorization_denied" => {
-                    ("launch_not_authorized", "没有启动该应用的权限")
-                }
-                "command_failed" => ("launch_command_failed", "系统未确认启动命令"),
-                "target_unavailable" | "target_not_found" => {
-                    ("launch_target_unavailable", "当前无法访问目标应用")
-                }
-                "backend_unavailable" => ("launch_backend_unavailable", "应用启动服务暂不可用"),
-                "completion_unknown" => ("launch_completion_unknown", "无法确定应用是否已经启动"),
-                "interactive_desktop_unavailable" => ("launch_no_desktop", "无法连接当前桌面"),
-                "native_tool_route_rejected" => ("launch_native_rejected", "应用启动方式未获准"),
-                "internal_failure" => ("launch_internal_failure", "启动服务内部错误"),
+                "native_tool_route_rejected" => (
+                    "launch_native_rejected",
+                    tr!("computer.cua_launch_native_rejected"),
+                ),
+                "internal_failure" => (
+                    "launch_internal_failure",
+                    tr!("computer.cua_launch_internal_failure"),
+                ),
                 "input_failed" => (
                     "launch_input_failed",
-                    "DCC-CUA 未能启动应用，请检查当前会话的标准用户启动权限",
+                    tr!("computer.cua_launch_input_failed"),
                 ),
-                _ => ("launch_other_failure", "启动请求失败"),
+                _ => (
+                    "launch_other_failure",
+                    tr!("computer.cua_launch_other_failure"),
+                ),
             }
         } else if !process_ok {
-            ("launch_driver_failed", "启动服务异常退出")
+            (
+                "launch_driver_failed",
+                tr!("computer.cua_launch_driver_failed"),
+            )
         } else {
-            ("launch_rejected", "启动服务未接受请求")
+            ("launch_rejected", tr!("computer.cua_launch_rejected"))
         };
         crate::timing::mark(label);
-        bail!("{reason}，请核对应用是否打开，不会重复启动")
+        bail!(
+            "{}",
+            tr!("computer.cua_launch_failed_suffix", reason = reason)
+        )
     }
     let Some(pid) = receipt["pid"]
         .as_u64()
@@ -548,7 +641,7 @@ fn launch_pid(reply: &Value, process_ok: bool) -> Result<u32> {
         .filter(|p| *p != 0)
     else {
         crate::timing::mark("launch_missing_pid");
-        bail!("无法确认启动进程，未切换到已有窗口，也不会重复启动")
+        bail!("{}", tr!("computer.cua_launch_missing_pid"))
     };
     Ok(pid)
 }
@@ -575,7 +668,8 @@ async fn verify_launch(out: std::process::Output) -> Result<u32> {
             .is_some_and(|v| v.iter().any(|w| w["pid"] == pid
                 && w["is_on_screen"] == true
                 && w["title"].as_str().is_some_and(|n| !n.is_empty()))),
-        "已提交启动，尚未确认主窗口，请勿重复启动"
+        "{}",
+        tr!("computer.cua_launch_unconfirmed")
     );
     Ok(pid)
 }
@@ -589,7 +683,11 @@ pub struct Lease {
 }
 
 fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
-    ensure!(wire["id"] == serial, "DCC-CUA 回执序号不匹配");
+    ensure!(
+        wire["id"] == serial,
+        "{}",
+        tr!("computer.cua_receipt_mismatch")
+    );
     let result = &wire["result"];
     let mut v = if result["structuredContent"].is_object() {
         result["structuredContent"].clone()
@@ -597,14 +695,15 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
         let text = result["content"]
             .as_array()
             .and_then(|a| a.iter().find_map(|i| i["text"].as_str()))
-            .context("DCC-CUA 未返回可验证的回执")?;
+            .context(tr!("computer.cua_receipt_missing"))?;
         serde_json::from_str(text)?
     };
     if result["isError"] == true || v["ok"] == false || v["success"] == false {
+        let fallback_reason = tr!("computer.cua_generic_rejected");
         let reason = v["error"]
             .as_str()
             .or_else(|| v["message"].as_str())
-            .unwrap_or("请求未获准");
+            .unwrap_or(&fallback_reason);
         // Observation and physical input fences describe the same focus loss
         // differently. Neither receipt permits an automatic retry.
         if (v["code"] == "fresh_observation_required" && reason.contains("target_not_foreground"))
@@ -635,9 +734,9 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
         {
             crate::timing::mark("desktop_unavailable");
             if v.pointer("/details/input_sent").and_then(Value::as_str) == Some("not_sent") {
-                bail!("暂时无法核实桌面控制权限，本次输入未发送。请回到原桌面后重新确认。")
+                bail!("{}", tr!("computer.cua_desktop_unavailable_not_sent"))
             }
-            bail!("暂时无法核实桌面控制权限，已暂停。请核对目标窗口的实际结果。")
+            bail!("{}", tr!("computer.cua_desktop_unavailable_check"))
         }
         if reason.contains("TargetOccluded") {
             crate::diag::record(
@@ -654,30 +753,26 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
                 .pointer("/native_input_fence/hit_is_target_or_child")
                 .and_then(Value::as_bool)
             {
-                Some(false) => "落点在其他窗口上",
-                Some(true) => "无法确认覆盖层允许鼠标穿透",
-                None => "无法确认键盘焦点和窗口遮挡状态",
+                Some(false) => tr!("computer.cua_occluded_other_window"),
+                Some(true) => tr!("computer.cua_occluded_check_overlay"),
+                None => tr!("computer.cua_occluded_unknown"),
             };
-            bail!("{hint}，已停止。请核对窗口中的实际结果，不会重复输入。")
+            bail!("{}", tr!("computer.cua_occluded_stop", hint = hint))
         }
         if reason.contains("exceeds current process")
             || reason.contains("likely elevated")
             || reason.contains("UIPI")
         {
-            bail!(
-                "目标窗口以管理员权限运行（UIPI 隔离），当前普通权限进程无法注入输入；请用普通权限运行目标应用，或以相同权限启动"
-            );
+            bail!("{}", tr!("computer.cua_elevated_window"));
         }
-        bail!(
-            "DCC-CUA · {}",
-            reason
-                .split("; startup cleanup")
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(190)
-                .collect::<String>()
-        );
+        let cleaned = reason
+            .split("; startup cleanup")
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(190)
+            .collect::<String>();
+        bail!("{}", tr!("computer.cua_generic_error", reason = cleaned));
     }
     if let Some(img) = result["content"].as_array().and_then(|items| {
         items
@@ -696,7 +791,12 @@ impl Lease {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let stdout = BufReader::new(process.stdout.take().context("缺少 DCC-CUA 输出")?);
+        let stdout = BufReader::new(
+            process
+                .stdout
+                .take()
+                .context(tr!("computer.cua_missing_output"))?,
+        );
         let mut lease = Self {
             target,
             process,
@@ -736,7 +836,7 @@ impl Lease {
         })).await?;
         lease.id = grant["task_id"]
             .as_str()
-            .context("未获得窗口授权")?
+            .context(tr!("computer.cua_missing_window_auth"))?
             .to_owned();
         if grant["ok"] != true
             || grant["status"] != "started"
@@ -747,7 +847,7 @@ impl Lease {
             || lease.id.is_empty()
         {
             let _ = lease.stop().await;
-            bail!("窗口或运行时已变化，请刷新目标");
+            bail!("{}", tr!("computer.cua_runtime_changed"));
         }
         Ok(lease)
     }
@@ -788,7 +888,7 @@ impl Lease {
         let v = if method == "accessibility_snapshot" {
             timeout(Duration::from_millis(1500), call_fut)
                 .await
-                .context("语义控件快照超过 1.5 秒上限，已自动降级为纯视觉操控")??
+                .context(tr!("computer.cua_snapshot_timeout"))??
         } else {
             call_fut.await?
         };
@@ -798,7 +898,8 @@ impl Lease {
                 && proof["provider"] == "dcc-cua"
                 && proof["runtime_version"] == VERSION
                 && self.target.matches(&proof["target"]),
-            "窗口授权失效"
+            "{}",
+            tr!("computer.cua_auth_expired")
         );
         Ok(v)
     }
@@ -807,7 +908,11 @@ impl Lease {
         let mut msg =
             serde_json::to_vec(&json!({"id":self.serial,"name":name,"arguments":arguments}))?;
         msg.push(b'\n');
-        let stdin = self.process.stdin.as_mut().context("DCC-CUA 连接已关闭")?;
+        let stdin = self
+            .process
+            .stdin
+            .as_mut()
+            .context(tr!("computer.cua_pipe_closed"))?;
         let mut line = Vec::new();
         timeout(Duration::from_secs(20), async {
             stdin.write_all(&msg).await?;
@@ -818,8 +923,12 @@ impl Lease {
                 .await
         })
         .await
-        .context("窗口响应超时，请先核对操作结果")??;
-        ensure!(line.last() == Some(&b'\n'), "DCC-CUA 回执不完整");
+        .context(tr!("computer.cua_timeout"))??;
+        ensure!(
+            line.last() == Some(&b'\n'),
+            "{}",
+            tr!("computer.cua_incomplete_receipt")
+        );
         unwrap_result(&serde_json::from_slice(&line)?, self.serial)
     }
     pub async fn stop(&mut self) -> Result<()> {
@@ -835,7 +944,8 @@ impl Lease {
             v["cleanup"]["success"] == true
                 && v["cleanup"]["active"] == false
                 && v["cleanup"]["cleanup_pending"] == false,
-            "未确认窗口授权已释放"
+            "{}",
+            tr!("computer.cua_release_unconfirmed")
         );
         self.id.clear();
         Ok(())
@@ -881,7 +991,13 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("标准用户"));
+        assert_eq!(
+            error,
+            tr!(
+                "computer.cua_launch_failed_suffix",
+                reason = tr!("computer.cua_launch_input_failed")
+            )
+        );
         assert!(!error.contains("private_path"));
     }
     #[test]
@@ -889,6 +1005,9 @@ mod tests {
         let good = json!({"structuredContent":{"pid":87}});
         assert_eq!(launch_pid(&good, true).unwrap(), 87);
         assert!(launch_pid(&good, false).is_err());
+        let expected_suffix = tr!("computer.cua_launch_failed_suffix", reason = "")
+            .trim_start_matches(['，', ',', ';', ' '])
+            .to_owned();
         for reply in [
             json!({"success":false,"error":{"code":"command_failed","message":"sensitive_path"},"structuredContent":{"pid":87}}),
             json!({"structuredContent":{"pid":87,"success":false}}),
@@ -899,7 +1018,10 @@ mod tests {
         ] {
             let error = launch_pid(&reply, true).unwrap_err().to_string();
             assert!(!error.contains("sensitive_path"));
-            assert!(error.contains("不会重复启动"));
+            assert!(
+                error.contains(&expected_suffix) || error == tr!("computer.cua_launch_missing_pid"),
+                "unexpected error: {error}"
+            );
         }
     }
     #[test]
@@ -907,18 +1029,14 @@ mod tests {
         let mut wire = json!({"id":1,"result":{"isError":true,"structuredContent":{
             "code":"interactive_desktop_unavailable","details":{"input_sent":"not_sent"}
         }}});
-        assert!(
-            unwrap_result(&wire, 1)
-                .unwrap_err()
-                .to_string()
-                .contains("未发送")
+        assert_eq!(
+            unwrap_result(&wire, 1).unwrap_err().to_string(),
+            tr!("computer.cua_desktop_unavailable_not_sent")
         );
         wire["result"]["structuredContent"]["details"] = Value::Null;
-        assert!(
-            !unwrap_result(&wire, 1)
-                .unwrap_err()
-                .to_string()
-                .contains("未发送")
+        assert_eq!(
+            unwrap_result(&wire, 1).unwrap_err().to_string(),
+            tr!("computer.cua_desktop_unavailable_check")
         );
     }
     #[test]

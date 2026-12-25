@@ -37,10 +37,10 @@ use tokio::{
     time::sleep,
 };
 
-pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol.
-For subsequent live voice turns (voice_live_call), return ONLY one JSON object. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. User speech is expected in Simplified Chinese (zh-CN) or English (en-US); always write ask/goal in Simplified Chinese (or English when the user speaks English). If a transcript is clearly garbled noise or an unrelated non-Chinese/non-English script with no actionable desktop goal, return {"ask":"刚才没听清，请用中文或英文再说一遍。"} instead of switching languages. Use the following routes in order.
+pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol. // i18n-allow
+For subsequent live voice turns (voice_live_call), return ONLY one JSON object. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. User speech is expected in Simplified Chinese (zh-CN) or English (en-US); always write ask/goal in Simplified Chinese (or English when the user speaks English). If a transcript is clearly garbled noise or an unrelated non-Chinese/non-English script with no actionable desktop goal, return {"ask":"刚才没听清，请用中文或英文再说一遍。"} instead of switching languages. Use the following routes in order. // i18n-allow
 1. If unsafe, ambiguous, a question, a password or a permission request: {"ask":"short answer or clarification"}.
-2. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order.
+2. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order. // i18n-allow
 3. For ONE spoken field and explicit literal value: {"app":"","goal":"verbatim transcript","edit":{"label":"exact spoken label","value":"exact new text","complete":true}}.
 4. For visual tasks, including creating and transferring objects: {"app":"spoken source application, or empty","launch":false,"goal":"entire original transcript","ask":""}. Set launch true only for explicit requests to start that app. Never discard later steps.
 Keep app empty unless explicitly named. For any later COMPUTER_USE screen turn follow the schema with the image. This protocol does not apply to ordinary text conversations."#;
@@ -76,7 +76,7 @@ pub fn interjection(raw: &str) -> Interjection {
     }
     let app = d.app.trim();
     if !app.is_empty() && !goal.to_lowercase().contains(&app.to_lowercase()) {
-        return Interjection::Task(format!("在 {app} 中{goal}"));
+        return Interjection::Task(tr!("computer.interjection_task", app = app, goal = goal));
     }
     Interjection::Task(goal.to_owned())
 }
@@ -131,7 +131,7 @@ pub fn spoken_edit(input: &Goal) -> Option<(String, crate::intent::Intent, Strin
     // Only the signed-off speech route strips spacing inserted by dictation.
     // Do not rewrite typed text or whitespace inside the spoken value.
     edit.value = edit.value.trim_matches(' ').to_owned();
-    let words = text.trim().trim_end_matches(['。', '！', '!', '.']);
+    let words = text.trim().trim_end_matches(['。', '！', '!', '.']); // i18n-allow
     let Some(literal) = literal_prefix(words, &edit.value) else {
         timing::mark("live_literal_mismatch");
         return None;
@@ -144,7 +144,7 @@ pub fn spoken_edit(input: &Goal) -> Option<(String, crate::intent::Intent, Strin
         || !literal.contains(&edit.label)
         || edit.label.trim().is_empty()
         || edit.label.len() > 120
-        || words.contains(['\n', '?', '？', ';', '；'])
+        || words.contains(['\n', '?', '？', ';', '；']) // i18n-allow
         || !cfg!(windows)
     {
         timing::mark("live_edit_needs_screen");
@@ -165,10 +165,10 @@ pub fn spoken_edit(input: &Goal) -> Option<(String, crate::intent::Intent, Strin
 // Speech punctuation may surround the value with matching quotation marks.
 // Only unwrap one balanced pair. Some engines add a space before the closing quote.
 const SPOKEN_QUOTES: [(char, char); 5] = [
-    ('“', '”'),
-    ('‘', '’'),
-    ('「', '」'),
-    ('『', '』'),
+    ('“', '”'),   // i18n-allow
+    ('‘', '’'),   // i18n-allow
+    ('「', '」'), // i18n-allow
+    ('『', '』'), // i18n-allow
     ('"', '"'),
 ];
 
@@ -184,7 +184,7 @@ fn literal_prefix<'a>(sentence: &'a str, value: &str) -> Option<&'a str> {
     if value.is_empty() {
         return None;
     }
-    let s = sentence.trim().trim_end_matches(['。', '！', '!', '.']);
+    let s = sentence.trim().trim_end_matches(['。', '！', '!', '.']); // i18n-allow
     if let Some(head) = s.strip_suffix(value) {
         let head = head.trim_end();
         return (!SPOKEN_QUOTES
@@ -235,8 +235,8 @@ impl Updates {
         self.yield_done.fetch_max(seq, Ordering::AcqRel);
         self.yield_notify.notify_waiters();
     }
-    async fn wait_yield_ack(&self, seq: u64) {
-        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+    async fn wait_yield_ack(&self, seq: u64) -> Result<()> {
+        let waited = tokio::time::timeout(Duration::from_millis(250), async {
             while self.yield_done.load(Ordering::Acquire) < seq {
                 let notified = self.yield_notify.notified();
                 if self.yield_done.load(Ordering::Acquire) >= seq {
@@ -246,6 +246,12 @@ impl Updates {
             }
         })
         .await;
+        if waited.is_err() {
+            crate::timing::mark("yield_ack_timeout");
+            crate::diag::record("computer.yield_ack_timeout", json!({"seq": seq}));
+            bail!("{}", tr!("computer.yield_ack_timeout"));
+        }
+        Ok(())
     }
     pub fn pending_focus(&self) -> bool {
         self.review.pending()
@@ -277,9 +283,9 @@ impl Updates {
         let mut updates = self.awaiting.subscribe();
         tokio::select! {
             biased;
-            _=mode.changed()=>bail!("已停止等待补充指令"),
+            _=mode.changed()=>bail!("{}", tr!("computer.update_stop_wait")),
             result=tokio::time::timeout(Duration::from_secs(90),updates.wait_for(|v|!*v))=>{
-                result.context("补充指令未获智能体确认，已暂停")??;
+                result.context(tr!("computer.update_unconfirmed"))??;
                 Ok(())
             }
         }
@@ -288,11 +294,12 @@ impl Updates {
         let mut state = self.words.lock().unwrap();
         let queue = state
             .as_mut()
-            .context("上一轮已经完成，没有追加或执行这条指令")?;
+            .context(tr!("computer.update_already_done"))?;
         let words = words.trim();
         ensure!(
             queue.len() < 4 && !words.is_empty() && words.len() <= 4096,
-            "请稍等，正在处理前面的指令"
+            "{}",
+            tr!("computer.update_busy")
         );
         if queue.last().is_none_or(|s| s != words) {
             queue.push(words.to_owned());
@@ -337,12 +344,13 @@ fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
         (Some(s), Some(e)) if e >= s => &cleaned[s..=e],
         _ => cleaned.as_str(),
     };
-    serde_json::from_str(slice).context("模型没有返回有效的界面步骤，已停止")
+    serde_json::from_str(slice).context(tr!("computer.parse_invalid_step"))
 }
 fn running(mode: &watch::Receiver<Mode>) -> Result<()> {
     ensure!(
         !mode.has_changed().unwrap_or(true),
-        "已停止，未下发后续动作"
+        "{}",
+        tr!("computer.stopped")
     );
     Ok(())
 }
@@ -351,7 +359,7 @@ fn status(emit: &Emit, text: &str) {
 }
 
 type HudStepMeta = (
-    &'static str,
+    String,
     Option<[u16; 2]>,
     Option<[u16; 2]>,
     Option<[u16; 2]>,
@@ -362,28 +370,62 @@ fn hud_step_meta(step: &Step) -> HudStepMeta {
     match step {
         Step::Click { point, modifiers } => (
             if modifiers.is_empty() {
-                "点击"
+                tr!("computer.badge_click")
             } else {
-                "组合点击"
+                tr!("computer.badge_combo_click")
             },
             Some(*point),
             None,
             None,
             (!modifiers.is_empty()).then(|| modifiers.join("+")),
         ),
-        Step::DoubleClick { point } => ("双击", Some(*point), None, None, None),
-        Step::RightClick { point } => ("右键", Some(*point), None, None, None),
-        Step::MiddleClick { point } => ("中键", Some(*point), None, None, None),
-        Step::Move { point } => ("移动", Some(*point), None, None, None),
-        Step::Scroll { point, lines, .. } => (
-            if *lines >= 0 { "上滚" } else { "下滚" },
+        Step::DoubleClick { point } => (
+            tr!("computer.badge_double_click"),
             Some(*point),
             None,
             None,
             None,
         ),
-        Step::Drag { from, to, .. } => ("拖动", None, Some(*from), Some(*to), None),
-        Step::Press { keys } => ("按键", None, None, None, Some(keys.clone())),
+        Step::RightClick { point } => (
+            tr!("computer.badge_right_click"),
+            Some(*point),
+            None,
+            None,
+            None,
+        ),
+        Step::MiddleClick { point } => (
+            tr!("computer.badge_middle_click"),
+            Some(*point),
+            None,
+            None,
+            None,
+        ),
+        Step::Move { point } => (tr!("computer.badge_move"), Some(*point), None, None, None),
+        Step::Scroll { point, lines, .. } => (
+            if *lines >= 0 {
+                tr!("computer.badge_scroll_up")
+            } else {
+                tr!("computer.badge_scroll_down")
+            },
+            Some(*point),
+            None,
+            None,
+            None,
+        ),
+        Step::Drag { from, to, .. } => (
+            tr!("computer.badge_drag"),
+            None,
+            Some(*from),
+            Some(*to),
+            None,
+        ),
+        Step::Press { keys } => (
+            tr!("computer.badge_key"),
+            None,
+            None,
+            None,
+            Some(keys.clone()),
+        ),
         Step::Type { text } => {
             let short: String = text.chars().take(24).collect();
             let preview = if text.chars().count() > 24 {
@@ -391,13 +433,13 @@ fn hud_step_meta(step: &Step) -> HudStepMeta {
             } else {
                 short
             };
-            ("输入", None, None, None, Some(preview))
+            (tr!("computer.badge_type"), None, None, None, Some(preview))
         }
-        Step::SetField(_) => ("填写字段", None, None, None, None),
-        Step::NumericFields(_) => ("数值参数", None, None, None, None),
-        Step::ExchangePath { .. } => ("路径", None, None, None, None),
-        Step::Zoom { .. } => ("局部放大", None, None, None, None),
-        _ => ("步骤", None, None, None, None),
+        Step::SetField(_) => (tr!("computer.badge_field"), None, None, None, None),
+        Step::NumericFields(_) => (tr!("computer.badge_numbers"), None, None, None, None),
+        Step::ExchangePath { .. } => (tr!("computer.badge_path"), None, None, None, None),
+        Step::Zoom { .. } => (tr!("computer.badge_zoom"), None, None, None, None),
+        _ => (tr!("computer.badge_step"), None, None, None, None),
     }
 }
 
@@ -405,13 +447,18 @@ struct InputWindow<'a>(&'a Emit);
 impl<'a> InputWindow<'a> {
     /// Demote DCC Buddy's own floating window synchronously before reading a
     /// pre-input frame or dispatching mouse/keyboard input to `target_rect`.
-    async fn acquire(emit: &'a Emit, updates: &Updates, target_rect: Option<[i32; 4]>) -> Self {
+    async fn acquire(
+        emit: &'a Emit,
+        updates: &Updates,
+        target_rect: Option<[i32; 4]>,
+    ) -> Result<Self> {
         let seq = updates.next_yield_seq();
+        let guard = Self(emit);
         emit(json!({"op":"computer_yield","active":true,"seq":seq,"rect":target_rect}));
-        updates.wait_yield_ack(seq).await;
+        updates.wait_yield_ack(seq).await?;
         #[cfg(windows)]
         sleep(Duration::from_millis(45)).await;
-        Self(emit)
+        Ok(guard)
     }
 }
 impl Drop for InputWindow<'_> {
@@ -452,12 +499,28 @@ async fn reclaim_self_focus(
         return Ok(());
     };
     running(mode)?;
-    let _ = lease
+    match lease
         .call("change_window_state", json!({"operation":"activate"}))
-        .await;
-    sleep(Duration::from_millis(140)).await;
-    crate::timing::mark("self_focus_returned");
-    crate::diag::record("focus.self_returned", json!({"reason": reason}));
+        .await
+    {
+        Ok(res) if res["success"] != false => {
+            sleep(Duration::from_millis(140)).await;
+            crate::timing::mark("self_focus_returned");
+            crate::diag::record("focus.self_returned", json!({"reason": reason}));
+        }
+        Ok(res) => {
+            crate::diag::record(
+                "focus.self_return_failed",
+                json!({"reason": reason, "success": res["success"], "status": res["status"]}),
+            );
+        }
+        Err(err) => {
+            crate::diag::record(
+                "focus.self_return_failed",
+                json!({"reason": reason, "error": crate::diag::preview(&err.to_string(), 160)}),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -502,9 +565,35 @@ impl Turn<'_> {
             "focus.recovered",
             json!({"attempt": self.focus_recoveries, "input_maybe_sent": maybe_sent}),
         );
-        status(self.emit, "窗口焦点被切走，已重新聚焦，继续执行");
+        status(self.emit, &tr!("computer.focus_recovered"));
         history.push(focus_recovery_note(maybe_sent).to_owned());
         Ok(true)
+    }
+}
+
+fn ensure_cursor_not_taken_over(anchor: Option<(i32, i32)>, step: usize, sub: usize) -> Result<()> {
+    if cursor_moved_by_user(anchor) {
+        timing::mark("human_cursor_takeover");
+        crate::diag::record("computer.human_takeover", json!({"step": step, "sub": sub}));
+        bail!("{}", tr!("computer.human_takeover"));
+    }
+    Ok(())
+}
+
+fn stale_view_reason(
+    changed_goal: bool,
+    same_window: bool,
+    same_surface: bool,
+    cur_is_post_step: bool,
+) -> Option<&'static str> {
+    if changed_goal {
+        Some("stale_goal")
+    } else if !same_window {
+        Some("stale_window")
+    } else if cur_is_post_step && !same_surface {
+        Some("stale_pixels")
+    } else {
+        None
     }
 }
 
@@ -599,6 +688,14 @@ fn looks_like_pure_question(text: &str) -> bool {
 /// round-trip whenever the user explicitly names a known app to open/control or
 /// directs an unambiguous action at the current foreground window.
 #[cfg(test)]
+fn fast_route_catalog_name(canonical: &'static str) -> &'static str {
+    match canonical {
+        "3dsmax" => "3ds Max",
+        other => other,
+    }
+}
+
+#[cfg(test)]
 fn fast_route_local(
     goal: &str,
     windows: &[Target],
@@ -625,7 +722,8 @@ fn fast_route_local(
         if let Some(rest) = lower.strip_prefix(prefix)
             && let Some(canonical) = match_known_app_prefix(rest)
         {
-            if decision::allowed_application(canonical).is_err() {
+            let catalog_name = fast_route_catalog_name(canonical);
+            if decision::allowed_application(catalog_name).is_err() {
                 return None;
             }
             let already_open = windows
@@ -634,7 +732,7 @@ fn fast_route_local(
             return Some(Destination {
                 controls: Vec::new(),
                 edit: None,
-                app: canonical.to_owned(),
+                app: catalog_name.to_owned(),
                 launch: !already_open,
                 goal: trimmed.to_owned(),
                 ask: String::new(),
@@ -646,7 +744,7 @@ fn fast_route_local(
     for prefix in ["帮我在", "请在", "在", "切换到", "切到", "回到"] {
         if let Some(rest) = lower.strip_prefix(prefix)
             && let Some(canonical) = match_known_app_prefix(rest)
-            && decision::allowed_application(canonical).is_ok()
+            && decision::allowed_application(fast_route_catalog_name(canonical)).is_ok()
             && windows
                 .iter()
                 .any(|w| decision::process(&w.app_name) == canonical)
@@ -654,7 +752,7 @@ fn fast_route_local(
             return Some(Destination {
                 controls: Vec::new(),
                 edit: None,
-                app: canonical.to_owned(),
+                app: fast_route_catalog_name(canonical).to_owned(),
                 launch: false,
                 goal: trimmed.to_owned(),
                 ask: String::new(),
@@ -748,7 +846,7 @@ impl Turn<'_> {
             let c = self.agent.host.connect().await?;
             return tokio::select! {
                 biased;
-                _=self.mode.changed()=>bail!("已停止等待原声任务"),
+                _=self.mode.changed()=>bail!("{}", tr!("computer.audio_wait_stopped")),
                 reply=self.agent.audio_session.turn(&c,&self.agent.choice,prompt,self.opening_wave.take(),Some(data))=>reply
             };
         }
@@ -792,7 +890,7 @@ impl Turn<'_> {
                 let c = self.agent.host.connect().await?;
                 let result = tokio::select! {
                     biased;
-                    _=self.mode.changed()=>bail!("已停止听取指令"),
+                    _=self.mode.changed()=>bail!("{}", tr!("computer.audio_listen_stopped")),
                     r=self.agent.audio_session.turn(&c,&self.agent.choice,ROUTE,Some(wave),None)=>r?,
                 };
                 let desired: Destination = parse(&result)?;
@@ -803,7 +901,8 @@ impl Turn<'_> {
                 let dest: Destination = parse(&route)?;
                 ensure!(
                     !dest.goal.trim().is_empty() || !dest.ask.is_empty(),
-                    "实时决定缺少请求，未操作窗口"
+                    "{}",
+                    tr!("computer.live_missing_goal")
                 );
                 // Preserve the LLM's ASR-corrected goal whenever provided.
                 self.goal = if dest.goal.trim().is_empty() {
@@ -837,7 +936,9 @@ impl Turn<'_> {
                     .await?;
                     match classified.kind {
                         crate::duplex::DuplexKind::Ignore => return Ok(SelectRoute::Ignored),
-                        crate::duplex::DuplexKind::Stop => bail!("已按你的口令停止"),
+                        crate::duplex::DuplexKind::Stop => {
+                            bail!("{}", tr!("computer.duplex_stop"))
+                        }
                         crate::duplex::DuplexKind::Reply => {
                             let msg = if classified.reply.is_empty() {
                                 classified.goal
@@ -845,13 +946,13 @@ impl Turn<'_> {
                                 classified.reply
                             };
                             return Ok(SelectRoute::Reply(if msg.is_empty() {
-                                "我在，需要操作哪个窗口直接告诉我。".into()
+                                tr!("computer.duplex_reply_default")
                             } else {
                                 msg
                             }));
                         }
                         crate::duplex::DuplexKind::Undo => {
-                            bail!("请直接说“撤回”或点击底部「↶ 撤回」回退上一步")
+                            bail!("{}", tr!("computer.duplex_undo_hint"))
                         }
                         crate::duplex::DuplexKind::Execute
                         | crate::duplex::DuplexKind::Amend
@@ -881,7 +982,8 @@ impl Turn<'_> {
         }
         ensure!(
             !self.goal.trim().is_empty() && self.goal.len() <= 4096,
-            "请说出完整的应用和目标"
+            "{}",
+            tr!("computer.goal_missing")
         );
         running(self.mode)?;
         let mut windows = match windows_prefetched {
@@ -898,12 +1000,17 @@ impl Turn<'_> {
             })
             .or(routing.known);
         if let Some(target) = routing.only {
-            let w = windows.pop().context("指定窗口已经关闭")?;
-            ensure!((w.pid, w.window_id) == target, "目标已变化");
+            let w = windows.pop().context(tr!("computer.app_closed"))?;
+            ensure!(
+                (w.pid, w.window_id) == target,
+                "{}",
+                tr!("computer.app_changed")
+            );
             if !dest.app.is_empty() {
                 ensure!(
                     decision::choose(std::slice::from_ref(&w), &dest.app, current).is_ok(),
-                    "请求超出了指定应用"
+                    "{}",
+                    tr!("computer.app_outside_scope")
                 )
             }
             return Ok(SelectRoute::Target(w, None));
@@ -926,12 +1033,13 @@ impl Turn<'_> {
                 .iter()
                 .any(|w| decision::process(&w.app_name) == name
                     || crate::intent::normalize(&w.title).contains(&name)),
-            "有多个目标，请指定应用或文档"
+            "{}",
+            tr!("computer.app_multiple_targets")
         );
         let app = decision::installed(&dest.app).await?;
         self.updates.wait(self.mode).await?;
         running(self.mode)?;
-        status(self.emit, "正在打开应用，后续任务已保留");
+        status(self.emit, &tr!("computer.app_opening"));
         let pid = cua::launch_for_task(&app).await?;
         timing::mark("launched");
         Ok(SelectRoute::Target(
@@ -957,9 +1065,9 @@ impl Turn<'_> {
             } else {
                 last = None
             }
-            tokio::select! {_=self.mode.changed()=>bail!("已停止等待应用"),_=sleep(Duration::from_millis(430))=>{}}
+            tokio::select! {_=self.mode.changed()=>bail!("{}", tr!("computer.app_wait_stopped")),_=sleep(Duration::from_millis(430))=>{}}
         }
-        bail!("已请求打开应用，未取得唯一稳定的主窗口，后续操作未执行")
+        bail!("{}", tr!("computer.app_wait_failed"))
     }
     async fn work(
         &mut self,
@@ -971,12 +1079,14 @@ impl Turn<'_> {
         let state = lease.call("get_window_state", json!({})).await?;
         ensure!(
             state["state"]["exists"] == true && state["state"]["minimized"] != true,
-            "请还原目标窗口"
+            "{}",
+            tr!("computer.focus_window_minimized")
         );
         if state["state"]["foreground"] != true {
             ensure!(
                 !cfg!(target_os = "linux"),
-                "请将授权的 X11 窗口置于前台，当前版本不能代为激活"
+                "{}",
+                tr!("computer.focus_x11_activate_hint")
             );
             running(self.mode)?;
             lease
@@ -1010,10 +1120,11 @@ impl Turn<'_> {
             ensure!(
                 started.elapsed()
                     < Duration::from_secs(if self.exchange.is_some() { 1200 } else { 360 }),
-                "已达到本轮时间上限，停止后续输入"
+                "{}",
+                tr!("computer.limit_time")
             );
             self.updates.merge(&mut self.goal);
-            ensure!(self.goal.len() <= 8192, "本轮指令过长，已停止");
+            ensure!(self.goal.len() <= 8192, "{}", tr!("computer.goal_too_long"));
             if let Some(stage) = self.exchange.as_mut()
                 && stage
                     .follow(
@@ -1036,7 +1147,7 @@ impl Turn<'_> {
             }
             let frame = {
                 let _clear = if self.exchange.is_some() || (after_input.is_none() && hud_started) {
-                    Some(InputWindow::acquire(self.emit, &self.updates, None).await)
+                    Some(InputWindow::acquire(self.emit, &self.updates, None).await?)
                 } else {
                     None
                 };
@@ -1093,7 +1204,7 @@ impl Turn<'_> {
                     cached_jpeg = None;
                 }
                 if !was_reply {
-                    ensure!(unchanged < 3, "多次操作未见画面变化，已停止");
+                    ensure!(unchanged < 3, "{}", tr!("computer.no_change_too_many"));
                     history.push(
                         if diff {
                             "The window changed."
@@ -1131,7 +1242,7 @@ impl Turn<'_> {
             if let Some(roi) = active_roi {
                 let [x1, y1, x2, y2] = roi.norm;
                 prompt.push_str(&format!(
-                    "\nACTIVE_ZOOM_ROI: [{x1},{y1}..{x2},{y2}]. The attached image is a 1:1 native-resolution zoomed crop of that region; output 0..999 coordinates relative to this zoomed image (the host maps them back to full-window pixels automatically), or use `R zoom 0 0 999 999 \"返回全景\"` to zoom out."
+                    "\nACTIVE_ZOOM_ROI: [{x1},{y1}..{x2},{y2}]. The attached image is a 1:1 native-resolution zoomed crop of that region; output 0..999 coordinates relative to this zoomed image (the host maps them back to full-window pixels automatically), or use `R zoom 0 0 999 999 \"返回全景\"` to zoom out." // i18n-allow
                 ));
             }
             if *actions == 0 {
@@ -1140,7 +1251,7 @@ impl Turn<'_> {
                     prompt.push_str(" The audio is the original request. The text is a tentative transcript. Preserve the full spoken task and all numbers. If the task is ambiguous, ask.");
                 }
             }
-            status(self.emit, &format!("正在查看窗口 · 第 {i} 步"));
+            status(self.emit, &tr!("computer.inspecting", i = i));
             if let Some(stage) = &self.exchange {
                 stage.instruct(&mut prompt, &lease.target)?;
             }
@@ -1185,7 +1296,10 @@ impl Turn<'_> {
             } else {
                 Vec::new()
             };
-            let next = plan.into_iter().next().context("模型未返回有效步骤")?;
+            let next = plan
+                .into_iter()
+                .next()
+                .context(tr!("computer.model_no_valid_step"))?;
             let turn_note = next
                 .note
                 .clone()
@@ -1211,7 +1325,8 @@ impl Turn<'_> {
                 let message = message.trim();
                 ensure!(
                     !message.is_empty() && message.len() < 500,
-                    "回复内容无效，已暂停"
+                    "{}",
+                    tr!("computer.reply_invalid")
                 );
                 if !*continue_task {
                     if !self.updates.seal_if_idle() {
@@ -1219,7 +1334,11 @@ impl Turn<'_> {
                     }
                     return Ok((message.to_owned(), false));
                 }
-                ensure!(consecutive_replies < 2, "连续对话未推进操作，已暂停");
+                ensure!(
+                    consecutive_replies < 2,
+                    "{}",
+                    tr!("computer.reply_too_many")
+                );
                 consecutive_replies += 1;
                 (self.emit)(json!({"op":"assistant","message":message}));
                 status(self.emit, message);
@@ -1236,18 +1355,19 @@ impl Turn<'_> {
                 let app = next
                     .requested_app
                     .as_deref()
-                    .context("未能核对指令中的应用，未执行")?
+                    .context(tr!("computer.app_not_verified"))?
                     .trim();
                 if !app.is_empty() {
                     decision::allowed_application(app)?;
                     decision::choose(std::slice::from_ref(&lease.target), app, None)
-                        .context("指令与授权窗口不匹配，未执行")?;
+                        .context(tr!("computer.app_mismatch"))?;
                 }
             }
             if let Step::Done { evidence } = &next.step {
                 ensure!(
                     !evidence.trim().is_empty() && evidence.len() < 1000,
-                    "未获得可检查的结果说明"
+                    "{}",
+                    tr!("computer.done_no_evidence")
                 );
                 let latest = frame.refresh(lease).await?;
                 running(self.mode)?;
@@ -1258,10 +1378,13 @@ impl Turn<'_> {
                     continue;
                 }
                 if *actions == 0 {
-                    return Ok((format!("当前画面 · {evidence}"), false));
+                    return Ok((
+                        tr!("computer.done_current_view", evidence = evidence),
+                        false,
+                    ));
                 }
-                ensure!(changed, "未能从目标窗口回读变化，需核对实际结果");
-                return Ok((format!("画面复核 · {evidence}"), true));
+                ensure!(changed, "{}", tr!("computer.done_no_change"));
+                return Ok((tr!("computer.done_verified", evidence = evidence), true));
             }
             if let Step::Zoom { rect } = next.step {
                 let roi = frame::RoiCrop { norm: rect };
@@ -1271,7 +1394,7 @@ impl Turn<'_> {
                 } else {
                     active_roi = Some(roi);
                     crate::diag::record("computer.roi_zoom", json!({"rect": rect}));
-                    status(self.emit, &format!("局部高清放大 · {}", next.purpose));
+                    status(self.emit, &tr!("computer.roi_zoom", purpose = next.purpose));
                     history.push(format!(
                         "Step {i}: Zoomed into ROI [{},{}..{},{}] ({}).",
                         rect[0], rect[1], rect[2], rect[3], next.purpose
@@ -1292,12 +1415,13 @@ impl Turn<'_> {
             }
             ensure!(
                 next.routine(),
-                "这一步需要你核对，已暂停 · {}",
-                next.purpose
+                "{}",
+                tr!("computer.review_needed", purpose = next.purpose)
             );
             ensure!(
                 next.step.respects_user_limit(&self.goal, &next.purpose),
-                "这一步超出仅移动指针的要求，未执行"
+                "{}",
+                tr!("computer.limit_hover_only")
             );
             if let Step::NumericFields(fields) = &next.step {
                 status(self.emit, &next.purpose);
@@ -1306,7 +1430,7 @@ impl Turn<'_> {
                     "phase": "acting",
                     "step": i,
                     "note": next.purpose,
-                    "badge": "数值参数",
+                    "badge": tr!("computer.badge_numbers"),
                     "rect": frame.rect,
                 }));
                 fields.apply(self, lease, &frame, actions, probe).await?;
@@ -1328,7 +1452,11 @@ impl Turn<'_> {
             }
             drop(probe);
             if let Step::SetField(edit) = &next.step {
-                ensure!(self.exchange.is_none(), "跨应用传输只接受可见的键鼠操作");
+                ensure!(
+                    self.exchange.is_none(),
+                    "{}",
+                    tr!("computer.session_pointer_mode_only")
+                );
                 let mut target = lease.target.clone();
                 target.title = frame.title.clone();
                 status(self.emit, &next.purpose);
@@ -1337,7 +1465,7 @@ impl Turn<'_> {
                     "phase": "acting",
                     "step": i,
                     "note": next.purpose,
-                    "badge": "填写字段",
+                    "badge": tr!("computer.badge_field"),
                     "rect": frame.rect,
                 }));
                 match edit.apply(self, target, lease, &frame).await? {
@@ -1372,19 +1500,21 @@ impl Turn<'_> {
                 crate::diag::record("computer.burst", json!({"steps": burst_len}));
             }
             let mut cur_frame = frame;
+            let mut cur_is_post_step = true;
             let mut burst_aborted = false;
             for (sub_idx, step_item) in burst_steps.into_iter().enumerate() {
                 running(self.mode)?;
                 ensure!(
                     step_item.routine(),
-                    "这一步需要你核对，已暂停 · {}",
-                    step_item.purpose
+                    "{}",
+                    tr!("computer.review_needed", purpose = step_item.purpose)
                 );
                 ensure!(
                     step_item
                         .step
                         .respects_user_limit(&self.goal, &step_item.purpose),
-                    "这一步超出仅移动指针的要求，未执行"
+                    "{}",
+                    tr!("computer.limit_hover_only")
                 );
                 if matches!(step_item.step, Step::Wait) {
                     sleep(Duration::from_millis(180)).await;
@@ -1400,7 +1530,7 @@ impl Turn<'_> {
                     _ => step_item.step.input(cur_frame.size, &self.goal)?,
                 };
                 if sub_idx == 0 && unchanged > 0 && last_action.as_ref() == Some(&action) {
-                    bail!("界面未变化，已阻止重复输入")
+                    bail!("{}", tr!("computer.no_change_repeat_blocked"))
                 }
                 // Show trajectory / reticle / keycap / checklist note briefly on the
                 // click-through overlay BEFORE yielding for dcc-cua physical dispatch.
@@ -1421,19 +1551,12 @@ impl Turn<'_> {
                 if !timing::enabled() {
                     sleep(Duration::from_millis(if sub_idx == 0 { 160 } else { 90 })).await;
                 }
-                if cursor_moved_by_user(cursor_anchor) {
-                    timing::mark("human_cursor_takeover");
-                    crate::diag::record(
-                        "computer.human_takeover",
-                        json!({"step": i, "sub": sub_idx}),
-                    );
-                    bail!("检测到你手动移动鼠标，已自动暂停，避免抢控");
-                }
+                ensure_cursor_not_taken_over(cursor_anchor, i, sub_idx)?;
                 // Reasoning does not grant input. Synchronously demote our own
                 // floating HUD before replacing the observation and dispatching so
                 // dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
                 let clear =
-                    InputWindow::acquire(self.emit, &self.updates, Some(cur_frame.rect)).await;
+                    InputWindow::acquire(self.emit, &self.updates, Some(cur_frame.rect)).await?;
                 reclaim_self_focus(lease, self.mode, true).await?;
                 let fresh = match cur_frame.refresh(lease).await {
                     Ok(fresh) => fresh,
@@ -1445,23 +1568,21 @@ impl Turn<'_> {
                 };
                 running(self.mode)?;
                 let changed_goal = self.updates.merge(&mut self.goal);
-                if changed_goal
-                    || (sub_idx == 0 && !cur_frame.same_surface(&fresh))
-                    || !cur_frame.same_window(&fresh)
-                {
-                    timing::mark(if changed_goal {
-                        "stale_goal"
-                    } else if !cur_frame.same_window(&fresh) {
-                        "stale_window"
-                    } else {
-                        "stale_pixels"
-                    });
+                if let Some(reason) = stale_view_reason(
+                    changed_goal,
+                    cur_frame.same_window(&fresh),
+                    cur_frame.same_surface(&fresh),
+                    cur_is_post_step,
+                ) {
+                    timing::mark(reason);
                     timing::mark("stale_step_discarded");
                     history
                         .push("No input sent: task or view changed. Inspect the new frame.".into());
                     burst_aborted = true;
                     break;
                 }
+                // Recheck cursor takeover after yield ack, focus reclaim, and frame refresh.
+                ensure_cursor_not_taken_over(cursor_anchor, i, sub_idx)?;
                 status(self.emit, &step_item.purpose);
                 last_action = Some(action.clone());
                 self.input_attempted = true;
@@ -1489,11 +1610,17 @@ impl Turn<'_> {
                         break;
                     }
                     Err(e) if e.is::<cua::FocusLeft>() => return Err(e),
-                    Err(e) => return Err(anyhow::anyhow!("本次输入未获回执，不会重试 · {e}")),
+                    Err(e) => {
+                        return Err(anyhow::anyhow!(
+                            "{}",
+                            tr!("computer.receipt_uncertain", err = e)
+                        ));
+                    }
                 };
                 ensure!(
                     receipt["success"] == true && receipt["status"] == "succeeded",
-                    "此次输入未获确认，已停止"
+                    "{}",
+                    tr!("computer.receipt_not_confirmed")
                 );
                 self.focus_recoveries = 0;
                 if self.exchange.is_some() {
@@ -1526,6 +1653,10 @@ impl Turn<'_> {
                 }
                 let post = if self.exchange.is_none() {
                     Some(Frame::after(lease, receipt, &fresh).await?)
+                } else if sub_idx + 1 < burst_len {
+                    // Read the post-action frame before the next burst substep so
+                    // stale_view_reason compares against the actual post-step surface.
+                    Some(Frame::read(lease).await?)
                 } else {
                     None
                 };
@@ -1557,8 +1688,10 @@ impl Turn<'_> {
                             changed = true;
                         }
                         cur_frame = next_frame;
+                        cur_is_post_step = true;
                     } else {
                         cur_frame = fresh;
+                        cur_is_post_step = false;
                     }
                 } else {
                     after_input = post;
@@ -1569,7 +1702,7 @@ impl Turn<'_> {
                 continue;
             }
         }
-        bail!("已达到 {limit} 步操作上限，结果待核实")
+        bail!("{}", tr!("computer.limit_steps", limit = limit))
     }
 }
 pub async fn run_decision(
@@ -1581,7 +1714,11 @@ pub async fn run_decision(
     emit: &Emit,
     mut preview: Option<Preview>,
 ) -> Result<decision::Decision> {
-    ensure!(!crate::host::local_only(), "仅限本机，不发送窗口画面");
+    ensure!(
+        !crate::host::local_only(),
+        "{}",
+        tr!("computer.local_only_no_screen")
+    );
     let mut turn = Turn {
         agent,
         emit,
@@ -1594,7 +1731,7 @@ pub async fn run_decision(
         goal: String::new(),
         exchange: None,
     };
-    status(emit, "正在理解意图与目标窗口");
+    status(emit, &tr!("computer.understanding"));
     let (mut target, mut started) = match turn.select(goal, routing).await? {
         SelectRoute::Ignored => return Ok(decision::Decision::Ignored),
         SelectRoute::Reply(reply) => return Ok(decision::Decision::Reply(reply)),
@@ -1619,7 +1756,7 @@ pub async fn run_decision(
             let outcome = turn.work(&mut lease, &mut actions, warm).await;
             let stopped = lease.stop().await;
             if stopped.is_err() {
-                emit(json!({"op":"warning","message":"目标窗口授权释放未获确认，请核对"}))
+                emit(json!({"op":"warning","message":tr!("computer.lease_release_unconfirmed")}))
             }
             outcome
         }
@@ -1657,7 +1794,11 @@ mod tests {
     fn live_interjections_never_stop_the_running_task() {
         assert_eq!(
             interjection(r#"{"app":"Chrome","launch":true,"goal":"搜索 dcc mcp","ask":""}"#),
-            Interjection::Task("在 Chrome 中搜索 dcc mcp".into())
+            Interjection::Task(tr!(
+                "computer.interjection_task",
+                app = "Chrome",
+                goal = "搜索 dcc mcp"
+            ))
         );
         assert_eq!(
             interjection(r#"{"app":"","launch":false,"goal":"","ask":"Maya 还在加载插件，稍等"}"#),
@@ -1764,7 +1905,9 @@ mod tests {
                 });
             }
         });
-        let guard = InputWindow::acquire(&emit, &updates, Some([10, 20, 1280, 720])).await;
+        let guard = InputWindow::acquire(&emit, &updates, Some([10, 20, 1280, 720]))
+            .await
+            .unwrap();
         assert_eq!(updates.yield_done.load(Ordering::Acquire), 1);
         drop(guard);
         let events = seen.lock().unwrap();
@@ -1772,6 +1915,40 @@ mod tests {
         assert_eq!(events[0]["active"], true);
         assert_eq!(events[0]["rect"], json!([10, 20, 1280, 720]));
         assert_eq!(events[1]["active"], false);
+    }
+
+    #[tokio::test]
+    async fn input_window_times_out_and_releases_when_yield_ack_missing() {
+        let updates = Updates::default();
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_cb = seen.clone();
+        let emit: Emit = Arc::new(move |val| {
+            seen_cb.lock().unwrap().push(val);
+        });
+        let result = InputWindow::acquire(&emit, &updates, Some([0, 0, 800, 600])).await;
+        assert!(result.is_err());
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["active"], true);
+        assert_eq!(events[1]["active"], false);
+    }
+
+    #[test]
+    fn stale_view_reason_checks_surface_for_post_step_burst_frames() {
+        assert_eq!(
+            stale_view_reason(true, true, true, true),
+            Some("stale_goal")
+        );
+        assert_eq!(
+            stale_view_reason(false, false, false, false),
+            Some("stale_window")
+        );
+        assert_eq!(
+            stale_view_reason(false, true, false, true),
+            Some("stale_pixels")
+        );
+        assert_eq!(stale_view_reason(false, true, false, false), None);
+        assert_eq!(stale_view_reason(false, true, true, true), None);
     }
 
     #[tokio::test]
@@ -1838,5 +2015,28 @@ mod tests {
 
         // Pure questions must still go through the planner LLM.
         assert!(fast_route_local("这是什么软件？", &[blender], Some((101, 202))).is_none());
+    }
+
+    #[test]
+    fn fast_route_local_emits_catalog_name_for_3ds_max() {
+        let launch_max = fast_route_local("打开 3ds Max", &[], None).expect("launch 3ds Max");
+        assert_eq!(launch_max.app, "3ds Max");
+        assert!(launch_max.launch);
+
+        let running_max = Target {
+            pid: 303,
+            window_id: 404,
+            title: "3ds Max 2027".into(),
+            app_name: "3dsmax.exe".into(),
+            class_name: String::new(),
+            owner_window_id: None,
+            bounds: None,
+            is_foreground: true,
+            minimized: false,
+        };
+        let existing_max = fast_route_local("打开 3ds Max", &[running_max], Some((303, 404)))
+            .expect("already open 3ds Max");
+        assert_eq!(existing_max.app, "3ds Max");
+        assert!(!existing_max.launch);
     }
 }

@@ -38,17 +38,23 @@ fn capture(state: &Value, editor: &Target) -> Result<Option<Capture>> {
             && inventory.get("refusal_reason") == Some(&Value::Null)
             && inventory["root_window_handle"] == editor.window_id
             && inventory["process_id"] == editor.pid,
-        "菜单与原窗口不匹配"
+        "{}",
+        tr!("computer.menu_no_match")
     );
-    let entries = inventory["candidates"].as_array().context("没有菜单候选")?;
+    let entries = inventory["candidates"]
+        .as_array()
+        .context(tr!("computer.menu_candidate_missing"))?;
     let mut selected = entries.iter().filter(|row| row["window_handle"] == hwnd);
-    let item = selected.next().context("未核实菜单捕获窗口")?;
+    let item = selected
+        .next()
+        .context(tr!("computer.menu_capture_unverified"))?;
     ensure!(
         selected.next().is_none()
             && item["visible"] == true
             && item["minimized"] == false
             && item["process_id"] == editor.pid,
-        "菜单身份不唯一"
+        "{}",
+        tr!("computer.menu_identity_unique")
     );
     let instance = &item["instance"];
     let root = &state["native_instance"];
@@ -56,7 +62,7 @@ fn capture(state: &Value, editor: &Target) -> Result<Option<Capture>> {
         instance[key]
             .as_u64()
             .filter(|n| *n != 0)
-            .context("菜单缺少实例标识")
+            .context(tr!("computer.menu_instance_missing"))
     };
     let created = positive("process_creation_time_100ns")?;
     let thread = positive("window_thread_id")?;
@@ -65,10 +71,15 @@ fn capture(state: &Value, editor: &Target) -> Result<Option<Capture>> {
             && root["window_thread_id"] == thread
             && (instance["owner_window_handle"] == 0
                 || instance["owner_window_handle"] == editor.window_id),
-        "菜单属于其他窗口或线程"
+        "{}",
+        tr!("computer.menu_other_window")
     );
     let bounds: [i32; 4] = serde_json::from_value(item["visible_bounds"].clone())?;
-    ensure!(bounds[2] > 0 && bounds[3] > 0, "菜单不可见");
+    ensure!(
+        bounds[2] > 0 && bounds[3] > 0,
+        "{}",
+        tr!("computer.menu_invisible")
+    );
     Ok(Some(Capture {
         hwnd,
         created,
@@ -85,12 +96,12 @@ fn selected_export(label: &str) -> bool {
         "exportselection"
             | "exportselected"
             | "exportselectedobjects"
-            | "导出当前选择"
-            | "导出所选"
-            | "导出所选对象"
-            | "导出选中项"
-            | "匯出所選項目"
-            | "選択項目の書き出し"
+            | "导出当前选择" // i18n-allow
+            | "导出所选" // i18n-allow
+            | "导出所选对象" // i18n-allow
+            | "导出选中项" // i18n-allow
+            | "匯出所選項目" // i18n-allow
+            | "選択項目の書き出し" // i18n-allow
     )
 }
 
@@ -107,14 +118,17 @@ fn selector<'a>(tree: &'a Value, menu: &Target, proof: &Capture) -> Result<&'a V
             && tree["root"]["accessibility_available"] == true
             && tree["root"]["truncated"] == false
             && tree["root"]["degraded"] != true,
-        "菜单控件不完整"
+        "{}",
+        tr!("computer.menu_tree_incomplete")
     );
     let mut choices = tree["root"]["elements"]
         .as_array()
-        .context("没有菜单项")?
+        .context(tr!("computer.menu_missing_items"))?
         .iter()
         .filter(|e| e["role"] == "MenuItem" && e["name"].as_str().is_some_and(selected_export));
-    let item = choices.next().context("找不到导出所选对象的菜单项")?;
+    let item = choices
+        .next()
+        .context(tr!("computer.menu_export_missing"))?;
     ensure!(
         choices.next().is_none()
             && item["process_id"] == menu.pid
@@ -130,10 +144,15 @@ fn selector<'a>(tree: &'a Value, menu: &Target, proof: &Capture) -> Result<&'a V
             && item["element_token"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty()),
-        "未获得唯一的菜单操作权限"
+        "{}",
+        tr!("computer.menu_no_grant")
     );
     let [x, y, w, h] = proof.bounds.map(f64::from);
-    let get = |k: &str| item["bounds"][k].as_f64().context("菜单项缺少可见位置");
+    let get = |k: &str| {
+        item["bounds"][k]
+            .as_f64()
+            .context(tr!("computer.menu_bounds_missing"))
+    };
     let (left, top, width, height) = (get("x")?, get("y")?, get("width")?, get("height")?);
     ensure!(
         width > 0.
@@ -142,7 +161,8 @@ fn selector<'a>(tree: &'a Value, menu: &Target, proof: &Capture) -> Result<&'a V
             && top >= y
             && left + width <= x + w
             && top + height <= y + h,
-        "菜单项超出当前弹窗"
+        "{}",
+        tr!("computer.menu_too_large")
     );
     Ok(item)
 }
@@ -178,14 +198,14 @@ pub(super) async fn after_click(turn: &mut Turn<'_>, editor: &mut Lease) -> Resu
                     || w.owner_window_id == Some(editor.target.window_id))
                 && matches!(
                     crate::intent::normalize(&w.title).as_str(),
-                    "file" | "文件" | "檔案" | "ファイル"
+                    "file" | "文件" | "檔案" | "ファイル" // i18n-allow
                 )
         })
-        .context("当前为其他弹窗，未点击菜单")?;
+        .context(tr!("computer.menu_other_popup"))?;
     running(turn.mode)?;
     turn.exchange
         .as_mut()
-        .context("没有传输授权")?
+        .context(tr!("computer.menu_missing_transfer"))?
         .bind(popup, turn.mode, turn.emit)
         .await?;
     let mut menu = Lease::start(popup.clone(), Scope::Menu).await?;
@@ -195,17 +215,17 @@ pub(super) async fn after_click(turn: &mut Turn<'_>, editor: &mut Lease) -> Resu
         // Share the single permitted label, never recent file names or tokens.
         let prompt=format!("COMPUTER_USE. A native File menu appeared in the authorized source editor. The only available command opens a dialog: {}. Given the full task {} and your previous observations, are ALL and ONLY the requested objects now visibly selected, with the count and placements checked, ready to export? If unsure, return false. Return only {{\"selected_export\":true}} or {{\"selected_export\":false}}. No tool calls.",proposed["name"],serde_json::to_string(&turn.goal)?);
         let answer:Choice=parse(&turn.think(&prompt,None).await?)?;
-        ensure!(answer.selected_export,"智能体未选择导出，未操作菜单");
+        ensure!(answer.selected_export,"{}",tr!("computer.menu_no_selection"));
         let fresh=observe(&mut menu).await?;
         let item=selector(&fresh,popup,&proof)?;
         ensure!(fresh["observation_id"].is_string() && fresh["observation_id"]!=initial["observation_id"]
             && item["element_identity"]==proposed["element_identity"] && item["name"]==proposed["name"]
-            && item["bounds"]==proposed["bounds"],"菜单内容已变化");
+            && item["bounds"]==proposed["bounds"],"{}",tr!("computer.menu_changed"));
         let state=editor.call("get_window_state",json!({})).await?;
-        ensure!(capture(&state["state"],&editor.target)?.as_ref()==Some(&proof),"菜单已关闭或焦点变化");
+        ensure!(capture(&state["state"],&editor.target)?.as_ref()==Some(&proof),"{}",tr!("computer.menu_closed_or_unfocused"));
         running(turn.mode)?;
-        ensure!(!turn.updates.merge(&mut turn.goal),"请求已改变，未操作菜单");
-        status(turn.emit,"正在打开所选对象的导出窗口");
+        ensure!(!turn.updates.merge(&mut turn.goal),"{}",tr!("computer.exchange_goal_changed_no_reuse"));
+        status(turn.emit,&tr!("computer.menu_opening_export"));
         timing::mark("menu_dispatch_requested");
         let receipt=menu.call("execute_action",json!({"observation_id":fresh["observation_id"],
             "accessibility_state_id":fresh["accessibility_state_id"],
@@ -223,11 +243,11 @@ pub(super) async fn after_click(turn: &mut Turn<'_>, editor: &mut Lease) -> Resu
             }
             sleep(Duration::from_millis(110)).await;
         }
-        bail!("未核实新导出窗口，未重复操作菜单")
+        bail!("{}", tr!("computer.menu_dialog_unverified"))
     }.await;
     menu.stop()
         .await
-        .context("未确认菜单任务已释放，已停止传输")?;
+        .context(tr!("computer.menu_release_failed"))?;
     action
 }
 
@@ -242,7 +262,7 @@ fn dialog_appeared(editor: &Target, popup: u64, before: &[Target], current: &[Ta
             && t.is_foreground
             && !t.minimized
             && !before.iter().any(|prior| prior.window_id == t.window_id)
-            && ["export", "导出", "匯出", "書き出し"]
+            && ["export", "导出", "匯出", "書き出し"] // i18n-allow
                 .iter()
                 .any(|key| t.title.to_lowercase().contains(key))
     });

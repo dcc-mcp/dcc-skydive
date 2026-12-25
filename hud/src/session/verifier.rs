@@ -30,7 +30,7 @@ impl Readback {
                 let identity = preview(&action, &initial, None)?;
                 let id = initial["observation_id"]
                     .as_str()
-                    .context("缺少独立观察编号")?
+                    .context(tr!("computer.verifier_id_missing"))?
                     .to_owned();
                 drop(initial);
                 if publish.send(identity).is_err() {
@@ -65,7 +65,7 @@ impl Readback {
             // still takes a fresh read after the action.
             return Ok(None);
         };
-        ensure!(observed == *before, "两次观察的字段或原值不同，未覆盖内容");
+        ensure!(observed == *before, "{}", tr!("computer.verifier_mismatch"));
         Ok(Some(self.reader))
     }
 }
@@ -74,7 +74,7 @@ impl Ready {
         let (send, receive) = oneshot::channel();
         self.0
             .send(send)
-            .map_err(|_| anyhow::anyhow!("独立回读窗口已释放"))?;
+            .map_err(|_| anyhow::anyhow!("{}", tr!("computer.verifier_released")))?;
         crate::timing::mark("independent_read_requested");
         receive.await?
     }
@@ -90,7 +90,8 @@ async fn snapshot(lease: &mut Lease, prior: Option<&str>) -> Result<Value> {
             && tree["observation_id"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty() && Some(id) != prior),
-        "独立观察未能核实窗口或返回了旧内容"
+        "{}",
+        tr!("computer.verifier_unverified")
     );
     Ok(tree)
 }

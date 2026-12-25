@@ -25,22 +25,27 @@ pub(super) fn validate(action: &Action, tree: &Value, pid: u32) -> Result<()> {
             let mut names = std::collections::HashSet::new();
             let mut identities = std::collections::HashSet::new();
             for step in steps {
-                let label = step.label().ok_or_else(|| anyhow::anyhow!("缺少控件名"))?;
+                let label = step.label().ok_or_else(|| {
+                    anyhow::anyhow!("{}", tr!("computer.field_read_control_missing"))
+                })?;
                 validate(step, tree, pid)?;
                 let id = pick(tree, label)?["element_identity"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("控件身份不可核实"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("{}", tr!("computer.field_read_control_unverified"))
+                    })?;
                 ensure!(
                     names.insert(super::normalize(label)) && identities.insert(id),
-                    "控件重复或指向同一项，未继续"
+                    "{}",
+                    tr!("computer.field_read_control_dup")
                 );
             }
             return Ok(());
         }
         Action::Fill(label, _) => (label, "Edit"),
         Action::Check(label, _) => (label, "CheckBox"),
-        _ => anyhow::bail!("只允许核对文字字段或明确的复选框状态"),
+        _ => anyhow::bail!("{}", tr!("computer.field_read_only_text_or_check")),
     };
     let field = pick(tree, label)?;
     ensure!(
@@ -48,7 +53,8 @@ pub(super) fn validate(action: &Action, tree: &Value, pid: u32) -> Result<()> {
             && field["process_id"] == pid
             && field["policy_tier"] == "task_grant"
             && field["bounds_coordinate_mismatch"] == false,
-        "未能核实可编辑字段与授权窗口的对应关系"
+        "{}",
+        tr!("computer.field_read_unverified")
     );
     Ok(())
 }
@@ -68,7 +74,8 @@ impl Evidence {
         ensure!(
             matches!(cmd, Intent::Act(ref a) if a == &self.action)
                 && self.at.elapsed() < Duration::from_secs(20),
-            "预读已过期或与智能体决定不符，未执行"
+            "{}",
+            tr!("computer.field_read_stale")
         );
         Ok(Pending {
             action: self.action,
@@ -92,7 +99,7 @@ impl FieldRead {
             {
                 Ok(Scope::Form)
             }
-            _ => anyhow::bail!("此请求无法使用表单权限"),
+            _ => anyhow::bail!("{}", tr!("computer.field_read_scope_mismatch")),
         }
     }
 
@@ -125,7 +132,7 @@ impl FieldRead {
     ) -> Result<(Lease, Option<Evidence>)> {
         if Self::scope(&self.evidence.action)? != scope || !self.lease.target.same_window(target) {
             self.lease.stop().await?;
-            anyhow::bail!("字段授权与当前窗口不符，未执行")
+            anyhow::bail!("{}", tr!("computer.field_read_grant_mismatch"))
         }
         Ok((self.lease, Some(self.evidence)))
     }

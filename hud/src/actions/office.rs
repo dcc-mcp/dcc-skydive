@@ -16,11 +16,11 @@ pub enum Scope {
     Selection,
 }
 impl Scope {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Title => "当前页标题",
-            Self::Slide => "当前页普通文本框",
-            Self::Selection => "选中文字",
+            Self::Title => tr!("computer.actions_office_scope_title"),
+            Self::Slide => tr!("computer.actions_office_scope_slide"),
+            Self::Selection => tr!("computer.actions_office_scope_selection"),
         }
     }
 }
@@ -32,7 +32,8 @@ pub async fn request(
 ) -> Result<Value> {
     ensure!(
         t.app_name.eq_ignore_ascii_case("powerpnt.exe") && t.class_name == "PPTFrameClass",
-        "不是有效的演示文稿窗口"
+        "{}",
+        tr!("computer.actions_office_invalid_window")
     );
     let mut data = serde_json::to_vec(
         &json!({"hwnd":t.window_id,"pid":t.pid,"font":font,"scope":scope,"expected":expected,"apply":expected.is_some()}),
@@ -49,30 +50,31 @@ pub async fn request(
     child
         .stdin
         .take()
-        .context("未连接文稿适配器")?
+        .context(tr!("computer.actions_office_adapter_missing"))?
         .write_all(&data)
         .await?;
     let out = timeout(Duration::from_secs(15), child.wait_with_output())
         .await
-        .context("文稿服务超时，请核对结果")??;
+        .context(tr!("computer.actions_office_timeout"))??;
     let v: Value = serde_json::from_slice(&out.stdout)?;
     if !out.status.success() || v["ok"] != true {
         bail!(
             "{}",
             match v["error"].as_str().unwrap_or_default() {
-                "font_not_installed" => "未安装此字体，请换一个字体名",
-                "PowerPoint 0x800401E3" => "PowerPoint 未就绪，请检查应用权限或切回文稿后重试",
-                "select_text" => "请先选中需要修改的文字",
-                "no_title" => "该页没有标题占位符，可指定选中文字或当前页",
-                "read_only" => "当前演示文稿只读",
-                "no_text" => "此页没有可编辑的普通文本框",
-                _ => "演示文稿无响应或内容已变化，请核对当前页",
+                "font_not_installed" => tr!("computer.actions_office_err_font_not_installed"),
+                "PowerPoint 0x800401E3" => tr!("computer.actions_office_err_not_ready"),
+                "select_text" => tr!("computer.actions_office_err_select_text"),
+                "no_title" => tr!("computer.actions_office_err_no_title"),
+                "read_only" => tr!("computer.actions_office_err_read_only"),
+                "no_text" => tr!("computer.actions_office_err_no_text"),
+                _ => tr!("computer.actions_office_err_default"),
             }
         )
     }
     ensure!(
         v["pid"] == t.pid && v["hwnd"] == t.window_id && v["stamp"].is_string(),
-        "文稿标识不匹配"
+        "{}",
+        tr!("computer.actions_office_id_mismatch")
     );
     Ok(v)
 }
@@ -89,22 +91,27 @@ pub async fn apply(
         t,
         scope,
         font,
-        Some(expected["stamp"].as_str().context("文稿已改变")?),
+        Some(
+            expected["stamp"]
+                .as_str()
+                .context(tr!("computer.actions_office_changed"))?,
+        ),
     )
     .await?;
     let dispatch = start.elapsed();
     let check = Instant::now();
     let after = request(t, scope, font, None)
         .await
-        .context("已修改，文稿回读失败，请人工检查")?;
+        .context(tr!("computer.actions_office_readback_failed"))?;
     ensure!(
         after["matched"] == true
             && applied["matched"] == true
             && after["slide"] == expected["slide"]
             && after["count"] == expected["count"],
-        "字体回读未通过，请核对文稿，必要时撤销"
+        "{}",
+        tr!("computer.actions_office_font_readback_failed")
     );
     Ok(
-        json!({"verified":true,"message":format!("已核实第 {} 页 {} 处字体为 {font} · 未保存",after["index"],after["count"]),"dispatch":dispatch.as_millis(),"verify":check.elapsed().as_millis()}),
+        json!({"verified":true,"mutated":true,"message":tr!("computer.actions_office_verified", index = after["index"], count = after["count"], font = font),"dispatch":dispatch.as_millis(),"verify":check.elapsed().as_millis()}),
     )
 }

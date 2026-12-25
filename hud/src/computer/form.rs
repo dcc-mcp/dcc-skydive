@@ -31,7 +31,7 @@ impl Change {
 fn ordered_edits(words: &str) -> Option<(String, Action)> {
     // Speech punctuation around a clause separator must not become a field
     // value. Do not normalize the actual replacement text or drop a clause.
-    let normalized = words.replace("然后，", "然后").replace("然后,", "然后");
+    let normalized = words.replace("然后，", "然后").replace("然后,", "然后"); // i18n-allow
     let (app, Intent::Act(Action::Batch(mut steps)), _) = crate::mandarin::controls(&normalized)?
     else {
         return None;

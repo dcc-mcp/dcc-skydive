@@ -78,7 +78,7 @@ impl Preview {
             let mut windows = cua::matching_windows(Some(binding)).await?;
             let target = windows
                 .pop()
-                .ok_or_else(|| anyhow::anyhow!("已限定的窗口不可见"))?;
+                .ok_or_else(|| anyhow::anyhow!("{}", tr!("computer.preview_window_invisible")))?;
             decision::allowed_application(&target.app_name)?;
             let Some(ready) = claimed(&mut request) else {
                 return Ok(None);
@@ -153,7 +153,7 @@ impl Preview {
             }
             read.lease.stop().await?;
             timing::mark("field_preview_released");
-            ensure!(accepted.is_ok(), "字段预读已过期，未执行");
+            ensure!(accepted.is_ok(), "{}", tr!("computer.preview_expired"));
             Ok(None)
         });
         Self {
@@ -177,7 +177,7 @@ impl Preview {
                 }
                 return Ok(None);
             }
-            anyhow::bail!("窗口预读与授权目标不同");
+            anyhow::bail!("{}", tr!("computer.preview_mismatch"));
         }
         let strict = self.strict;
         let Some(mut prepared) = (match self.finish().await {
@@ -192,7 +192,7 @@ impl Preview {
             if !strict {
                 return Ok(None);
             }
-            anyhow::bail!("预读期间窗口已变化，未发送画面或操作");
+            anyhow::bail!("{}", tr!("computer.preview_target_changed"));
         }
         Ok(Some(prepared))
     }
