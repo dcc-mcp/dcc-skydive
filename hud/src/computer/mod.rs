@@ -64,7 +64,7 @@ const KNOWN_APP_ALIASES: &[(&str, &str)] = &[
     ("photoshop", "photoshop"),
     ("powerpoint", "powerpoint"),
     ("ppt", "powerpoint"),
-    ("幻灯片", "powerpoint"), // i18n-allow
+    ("幻灯片", "powerpoint"),   // i18n-allow
     ("演示文稿", "powerpoint"), // i18n-allow
     ("nuke", "nuke"),
     ("zbrush", "zbrush"),
@@ -207,7 +207,11 @@ pub fn interjection(raw: &str, active_app: Option<&str>) -> Interjection {
         return Interjection::Ignore;
     };
     if !d.tasks.is_empty() {
-        let list: Vec<String> = d.tasks.into_iter().filter_map(QueuedItem::into_task).collect();
+        let list: Vec<String> = d
+            .tasks
+            .into_iter()
+            .filter_map(QueuedItem::into_task)
+            .collect();
         if !list.is_empty() {
             return Interjection::Tasks(list);
         }
@@ -611,6 +615,84 @@ fn hud_step_meta(step: &Step) -> HudStepMeta {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pacing {
+    Fast,
+    Balanced,
+    Deliberate,
+}
+
+impl Pacing {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Self::Balanced,
+            "deliberate" | "slow" => Self::Deliberate,
+            _ => Self::Fast,
+        }
+    }
+    fn current() -> Self {
+        std::env::var("DCC_BUDDY_PACING")
+            .ok()
+            .map(|v| Self::parse(&v))
+            .unwrap_or(Self::Fast)
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Deliberate => "deliberate",
+        }
+    }
+    fn preview_hold(self, sub_idx: usize) -> Duration {
+        match self {
+            Self::Fast => Duration::ZERO,
+            Self::Balanced => Duration::from_millis(if sub_idx == 0 { 60 } else { 30 }),
+            Self::Deliberate => Duration::from_millis(if sub_idx == 0 { 160 } else { 90 }),
+        }
+    }
+}
+
+const FOREGROUND_POLL_MS: u64 = 15;
+const WAIT_POLL_MS: [u64; 8] = [180, 220, 300, 400, 500, 600, 700, 700];
+
+async fn wait_target_foreground(
+    target_hwnd: u64,
+    mode: &watch::Receiver<Mode>,
+    max_wait: Duration,
+) -> Result<bool> {
+    let mut rx = mode.clone();
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            running(&rx)?;
+            if crate::platform::foreground_hwnd() == Some(target_hwnd) {
+                return Ok(true);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let step = remaining.min(Duration::from_millis(FOREGROUND_POLL_MS));
+            tokio::select! {
+                biased;
+                _ = rx.changed() => bail!("{}", tr!("computer.stopped")),
+                _ = sleep(step) => {}
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_hwnd;
+        tokio::select! {
+            biased;
+            _ = rx.changed() => bail!("{}", tr!("computer.stopped")),
+            _ = sleep(max_wait.min(Duration::from_millis(140))) => {}
+        }
+        Ok(false)
+    }
+}
+
 struct InputWindow<'a>(&'a Emit);
 impl<'a> InputWindow<'a> {
     /// Demote DCC Buddy's own floating window synchronously before reading a
@@ -625,7 +707,7 @@ impl<'a> InputWindow<'a> {
         emit(json!({"op":"computer_yield","active":true,"seq":seq,"rect":target_rect}));
         updates.wait_yield_ack(seq).await?;
         #[cfg(windows)]
-        sleep(Duration::from_millis(45)).await;
+        sleep(Duration::from_millis(16)).await;
         Ok(guard)
     }
 }
@@ -645,6 +727,9 @@ async fn reclaim_self_focus(
     mode: &watch::Receiver<Mode>,
     pre_input: bool,
 ) -> Result<()> {
+    if crate::platform::foreground_hwnd() == Some(lease.target.window_id) {
+        return Ok(());
+    }
     let reason = if crate::platform::foreground_is_self() {
         Some("self")
     } else if crate::platform::foreground_is_shell() {
@@ -672,7 +757,9 @@ async fn reclaim_self_focus(
         .await
     {
         Ok(res) if res["success"] != false => {
-            sleep(Duration::from_millis(140)).await;
+            let _ =
+                wait_target_foreground(lease.target.window_id, mode, Duration::from_millis(140))
+                    .await?;
             crate::timing::mark("self_focus_returned");
             crate::diag::record("focus.self_returned", json!({"reason": reason}));
         }
@@ -727,7 +814,12 @@ impl Turn<'_> {
         let _ = lease
             .call("change_window_state", json!({"operation":"activate"}))
             .await;
-        sleep(Duration::from_millis(180)).await;
+        let _ = wait_target_foreground(
+            lease.target.window_id,
+            self.mode,
+            Duration::from_millis(180),
+        )
+        .await?;
         timing::mark("focus_recovered");
         crate::diag::record(
             "focus.recovered",
@@ -1087,7 +1179,8 @@ impl Turn<'_> {
                                 if !items.is_empty() {
                                     (self.emit)(json!({"op":"enqueue_tasks","tasks":items}));
                                 }
-                                let existing = cua::matching_windows(None).await.unwrap_or_default();
+                                let existing =
+                                    cua::matching_windows(None).await.unwrap_or_default();
                                 let classified = crate::duplex::classify_turn(
                                     self.agent, &first, &existing, None, self.mode, self.emit,
                                 )
@@ -1389,7 +1482,12 @@ impl Turn<'_> {
             lease
                 .call("change_window_state", json!({"operation":"activate"}))
                 .await?;
-            sleep(Duration::from_millis(210)).await;
+            let _ = wait_target_foreground(
+                lease.target.window_id,
+                self.mode,
+                Duration::from_millis(210),
+            )
+            .await?;
         }
         running(self.mode)?;
         if !prepared {
@@ -1714,11 +1812,11 @@ impl Turn<'_> {
                 // Poll locally for a visible pixel/window change before paying
                 // for another VLM turn on a static loading/splash screen.
                 let mut next_frame = None;
-                for _ in 0..8 {
+                for &wait_ms in &WAIT_POLL_MS {
                     tokio::select! {
                         biased;
                         _ = self.mode.changed() => bail!("{}", tr!("computer.stopped")),
-                        _ = sleep(Duration::from_millis(700)) => {}
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
                     }
                     if self.updates.has_pending() {
                         break;
@@ -1824,10 +1922,14 @@ impl Turn<'_> {
                 timing::mark("burst_plan_started");
                 crate::diag::record("computer.burst", json!({"steps": burst_len}));
             }
-            let mut cur_frame = frame;
+            let mut cur_frame_opt = Some(frame);
             let mut cur_is_post_step = true;
+            let mut cur_captured_at: Option<Instant> = None;
             let mut burst_aborted = false;
+            let pacing = Pacing::current();
+            let mut burst_clear: Option<InputWindow<'_>> = None;
             for (sub_idx, step_item) in burst_steps.into_iter().enumerate() {
+                let step_started = Instant::now();
                 running(self.mode)?;
                 ensure!(
                     step_item.routine(),
@@ -1842,17 +1944,20 @@ impl Turn<'_> {
                     tr!("computer.limit_hover_only")
                 );
                 if matches!(step_item.step, Step::Wait) {
-                    sleep(Duration::from_millis(180)).await;
+                    sleep(Duration::from_millis(120)).await;
+                    cur_captured_at = None;
                     continue;
                 }
+                let cur_size = cur_frame_opt.as_ref().expect("cur_frame present").size;
+                let cur_rect = cur_frame_opt.as_ref().expect("cur_frame present").rect;
                 let action = match (&step_item.step, &mut self.exchange) {
                     (Step::ExchangePath { part }, Some(stage)) => {
                         stage.path_input(*part, &lease.target)?
                     }
                     (Step::Type { text }, Some(stage)) if stage.format_filter(text) => {
-                        step_item.step.input(cur_frame.size, text)?
+                        step_item.step.input(cur_size, text)?
                     }
-                    _ => step_item.step.input(cur_frame.size, &self.goal)?,
+                    _ => step_item.step.input(cur_size, &self.goal)?,
                 };
                 if sub_idx == 0 && unchanged > 0 && last_action.as_ref() == Some(&action) {
                     bail!("{}", tr!("computer.no_change_repeat_blocked"))
@@ -1871,40 +1976,69 @@ impl Turn<'_> {
                     "from": from,
                     "to": to,
                     "key": key,
-                    "rect": cur_frame.rect,
+                    "rect": cur_rect,
                 }));
-                if !timing::enabled() {
-                    sleep(Duration::from_millis(if sub_idx == 0 { 160 } else { 90 })).await;
+                let hold = pacing.preview_hold(sub_idx);
+                if !hold.is_zero() && !timing::enabled() {
+                    sleep(hold).await;
                 }
                 ensure_cursor_not_taken_over(cursor_anchor, i, sub_idx)?;
                 // Reasoning does not grant input. Synchronously demote our own
-                // floating HUD before replacing the observation and dispatching so
-                // dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
-                let clear =
-                    InputWindow::acquire(self.emit, &self.updates, Some(cur_frame.rect)).await?;
+                // floating HUD once per burst before replacing the observation and
+                // dispatching so dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
+                if burst_clear.is_none() {
+                    burst_clear =
+                        Some(InputWindow::acquire(self.emit, &self.updates, Some(cur_rect)).await?);
+                }
                 reclaim_self_focus(lease, self.mode, true).await?;
-                let fresh = match cur_frame.refresh(lease).await {
-                    Ok(fresh) => fresh,
-                    Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
+                let can_reuse_post = sub_idx > 0
+                    && cur_is_post_step
+                    && cur_captured_at.is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+                    && !self.updates.has_pending()
+                    && crate::platform::foreground_hwnd() == Some(lease.target.window_id);
+                let cur_frame = cur_frame_opt.take().expect("cur_frame present");
+                let (fresh, reused_post_frame) = if can_reuse_post {
+                    timing::mark("burst_post_frame_reused");
+                    (cur_frame, true)
+                } else {
+                    let fresh = match cur_frame.refresh(lease).await {
+                        Ok(fresh) => fresh,
+                        Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
+                            burst_clear = None;
+                            burst_aborted = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    running(self.mode)?;
+                    let changed_goal = self.updates.merge(&mut self.goal);
+                    if let Some(reason) = stale_view_reason(
+                        changed_goal,
+                        cur_frame.same_window(&fresh),
+                        cur_frame.same_surface(&fresh),
+                        cur_is_post_step,
+                    ) {
+                        timing::mark(reason);
+                        timing::mark("stale_step_discarded");
+                        history.push(
+                            "No input sent: task or view changed. Inspect the new frame.".into(),
+                        );
                         burst_aborted = true;
                         break;
                     }
-                    Err(e) => return Err(e),
+                    (fresh, false)
                 };
-                running(self.mode)?;
-                let changed_goal = self.updates.merge(&mut self.goal);
-                if let Some(reason) = stale_view_reason(
-                    changed_goal,
-                    cur_frame.same_window(&fresh),
-                    cur_frame.same_surface(&fresh),
-                    cur_is_post_step,
-                ) {
-                    timing::mark(reason);
-                    timing::mark("stale_step_discarded");
-                    history
-                        .push("No input sent: task or view changed. Inspect the new frame.".into());
-                    burst_aborted = true;
-                    break;
+                if reused_post_frame {
+                    running(self.mode)?;
+                    if self.updates.merge(&mut self.goal) {
+                        timing::mark("stale_goal_changed");
+                        timing::mark("stale_step_discarded");
+                        history.push(
+                            "No input sent: task or view changed. Inspect the new frame.".into(),
+                        );
+                        burst_aborted = true;
+                        break;
+                    }
                 }
                 // Recheck cursor takeover after yield ack, focus reclaim, and frame refresh.
                 ensure_cursor_not_taken_over(cursor_anchor, i, sub_idx)?;
@@ -1916,6 +2050,8 @@ impl Turn<'_> {
                 }
                 (self.emit)(json!({"op":"computer_dispatch"}));
                 timing::mark("dispatch_requested");
+                let pre_dispatch_ms = step_started.elapsed().as_millis() as u64;
+                let dispatch_started = Instant::now();
                 let receipt = if self.exchange.is_some() {
                     lease
                         .call(
@@ -1929,7 +2065,7 @@ impl Turn<'_> {
                 let receipt = match receipt {
                     Ok(r) => r,
                     Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
-                        drop(clear);
+                        burst_clear = None;
                         last_action = None;
                         burst_aborted = true;
                         break;
@@ -1946,6 +2082,19 @@ impl Turn<'_> {
                     receipt["success"] == true && receipt["status"] == "succeeded",
                     "{}",
                     tr!("computer.receipt_not_confirmed")
+                );
+                let dispatch_ms = dispatch_started.elapsed().as_millis() as u64;
+                crate::diag::record(
+                    "computer.step_timing",
+                    json!({
+                        "step": i,
+                        "sub_idx": sub_idx,
+                        "burst_len": burst_len,
+                        "pacing": pacing.as_str(),
+                        "pre_dispatch_ms": pre_dispatch_ms,
+                        "dispatch_ms": dispatch_ms,
+                        "reused_post_frame": reused_post_frame,
+                    }),
                 );
                 self.focus_recoveries = 0;
                 if self.exchange.is_some() {
@@ -1967,7 +2116,7 @@ impl Turn<'_> {
                         .is_some_and(|s| s.source_editor(&lease.target))
                     && menu::after_click(self, lease).await?
                 {
-                    drop(clear);
+                    burst_clear = None;
                     *actions += 1;
                     last_action = None;
                     history.push("The selected-object export dialog appeared in a separate window after the menu command. Verify it before entering the assigned location.".to_owned());
@@ -1985,7 +2134,7 @@ impl Turn<'_> {
                 } else {
                     None
                 };
-                drop(clear);
+                let post_at = post.as_ref().map(|_| Instant::now());
                 (self.emit)(json!({
                     "op": "computer_hud",
                     "phase": "step_done",
@@ -2012,17 +2161,20 @@ impl Turn<'_> {
                         if fresh.changed(&next_frame) {
                             changed = true;
                         }
-                        cur_frame = next_frame;
+                        cur_frame_opt = Some(next_frame);
                         cur_is_post_step = true;
+                        cur_captured_at = post_at;
                     } else {
-                        cur_frame = fresh;
+                        cur_frame_opt = Some(fresh);
                         cur_is_post_step = false;
+                        cur_captured_at = None;
                     }
                 } else {
                     after_input = post;
                     previous = Some(fresh);
                 }
             }
+            drop(burst_clear);
             if burst_aborted {
                 continue;
             }
@@ -2182,7 +2334,10 @@ mod tests {
             interjection("没有卡住，正在按步骤创建", Some("maya.exe")),
             Interjection::Reply("没有卡住，正在按步骤创建".into())
         );
-        assert_eq!(interjection("{broken json", Some("maya.exe")), Interjection::Ignore);
+        assert_eq!(
+            interjection("{broken json", Some("maya.exe")),
+            Interjection::Ignore
+        );
     }
 
     #[test]
@@ -2412,5 +2567,37 @@ mod tests {
             .expect("already open 3ds Max");
         assert_eq!(existing_max.app, "3ds Max");
         assert!(!existing_max.launch);
+    }
+
+    #[test]
+    fn pacing_profiles_parse_and_hold_durations() {
+        assert_eq!(Pacing::parse("fast"), Pacing::Fast);
+        assert_eq!(Pacing::parse("BALANCED"), Pacing::Balanced);
+        assert_eq!(Pacing::parse("deliberate"), Pacing::Deliberate);
+        assert_eq!(Pacing::parse("slow"), Pacing::Deliberate);
+        assert_eq!(Pacing::parse("unknown"), Pacing::Fast);
+
+        assert_eq!(Pacing::Fast.preview_hold(0), Duration::ZERO);
+        assert_eq!(Pacing::Fast.preview_hold(2), Duration::ZERO);
+        assert_eq!(Pacing::Balanced.preview_hold(0), Duration::from_millis(60));
+        assert_eq!(Pacing::Balanced.preview_hold(1), Duration::from_millis(30));
+        assert_eq!(
+            Pacing::Deliberate.preview_hold(0),
+            Duration::from_millis(160)
+        );
+        assert_eq!(
+            Pacing::Deliberate.preview_hold(1),
+            Duration::from_millis(90)
+        );
+    }
+
+    #[test]
+    fn wait_poll_schedule_is_progressive() {
+        assert!(WAIT_POLL_MS[0] <= 200);
+        for pair in WAIT_POLL_MS.windows(2) {
+            assert!(pair[0] <= pair[1]);
+        }
+        let total_ms: u64 = WAIT_POLL_MS.iter().sum();
+        assert!(total_ms >= 3000);
     }
 }

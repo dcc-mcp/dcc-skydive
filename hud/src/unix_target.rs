@@ -47,6 +47,9 @@ pub fn consume_retire_flag(_window: &Window) -> bool {
 pub fn alt_f4_down() -> bool {
     false
 }
+pub fn foreground_hwnd() -> Option<u64> {
+    None
+}
 pub fn foreground_is_self() -> bool {
     false
 }

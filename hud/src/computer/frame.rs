@@ -40,7 +40,7 @@ impl JpegProfile {
     }
     fn limits(self) -> (u32, &'static [u8], usize) {
         match self {
-            Self::Standard => (1600, &[78, 62, 46], 450_000),
+            Self::Standard => (1440, &[72, 58, 44], 300_000),
             Self::WeakNetwork => (1280, &[70, 54, 42], 220_000),
         }
     }
@@ -256,7 +256,7 @@ impl Frame {
                 && started.elapsed() < std::time::Duration::from_millis(450);
             if waiting {
                 crate::timing::mark("awaiting_first_repaint");
-                tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
             }
             let next = Self::read(lease).await?;
             if !prior.same_surface(&next) {
@@ -292,7 +292,7 @@ impl Frame {
                 break;
             }
             crate::timing::mark("rechecking_minor_change");
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
             next = Self::read(lease).await?;
         }
         Ok(next)

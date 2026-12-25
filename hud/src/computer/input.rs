@@ -259,7 +259,7 @@ impl Step {
                     "{}",
                     tr!("computer.input_invalid_drag")
                 );
-                let mut a = json!({"action":"drag","button":button,"path":[pt(from)?,pt(to)?],"duration_ms":380});
+                let mut a = json!({"action":"drag","button":button,"path":[pt(from)?,pt(to)?],"duration_ms":220});
                 if !modifiers.is_empty() {
                     a["modifiers"] = json!(modifier_keys(modifiers)?);
                 }
@@ -463,6 +463,19 @@ mod tests {
         assert!(
             serde_json::from_str::<Step>(r#"{"action":"click","point":[1,2],"pid":11}"#).is_err()
         );
+    }
+    #[test]
+    fn drag_uses_responsive_default_duration() {
+        let drag = Step::Drag {
+            from: [100, 200],
+            to: [400, 200],
+            button: None,
+            modifiers: vec![],
+        }
+        .input([1000, 1000], "")
+        .unwrap();
+        assert_eq!(drag["action"], "drag");
+        assert_eq!(drag["duration_ms"], 220);
     }
     #[test]
     fn reject_commands_even_from_a_model() {

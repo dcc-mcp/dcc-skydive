@@ -21,8 +21,9 @@ use windows_sys::Win32::{
         GetCursorPos, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW, GetWindowTextW,
         GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW,
         RemovePropW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        SWP_SHOWWINDOW, SetPropW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TRANSPARENT,
     },
 };
 
@@ -190,6 +191,14 @@ pub fn retire_previous_standalone(title: &str) -> Vec<u32> {
     pids
 }
 
+/// Exclude a click-through overlay window from Windows screen capture
+/// (DWM/DXGI/WGC) so observation frames never contain our own reticle.
+pub fn exclude_from_capture(win: &Window) -> bool {
+    let hwnd = win.hwnd() as _;
+    // SAFETY: `win` owns `hwnd` for the duration of this synchronous call.
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 }
+}
+
 pub fn configure_overlay(win: &Window) {
     let hwnd = win.hwnd() as _;
     // SAFETY: the owning event loop retains this exact WebView window during both calls.
@@ -201,6 +210,7 @@ pub fn configure_overlay(win: &Window) {
             flags | (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) as isize,
         );
     }
+    let _ = exclude_from_capture(win);
 }
 pub fn ensure_topmost(win: &Window) {
     let hwnd = win.hwnd() as _;
@@ -239,6 +249,13 @@ fn hwnd_pid(hwnd: HWND) -> u32 {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
     pid
+}
+
+/// Returns the raw Win32 HWND of the current foreground window, if any.
+pub fn foreground_hwnd() -> Option<u64> {
+    // SAFETY: Win32 read-only foreground query.
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_null()).then_some(hwnd as usize as u64)
 }
 
 fn process_is_webview2_child_of_self(hwnd: HWND) -> bool {
