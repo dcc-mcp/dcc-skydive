@@ -1,31 +1,55 @@
 /**
  * Context-aware, non-repetitive conversational voice replies for local TTS and
  * the floating Buddy status pill. Keeps acknowledgements brief, human, and tied
- * to what the user actually asked—avoiding robotic repeated "收到了" phrasing.
+ * to what the user actually asked—avoiding robotic repeated phrasing.
  */
 
-const KNOWN_APPS: Array<[RegExp, string]> = [
-  [/blender|布兰德|布伦德|布兰达|布兰迪/i, 'Blender'],
-  [/maya|玛雅/i, 'Maya'],
-  [/houdini|胡迪尼/i, 'Houdini'],
-  [/3ds\s*max|3d\s*max/i, '3ds Max'],
-  [/unreal|虚幻/i, 'Unreal'],
-  [/photoshop|\bps\b/i, 'Photoshop'],
-  [/nuke/i, 'Nuke'],
-  [/powerpoint|\bppt\b|幻灯片|演示文稿/i, 'PowerPoint'],
-  [/excel|表格/i, 'Excel'],
-  [/\bword\b|文档/i, 'Word'],
-  [/chrome|谷歌浏览器/i, 'Chrome'],
-  [/\bedge\b/i, 'Edge'],
-  [/浏览器/i, '浏览器'],
-  [/notepad|记事本/i, '记事本'],
-  [/calculator|计算器/i, '计算器'],
-  [/mspaint|画图/i, '画图'],
+declare global {
+  interface Window {
+    t?: (key: string, params?: Record<string, unknown>) => string
+    tList?: (key: string, params?: Record<string, unknown>) => string[]
+    i18nLocale?: string
+  }
+}
+
+export interface SpeechTranslator {
+  t: (key: string, params?: Record<string, unknown>) => string
+  tList: (key: string, params?: Record<string, unknown>) => string[]
+}
+
+const defaultTranslator: SpeechTranslator = {
+  t: (key, params) => {
+    const fn = typeof window !== 'undefined' ? window.t : undefined
+    return fn ? fn(key, params) : key
+  },
+  tList: (key, params) => {
+    const fn = typeof window !== 'undefined' ? window.tList : undefined
+    return fn ? fn(key, params) : [key]
+  },
+}
+
+const KNOWN_APPS: Array<[RegExp, string, boolean]> = [
+  [/blender|布兰德|布伦德|布兰达|布兰迪/i, 'Blender', false], // i18n-allow
+  [/maya|玛雅/i, 'Maya', false], // i18n-allow
+  [/houdini|胡迪尼/i, 'Houdini', false], // i18n-allow
+  [/3ds\s*max|3d\s*max/i, '3ds Max', false],
+  [/unreal|虚幻/i, 'Unreal', false], // i18n-allow
+  [/photoshop|\bps\b/i, 'Photoshop', false],
+  [/nuke/i, 'Nuke', false],
+  [/powerpoint|\bppt\b|幻灯片|演示文稿/i, 'PowerPoint', false], // i18n-allow
+  [/excel|表格/i, 'Excel', false], // i18n-allow
+  [/\bword\b|文档/i, 'Word', false], // i18n-allow
+  [/chrome|谷歌浏览器/i, 'Chrome', false], // i18n-allow
+  [/\bedge\b/i, 'Edge', false],
+  [/browser|浏览器/i, 'speech.app.browser', true], // i18n-allow
+  [/notepad|记事本/i, 'speech.app.notepad', true], // i18n-allow
+  [/calculator|计算器/i, 'speech.app.calculator', true], // i18n-allow
+  [/mspaint|paint|画图/i, 'speech.app.paint', true], // i18n-allow
 ]
 
-function detectApp(text: string): string {
-  for (const [pattern, name] of KNOWN_APPS) {
-    if (pattern.test(text)) return name
+function detectApp(text: string, tr: SpeechTranslator): string {
+  for (const [pattern, name, isKey] of KNOWN_APPS) {
+    if (pattern.test(text)) return isKey ? tr.t(name) : name
   }
   return ''
 }
@@ -43,20 +67,20 @@ function isEnglishText(text: string): boolean {
 
 function isQuestionText(text: string): boolean {
   const t = text.trim()
-  if (/[?？]$/.test(t)) return true
-  return /^(什么是|为什么|怎么|如何|能不能|可以吗|有没有|介绍一下|帮我查|帮我看看|告诉我|what\b|why\b|how\b|can you\b|is there\b)/i.test(
+  if (/[?？]$/.test(t)) return true // i18n-allow
+  return /^(什么是|为什么|怎么|如何|能不能|可以吗|有没有|介绍一下|帮我查|帮我看看|告诉我|what\b|why\b|how\b|can you\b|is there\b)/i.test( // i18n-allow
     t,
   )
 }
 
 function isOpenIntent(text: string): boolean {
-  return /^(帮我|请)?(打开|启动|开一下|切到|切换到|回到|open\b|launch\b|start\b|switch to\b)/i.test(
+  return /^(帮我|请)?(打开|启动|开一下|切到|切换到|回到|open\b|launch\b|start\b|switch to\b)/i.test( // i18n-allow
     text.trim(),
   )
 }
 
 function isActionIntent(text: string): boolean {
-  return /(创建|新建|生成|做一个|建一个|画一个|添加|加上|改一下|改成|换成|设置|调整|点击|点一下|勾选|关闭|保存|导出|删除|移动|缩放|旋转|create\b|make\b|add\b|click\b|set\b|change\b|save\b|export\b)/i.test(
+  return /(创建|新建|生成|做一个|建一个|画一个|添加|加上|改一下|改成|换成|设置|调整|点击|点一下|勾选|关闭|保存|导出|删除|移动|缩放|旋转|create\b|make\b|add\b|click\b|set\b|change\b|save\b|export\b)/i.test( // i18n-allow
     text,
   )
 }
@@ -66,9 +90,11 @@ export class SpeechStyle {
   private lastAckApp = ''
   private lastAckAt = -Infinity
   private now: () => number
+  private tr: SpeechTranslator
 
-  constructor(now: () => number = () => Date.now()) {
+  constructor(now: () => number = () => Date.now(), translator: SpeechTranslator = defaultTranslator) {
     this.now = now
+    this.tr = translator
   }
 
   private pick(bucket: string, options: string[]): string {
@@ -80,110 +106,97 @@ export class SpeechStyle {
     return options[next]
   }
 
+  /** Record that an acknowledgement was actually spoken (not cancelled during the delay window). */
+  markAckSpoken(app: string): void {
+    this.lastAckApp = app
+    this.lastAckAt = this.now()
+  }
+
   greeting(rtc: boolean): { spoken: string; notice: string; pill: string } {
     if (rtc) {
       return {
         spoken: '',
-        notice: '已接通，直接说就行。',
-        pill: '已接通，请说',
+        notice: this.tr.t('speech.greet.rtc_notice'),
+        pill: this.tr.t('speech.pill.connected'),
       }
     }
-    const spoken = this.pick('greet', [
-      '我在，直接说就行。',
-      '在听呢，请说。',
-      '你好，想做什么直接告诉我。',
-    ])
+    const spoken = this.pick('greet', this.tr.tList('speech.greet.local'))
     return {
       spoken,
       notice: spoken,
-      pill: '在听呢，请说',
+      pill: this.tr.t('speech.pill.listening'),
     }
   }
 
-  ack(userText: string): { spoken: string; pill: string } {
+  ack(userText: string): { spoken: string; pill: string; app: string } {
     const raw = (userText || '').trim()
-    const app = detectApp(raw)
-    this.lastAckApp = app
-    this.lastAckAt = this.now()
+    const app = detectApp(raw, this.tr)
 
     if (raw && isEnglishText(raw)) {
       if (isOpenIntent(raw) && app) {
         return {
-          spoken: this.pick('en-open', [`Opening ${app}.`, `Sure, opening ${app}.`]),
-          pill: `正在打开 ${app}…`,
+          spoken: this.pick('en-open', this.tr.tList('speech.ack.en_open', { app })),
+          pill: this.tr.t('speech.pill.opening', { app }),
+          app,
         }
       }
       if (isQuestionText(raw)) {
         return {
-          spoken: this.pick('en-q', ['Let me check.', 'One moment, checking.']),
-          pill: '正在查找…',
+          spoken: this.pick('en-q', this.tr.tList('speech.ack.en_question')),
+          pill: this.tr.t('speech.pill.searching'),
+          app,
         }
       }
       return {
-        spoken: this.pick('en-act', ['On it.', 'Sure, right away.', 'Working on it.']),
-        pill: app ? `正在处理 ${app}…` : '处理中…',
+        spoken: this.pick('en-act', this.tr.tList('speech.ack.en_action')),
+        pill: app ? this.tr.t('speech.pill.working_app', { app }) : this.tr.t('speech.pill.working'),
+        app,
       }
     }
 
     if (isOpenIntent(raw) && app) {
       return {
-        spoken: this.pick('zh-open', [
-          `好，这就打开 ${app}。`,
-          `行，马上帮你开 ${app}。`,
-          `好的，这就切到 ${app}。`,
-        ]),
-        pill: `正在打开 ${app}…`,
+        spoken: this.pick('open', this.tr.tList('speech.ack.open', { app })),
+        pill: this.tr.t('speech.pill.opening', { app }),
+        app,
       }
     }
 
     if (isQuestionText(raw)) {
       return {
-        spoken: this.pick('zh-q', [
-          '我看看，马上告诉你。',
-          '好，我来查一下。',
-          '嗯，我想一下。',
-        ]),
-        pill: '思考中…',
+        spoken: this.pick('q', this.tr.tList('speech.ack.question')),
+        pill: this.tr.t('speech.pill.thinking'),
+        app,
       }
     }
 
     if (app && isActionIntent(raw)) {
       return {
-        spoken: this.pick('zh-app-act', [
-          `好，马上在 ${app} 里处理。`,
-          `行，这就去 ${app} 里弄。`,
-          `没问题，先帮你处理 ${app}。`,
-        ]),
-        pill: `正在处理 ${app}…`,
+        spoken: this.pick('app-act', this.tr.tList('speech.ack.app_action', { app })),
+        pill: this.tr.t('speech.pill.working_app', { app }),
+        app,
       }
     }
 
     if (isActionIntent(raw)) {
       return {
-        spoken: this.pick('zh-act', [
-          '好，这就帮你弄。',
-          '没问题，马上开始。',
-          '行，这就安排。',
-          '好的，马上处理。',
-        ]),
-        pill: '正在处理…',
+        spoken: this.pick('act', this.tr.tList('speech.ack.action')),
+        pill: this.tr.t('speech.pill.working'),
+        app,
       }
     }
 
     return {
-      spoken: this.pick('zh-gen', [
-        '好，我来看看。',
-        '嗯，马上处理。',
-        '行，这就帮你看。',
-      ]),
-      pill: '正在理解…',
+      spoken: this.pick('gen', this.tr.tList('speech.ack.generic')),
+      pill: this.tr.t('speech.pill.understanding'),
+      app,
     }
   }
 
   /**
    * Spoken announcement when computer-use locks onto an app window.
-   * Suppressed when we just announced the same app a moment ago so the assistant
-   * never stutters or repeats itself back-to-back.
+   * Suppressed only when an acknowledgement for the same app was actually spoken
+   * a moment ago so the assistant never repeats itself back-to-back.
    */
   bound(appName: string): { spoken: string; pill: string } {
     const clean = (appName || '').trim()
@@ -193,44 +206,31 @@ export class SpeechStyle {
       this.lastAckApp &&
       clean.toLowerCase().includes(this.lastAckApp.toLowerCase()) &&
       elapsed < 5000
-    const pill = clean ? `操控 ${clean} 中` : '正在操控'
+    const pill = clean ? this.tr.t('speech.pill.acting_app', { app: clean }) : this.tr.t('speech.pill.acting')
     if (!clean || sameAppFresh) {
       return { spoken: '', pill }
     }
     return {
-      spoken: this.pick('bound', [
-        `切到 ${clean} 了，开始动手。`,
-        `已经进到 ${clean}，这就操作。`,
-        `${clean} 准备好了，马上开始。`,
-      ]),
+      spoken: this.pick('bound', this.tr.tList('speech.bound', { app: clean })),
       pill,
     }
   }
 
   consent(pendingPlan: boolean): string {
     if (pendingPlan) {
-      return this.pick('consent-plan', [
-        '准备好了，确认一下我就继续。',
-        '计划好了，你点下确认我就动手。',
-      ])
+      return this.pick('consent-plan', this.tr.tList('speech.consent.plan'))
     }
-    return this.pick('consent-req', [
-      '这一步需要你确认一下。',
-      '需要你授权一下，点确认我就继续。',
-    ])
+    return this.pick('consent-req', this.tr.tList('speech.consent.request'))
   }
 
   focusReview(): string {
-    return this.pick('focus', [
-      '窗口切走了，点下确认我就接着做。',
-      '目标窗口变了，你核对一下我就继续。',
-    ])
+    return this.pick('focus', this.tr.tList('speech.focus_review'))
   }
 
   stopped(paused: boolean, uncertain: boolean): string {
-    if (uncertain) return '已经停下了，刚才那一步建议你核对一下。'
-    if (paused) return this.pick('pause', ['好，先暂停一下。', '行，先停在这。'])
-    return this.pick('stop', ['好，停下来了。', '行，已经停了。'])
+    if (uncertain) return this.tr.t('speech.stopped.uncertain')
+    if (paused) return this.pick('pause', this.tr.tList('speech.stopped.paused'))
+    return this.pick('stop', this.tr.tList('speech.stopped.stopped'))
   }
 
   /** Only speak meaningful milestones; stay quiet on noisy internal ticks. */
@@ -238,12 +238,14 @@ export class SpeechStyle {
     const t = (msg || '').trim()
     if (!t) return false
     if (
-      /^(正在查看窗口|正在分析|正在等待|正在识别|正在准备|正在截图|步骤\s*\d|画面|已发送|已下发)/.test(
+      /^(正在查看窗口|正在分析|正在等待|正在识别|正在准备|正在截图|步骤\s*\d|画面|已发送|已下发|checking\b|analyzing\b|waiting\b|recognizing\b|preparing\b|capturing\b|step\s*\d|screen\b|sent\b|dispatched\b)/i.test( // i18n-allow
         t,
       )
     ) {
       return false
     }
-    return /(正在打开|正在启动|等待你|请先|需要|切换|完成)/.test(t)
+    return /(正在打开|正在启动|等待你|请先|需要|切换|完成|opening\b|launching\b|waiting for\b|please\b|need\b|switch|done|complete)/i.test( // i18n-allow
+      t,
+    )
   }
 }

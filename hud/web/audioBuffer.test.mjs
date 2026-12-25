@@ -89,6 +89,22 @@ test('EchoGate ducks speaker echo during playback + hangover while allowing clos
   assert.equal(gate.gain(0.015, 1000 + ECHO_HANGOVER_MS + 20), 1)
 })
 
+test('PcmPlayoutPlanner preserves quiet speech frames (RMS 0.003) after a 200 ms burst and during sustained quiet speech', () => {
+  const planner = new PcmPlayoutPlanner()
+  // Six voiced frames at the same timestamp queue 176 ms (> DRIFT_TRIM_SEC = 160 ms)
+  for (let i = 0; i < 6; i++) {
+    const step = planner.schedule(1.0, 0.05)
+    assert.equal(step.skip, false)
+    assert.equal(step.backlog, false)
+  }
+  // A quiet speech frame right after the burst MUST NOT be discarded as silence
+  for (let i = 0; i < 12; i++) {
+    const step = planner.schedule(1.0, 0.003)
+    assert.equal(step.skip, false, `quiet speech frame ${i} at RMS 0.003 must not be skipped`)
+  }
+  assert.equal(planner.driftTrims, 0)
+})
+
 test('applyFadeIn smoothly ramps the leading edge from 0 to prevent clicks', () => {
   const buf = new Float32Array(960).fill(0.5)
   applyFadeIn(buf, 96)

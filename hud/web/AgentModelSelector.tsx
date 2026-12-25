@@ -17,13 +17,16 @@ export interface AgentModelSelectorProps {
   disabled?: boolean;
 }
 
+const tr = (key: string, fallback: string): string =>
+  typeof window !== 'undefined' && typeof window.t === 'function' ? window.t(key) : fallback;
+
 /** Reusable controlled model selector for DCC Buddy Agent surfaces. */
 export function AgentModelSelector({
   models,
   value,
   onChange,
-  label = '模型',
-  emptyLabel = '暂无可用模型',
+  label = tr('ui.models.label', 'Model'),
+  emptyLabel = tr('ui.models.empty', 'No models available'),
   compact = false,
   disabled = false,
 }: AgentModelSelectorProps) {
@@ -45,8 +48,8 @@ export function AgentModelSelector({
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="搜索模型…"
-          aria-label="搜索模型"
+          placeholder={tr('ui.models.search_placeholder', 'Search models…')}
+          aria-label={tr('ui.models.search_aria', 'Search models')}
           className="h-[30px] w-full rounded-[8px] border border-[var(--dcc-card-border)] bg-[var(--dcc-canvas)] pl-7 pr-2.5 text-[11.5px] text-[var(--dcc-text)] outline-none focus:border-[var(--dcc-border-strong)]"
         />
       </div>

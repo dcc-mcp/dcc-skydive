@@ -15,8 +15,32 @@ const { SpeechStyle } = await import(
   'data:text/javascript;base64,' + Buffer.from(styleCode).toString('base64')
 )
 
+function loadSpeechTranslator(locale) {
+  const en = JSON.parse(readFileSync(new URL('../locales/en/speech.json', import.meta.url), 'utf8'))
+  const over =
+    locale === 'en'
+      ? {}
+      : JSON.parse(readFileSync(new URL(`../locales/${locale}/speech.json`, import.meta.url), 'utf8'))
+  const messages = { ...en, ...over }
+  const fill = (text, params) =>
+    params ? text.replace(/\{(\w+)\}/g, (m, k) => (k in params ? String(params[k]) : m)) : text
+  return {
+    t: (key, params) => {
+      const value = messages[key]
+      const str = Array.isArray(value) ? value[0] : value
+      return typeof str === 'string' ? fill(str, params) : key
+    },
+    tList: (key, params) => {
+      const value = messages[key]
+      const list = Array.isArray(value) ? value : typeof value === 'string' ? [value] : []
+      return list.map((item) => fill(item, params))
+    },
+  }
+}
+
 test('summarizeForSpeech cleans technical prefixes, paths, URLs, and JSON wrappers', () => {
   assert.equal(summarizeForSpeech('模型回复 · 已打开 Blender · 3 次操作'), '已打开 Blender')
+  assert.equal(summarizeForSpeech('Model reply · Opened Blender · 3 actions'), 'Opened Blender')
   assert.equal(
     summarizeForSpeech('{"ask":"你想把标题改成什么？"}'),
     '你想把标题改成什么？',
@@ -42,13 +66,14 @@ test('pickVoice prefers natural Chinese OneCore voices for zh and English voices
   assert.equal(pickVoice(voices, 'Opening Blender now').name, 'Microsoft Zira Desktop - English (United States)')
 })
 
-test('LocalVoiceSpeaker respects mute, avoids mid-sentence normal preemption, cancels delayed acks, and preempts on high', () => {
+test('LocalVoiceSpeaker respects mute, avoids mid-sentence normal preemption, cancels delayed acks, invokes onSpoken only when started, and preempts on high', () => {
   let cancelled = 0
   let spoken = []
   let activeUtterance = null
   const states = []
   let clock = 1000
   let scheduled = null
+  let spokenMarks = 0
   const speaker = new LocalVoiceSpeaker({
     synth: {
       getVoices: () => [{ name: 'Microsoft Yaoyao', lang: 'zh-CN' }],
@@ -85,17 +110,21 @@ test('LocalVoiceSpeaker respects mute, avoids mid-sentence normal preemption, ca
     },
   })
 
-  // Delayed ack gets suppressed when a fast result arrives first
-  speaker.scheduleAck('好，这就帮你弄。', 240)
+  // Delayed ack gets suppressed when a fast result arrives first; onSpoken must NOT fire.
+  speaker.scheduleAck('好，这就帮你弄。', 240, { onSpoken: () => { spokenMarks += 1 } })
   assert.ok(scheduled)
   assert.equal(speaker.speak('已经完成了', { priority: 'high' }), true)
   assert.equal(scheduled, null)
+  assert.equal(spokenMarks, 0)
   assert.deepEqual(spoken, ['已经完成了'])
 
-  // Finish previous utterance, then speak a normal ack
+  // Finish previous utterance, then fire a delayed ack; onSpoken MUST fire when started.
   activeUtterance?.onend?.()
   clock += 3000
-  assert.equal(speaker.speak('好，这就打开 Blender。', { priority: 'normal' }), true)
+  speaker.scheduleAck('好，这就打开 Blender。', 240, { onSpoken: () => { spokenMarks += 1 } })
+  assert.ok(scheduled)
+  scheduled()
+  assert.equal(spokenMarks, 1)
   assert.equal(speaker.isSpeaking(), true)
 
   // Another normal/low update must NOT chop off the in-flight ack mid-sentence
@@ -124,15 +153,22 @@ test('LocalVoiceSpeaker respects mute, avoids mid-sentence normal preemption, ca
   assert.equal(speaker.speak('静音测试', { priority: 'high' }), false)
 })
 
-test('SpeechStyle adapts replies to context, rotates without repeating, and avoids duplicate app chatter', () => {
+test('SpeechStyle adapts replies to context in zh-CN, rotates without repeating, and records ack history only when spoken', () => {
   let clock = 1000
-  const style = new SpeechStyle(() => clock)
+  const style = new SpeechStyle(() => clock, loadSpeechTranslator('zh-CN'))
 
   const a1 = style.ack('打开 Blender 创建十个小球')
   assert.match(a1.spoken, /Blender/)
+  assert.equal(a1.app, 'Blender')
   assert.doesNotMatch(a1.spoken, /收到/)
 
-  // Immediately binding to Blender right after announcing Blender should stay quiet
+  // If the delayed ack was cancelled before speaking, bound() MUST still announce Blender.
+  clock += 200
+  const bUnspoken = style.bound('Blender 4.3')
+  assert.match(bUnspoken.spoken, /Blender/)
+
+  // Once the ack is actually spoken, binding to the same app within 5s stays quiet.
+  style.markAckSpoken(a1.app)
   clock += 800
   assert.equal(style.bound('Blender 4.3').spoken, '')
 
@@ -158,6 +194,31 @@ test('SpeechStyle adapts replies to context, rotates without repeating, and avoi
   assert.equal(style.shouldSpeakComputerStatus('正在查看窗口'), false)
   assert.equal(style.shouldSpeakComputerStatus('步骤 2：点击菜单'), false)
   assert.equal(style.shouldSpeakComputerStatus('正在打开 Blender'), true)
+})
+
+test('SpeechStyle produces natural English text for en locale catalog', () => {
+  let clock = 1000
+  const style = new SpeechStyle(() => clock, loadSpeechTranslator('en'))
+
+  const greet = style.greeting(false)
+  assert.ok(greet.spoken.length > 0)
+  assert.doesNotMatch(greet.spoken, /[\u4e00-\u9fff]/)
+  assert.doesNotMatch(greet.pill, /[\u4e00-\u9fff]/)
+
+  const a1 = style.ack('Open Blender and create a sphere')
+  assert.match(a1.spoken, /Blender/)
+  assert.doesNotMatch(a1.pill, /[\u4e00-\u9fff]/)
+
+  // Unspoken ack does not suppress bound announcement in en either
+  assert.match(style.bound('Blender').spoken, /Blender/)
+  style.markAckSpoken(a1.app)
+  clock += 500
+  assert.equal(style.bound('Blender').spoken, '')
+
+  assert.equal(style.shouldSpeakComputerStatus('Checking window'), false)
+  assert.equal(style.shouldSpeakComputerStatus('Opening Blender'), true)
+  assert.doesNotMatch(style.stopped(true, false), /[\u4e00-\u9fff]/)
+  assert.doesNotMatch(style.focusReview(), /[\u4e00-\u9fff]/)
 })
 
 test('splitIntoClauses and LocalVoiceSpeaker stream multi-clause replies sequentially and drop queue on stop', () => {

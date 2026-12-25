@@ -32,6 +32,7 @@ function close(call:Call) {
   clearInterval(call.stats)
   clearFrames(call)
   call.echo.reset()
+  if(typeof window!=='undefined')window.stopBuddyRing?.()
   call.dial?.close()
   call.pc?.close()
   call.transmit.stream.getTracks().forEach(track=>track.stop())
@@ -63,6 +64,24 @@ function outputLevel(call:Call) {
 function applyOutput(c:Call) {
   c.output.gain.value=(c.speakerOff||c.playback.quiet||!mediaReady(c))?0:1
 }
+export function readSelectedPairRttMs(stats: {
+  forEach: (cb: (item: Record<string, unknown>) => void) => void
+}): number {
+  let selectedPairId=''
+  const pairs=new Map<string,{currentRoundTripTime?:unknown}>()
+  stats.forEach(item=>{
+    if(item.type==='transport'&&typeof item.selectedCandidatePairId==='string'){
+      selectedPairId=item.selectedCandidatePairId
+    }else if(item.type==='candidate-pair'&&typeof item.id==='string'){
+      pairs.set(item.id,item)
+    }
+  })
+  const selectedPair=selectedPairId?pairs.get(selectedPairId):undefined
+  return selectedPair?.currentRoundTripTime!=null
+    ? Math.round(Number(selectedPair.currentRoundTripTime)*1000)
+    : 0
+}
+
 function ready(c:Call){
   if(c.connected||!c.active||!c.channel||c.pc?.connectionState!=='connected')return
   c.connected=true
@@ -72,7 +91,7 @@ function ready(c:Call){
     c.statsTicks+=1
     try{
       const stats=await c.pc.getStats()
-      let rxPackets=0,rxLost=0,jitterMs=0,energy=0,txPackets=0,rttMs=0
+      let rxPackets=0,rxLost=0,jitterMs=0,energy=0,txPackets=0
       stats.forEach(item=>{
         if(item.type==='inbound-rtp'&&item.kind==='audio'){
           rxPackets=Number(item.packetsReceived||0)
@@ -83,10 +102,9 @@ function ready(c:Call){
           if(energy>.000001&&!hasEnergy){hasEnergy=true;report(c,'energy')}
         }else if(item.type==='outbound-rtp'&&item.kind==='audio'){
           txPackets=Number(item.packetsSent||0)
-        }else if(item.type==='candidate-pair'&&item.state==='succeeded'&&item.currentRoundTripTime!=null){
-          rttMs=Math.round(Number(item.currentRoundTripTime)*1000)
         }
       })
+      const rttMs=readSelectedPairRttMs(stats as unknown as {forEach:(cb:(item:Record<string,unknown>)=>void)=>void})
       if(c.statsTicks%6===0){
         reportMetrics(c,{
           tx_packets:txPackets,
@@ -145,6 +163,7 @@ async function open(id:number,silent:boolean){
         if(state==='connected')ready(c)
         else if(state==='failed'||state==='closed'){
           c.connected=c.admitted=false
+          if(c.active&&current===c&&typeof window!=='undefined')window.stopBuddyRing?.()
           applyOutput(c)
           clearFrames(c)
           report(c,'disconnected')
