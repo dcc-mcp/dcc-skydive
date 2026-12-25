@@ -658,6 +658,7 @@ impl Pacing {
     }
 }
 
+#[cfg(windows)]
 const FOREGROUND_POLL_MS: u64 = 15;
 const WAIT_POLL_MS: [u64; 8] = [180, 220, 300, 400, 500, 600, 700, 700];
 

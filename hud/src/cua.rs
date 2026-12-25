@@ -464,7 +464,7 @@ pub async fn launch(item: &Value) -> Result<()> {
     let expected = expected_launch_proc(item);
     let out = timeout(
         Duration::from_secs(18),
-        command()?.args(["launch", option]).arg(&argument).output(),
+        command()?.args(["launch", option]).arg(argument).output(),
     )
     .await??;
     verify_launch(out, expected.as_deref()).await.map(|_| ())
@@ -484,7 +484,7 @@ pub async fn launch_for_task(item: &Value) -> Result<u32> {
     );
     let output = timeout(
         Duration::from_secs(24),
-        command()?.args(["launch", option]).arg(&argument).output(),
+        command()?.args(["launch", option]).arg(argument).output(),
     )
     .await??;
     launch_receipt(&output)
