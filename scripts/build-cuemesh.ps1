@@ -4,7 +4,7 @@ param(
     [string]$Target="$PSScriptRoot/../.work/cuemesh-target"
 )
 $ErrorActionPreference='Stop'
-$revision='fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf'
+$revision='b13c42210418dcec5dc4228bede1a384c0084158'
 if ((git -C $Source rev-parse HEAD) -ne $revision -or (git -C $Source status --porcelain --untracked-files=no)) {
     throw "Expected an unmodified CueMesh checkout at $revision"
 }
