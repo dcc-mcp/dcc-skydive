@@ -756,11 +756,25 @@ impl Lease {
         if self.id.is_empty() {
             return Ok(());
         }
-        let v = self
-            .request("stop_task", json!({"task_id":self.id}))
-            .await?;
+        let v = match self.request("stop_task", json!({"task_id":self.id})).await {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = self.process.kill().await;
+                let _ = self.process.wait().await;
+                return Err(error);
+            }
+        };
         self.process.stdin.take();
-        let _ = timeout(Duration::from_secs(2), self.process.wait()).await;
+        if timeout(Duration::from_secs(2), self.process.wait())
+            .await
+            .is_err()
+        {
+            // The task cleanup receipt is authoritative for the window grant,
+            // but a stuck task-jsonl child must not poison the next exact
+            // window task or leave its cursor overlay alive.
+            let _ = self.process.kill().await;
+            let _ = self.process.wait().await;
+        }
         ensure!(
             v["cleanup"]["success"] == true
                 && v["cleanup"]["active"] == false

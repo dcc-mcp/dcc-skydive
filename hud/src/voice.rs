@@ -82,6 +82,7 @@ impl Voice {
                     Source::Desktop(dial) => dial.run(rx, &emit, output).await,
                     Source::Text(c, pid, text) => c.text(pid, text, rx.mode, &emit).await,
                 };
+                crate::timing::mark("voice_terminal");
                 emit(json!({"op":"ended","error":res.err().map(|e|e.to_string())}));
             })
         });
