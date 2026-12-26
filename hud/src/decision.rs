@@ -744,7 +744,16 @@ async fn model(
     } else {
         format!("{INSTRUCTIONS}{}", serde_json::to_string(text)?)
     };
-    let output = ask(agent, &prompt, None, mode, emit).await?;
+    let output = ask_stream(
+        agent,
+        &prompt,
+        None,
+        mode,
+        emit,
+        planning_context("plan_only"),
+        None::<fn(&str) -> bool>,
+    )
+    .await?;
     decode(&output)
 }
 pub(crate) const MAX_TRANSIENT_POLL_RETRIES: u32 = 3;
@@ -866,7 +875,16 @@ pub(crate) async fn ask(
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<String> {
-    ask_stream(agent, prompt, image, mode, emit, None::<fn(&str) -> bool>).await
+    ask_stream(
+        agent,
+        prompt,
+        image,
+        mode,
+        emit,
+        voice_text_context(),
+        None::<fn(&str) -> bool>,
+    )
+    .await
 }
 
 /// Fast full-duplex router query running on `Conversation::router_session` so
@@ -893,7 +911,7 @@ pub(crate) async fn ask_router(
         &client,
         &session,
         prompt,
-        Some(voice_text_context()),
+        Some(planning_context("classify")),
         opts.clone(),
         mode,
     )
@@ -907,7 +925,7 @@ pub(crate) async fn ask_router(
                 &client2,
                 &session2,
                 prompt,
-                Some(voice_text_context()),
+                Some(planning_context("classify")),
                 opts,
                 mode,
             )
@@ -968,6 +986,7 @@ pub(crate) async fn ask_stream<F>(
     image: Option<&str>,
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
+    mut context: Value,
     early_line: Option<F>,
 ) -> Result<String>
 where
@@ -994,7 +1013,7 @@ where
         }
     };
     crate::timing::mark("session_ready");
-    let context = if let Some(jpeg) = image {
+    if let Some(jpeg) = image {
         ensure!(
             !mode.has_changed().unwrap_or(true),
             "{}",
@@ -1007,17 +1026,15 @@ where
             .context(tr!("planner.error.frame_not_accepted"))?;
         crate::computer::frame::note_upload_duration(upload_started.elapsed());
         crate::timing::mark("frame_attached");
-        Some(voice_context(&id))
-    } else {
-        Some(voice_text_context())
-    };
+        attach_reference(&mut context, &id);
+    }
     ensure!(
         !mode.has_changed().unwrap_or(true),
         "{}",
         tr!("planner.error.stopped")
     );
     let options = agent.choice.run_options();
-    let run = submit_run(&client, &session, prompt, context, options, mode)
+    let run = submit_run(&client, &session, prompt, Some(context), options, mode)
         .await?
         .map_err(|err| {
             let short = crate::diag::preview(&format!("{err:#}"), 130);
@@ -1316,10 +1333,12 @@ where
     }
 }
 
-fn voice_context(reference: &str) -> Value {
-    // CueMesh accepts the voice product as a source. A desktop program is
-    // not itself a registered DCC host or a separate context kind.
-    json!({"kind":"voice","app":"dcc-buddy","attrs":{"reference_image_id":reference}})
+fn attach_reference(context: &mut Value, id: &str) {
+    context["attrs"]["reference_image_id"] = json!(id);
+}
+
+pub(crate) fn planning_context(purpose: &str) -> Value {
+    json!({"kind":"voice","app":"dcc-buddy","attrs":{"purpose":purpose}})
 }
 
 fn voice_text_context() -> Value {
@@ -1521,7 +1540,15 @@ mod tests {
     use super::*;
     #[test]
     fn a_window_reference_uses_a_supported_cuemesh_source() {
-        let context = voice_context("frame-1");
+        assert_eq!(planning_context("classify")["attrs"]["purpose"], "classify");
+        assert_eq!(
+            planning_context("plan_only")["attrs"]["purpose"],
+            "plan_only"
+        );
+        assert!(voice_text_context().get("attrs").is_none());
+        let mut context = planning_context("plan_only");
+        attach_reference(&mut context, "frame-1");
+        assert_eq!(context["attrs"]["purpose"], "plan_only");
         assert_eq!(context["kind"], "voice");
         assert_eq!(context["attrs"]["reference_image_id"], "frame-1");
         assert!(context["attrs"].get("gateway_session").is_none());
