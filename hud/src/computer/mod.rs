@@ -1250,6 +1250,13 @@ impl Turn<'_> {
     }
     async fn select(&mut self, input: Goal, routing: Routing) -> Result<SelectRoute> {
         let mut windows_prefetched: Option<Vec<Target>> = None;
+        let may_clarify = matches!(input, Goal::Text(_))
+            && routing.allow_model
+            && routing.known.is_none()
+            && !routing.from_file
+            && !routing.replacement
+            && self.agent.host.desktop.is_none()
+            && !crate::host::local_only();
         let mut dest = match input {
             // Already classified by the mid-turn duplex router: skip a second
             // 8-20s LLM classification call when draining the task queue.
@@ -1316,7 +1323,7 @@ impl Turn<'_> {
                                 let existing =
                                     cua::matching_windows(None).await.unwrap_or_default();
                                 let classified = crate::duplex::classify_turn(
-                                    self.agent, &first, &existing, None, self.mode, self.emit,
+                                    self.agent, &first, &existing, None, None, self.mode, self.emit,
                                 )
                                 .await?;
                                 self.goal = if classified.goal.is_empty() {
@@ -1373,7 +1380,7 @@ impl Turn<'_> {
                         let cleaned = compact::strip_think_and_fence(&route).unwrap_or_default();
                         let existing = cua::matching_windows(None).await.unwrap_or_default();
                         let classified = crate::duplex::classify_turn(
-                            self.agent, &text, &existing, None, self.mode, self.emit,
+                            self.agent, &text, &existing, None, None, self.mode, self.emit,
                         )
                         .await?;
                         match classify_select_route(classified, text, Some(cleaned)) {
@@ -1439,7 +1446,15 @@ impl Turn<'_> {
                     // speech fragments / bystander side-talk ("所以我", "好我知道了").
                     let existing = cua::matching_windows(None).await.unwrap_or_default();
                     let classified = crate::duplex::classify_turn(
-                        self.agent, &text, &existing, None, self.mode, self.emit,
+                        self.agent,
+                        &text,
+                        &existing,
+                        None,
+                        may_clarify
+                            .then(crate::duplex::jev::Config::from_env)
+                            .flatten(),
+                        self.mode,
+                        self.emit,
                     )
                     .await?;
                     match classify_select_route(classified, text, None) {
