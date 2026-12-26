@@ -32,6 +32,8 @@ export interface AgentStreamEvent {
   delta?: string
   model?: string
   effort?: string
+  status?: string
+  error?: string
   pending?: boolean
   verified?: boolean
   failed?: boolean
@@ -112,6 +114,16 @@ function preserveTurn(state: AgentStreamState, id: string, now: number): AgentSt
   return id && state.turnId && id !== state.turnId ? freshTurn(state, id, now) : state
 }
 
+function beginTurn(state: AgentStreamState, id: string, now: number): AgentStreamState {
+  const next = state.status === 'idle'
+    || state.status === 'done'
+    || state.status === 'error'
+    || state.status === 'paused'
+    ? freshTurn(state, id, now)
+    : preserveTurn(state, id, now)
+  return { ...next, startedAt: next.startedAt ?? now }
+}
+
 function finish(state: AgentStreamState, status: AgentStreamStatus, subtitle: string, now: number): AgentStreamState {
   return { ...state, status, subtitle, endedAt: now }
 }
@@ -183,6 +195,34 @@ export function reduceAgentStream(
       status,
       subtitle: firstText(event.message, data.message) ?? previous.subtitle,
     }
+  }
+
+  if (event.op === 'working') {
+    const next = beginTurn(previous, id, now)
+    return {
+      ...next,
+      status: 'running',
+      subtitle: firstText(event.message, data.message) ?? '正在执行',
+    }
+  }
+
+  if (event.op === 'ended') {
+    const error = firstText(event.error, data.error, event.message, data.message)
+    const next = preserveTurn(previous, id, now)
+    return error
+      ? finish({ ...next, error }, 'error', error, now)
+      : finish(next, 'done', firstText(event.message, data.message) ?? '已结束', now)
+  }
+
+  if (event.op === 'error' || event.op === 'warning' || event.op === 'lost' || event.op === 'plan_failed') {
+    const message = firstText(event.error, data.error, event.message, data.message)
+      ?? (event.op === 'warning' ? '执行警告' : '执行失败')
+    return finish({ ...preserveTurn(previous, id, now), error: message }, 'error', message, now)
+  }
+
+  if (event.op === 'stopped') {
+    const next = preserveTurn(previous, id, now)
+    return finish(next, 'paused', firstText(event.message, data.message) ?? (event.paused ? '已暂停' : '已停止'), now)
   }
 
   if (event.op === 'rtc_caption') {

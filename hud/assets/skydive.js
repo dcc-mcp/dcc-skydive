@@ -460,8 +460,9 @@ function key(action){
    case 'voice':$('voice').click();break
  }
 }
-window.receive=e=>{
- if(e.op==='live'||['starting','partial','user','result','status','rtc_caption'].includes(e.op))window.dispatchAgentStream?.(e)
+ const agentStreamOps=['live','starting','partial','user','result','status','rtc_caption','working','ended','error','warning','lost','plan_failed','stopped']
+ window.receive=e=>{
+  if(agentStreamOps.includes(e.op))window.dispatchAgentStream?.(e)
  if(e.op==='rtc_caption'){showLiveCaption(e.text);return}
  if(e.op.startsWith('rtc_')){window.skyDivePeer(e);return}
  const msg=e.message||''

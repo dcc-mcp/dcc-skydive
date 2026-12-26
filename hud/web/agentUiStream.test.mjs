@@ -66,3 +66,33 @@ test('keeps replay timestamps deterministic when a live call changes turn identi
   assert.equal(second.startedAt, 25)
   assert.equal(second.title, 'DCC SkyDive')
 })
+
+test('settles thinking for host lifecycle outcomes', () => {
+  const thinking = reduceAgentStream(EMPTY_AGENT_STREAM_STATE, { op: 'starting', id: 'turn-1' }, 10)
+  const cases = [
+    [{ op: 'working', message: '正在执行' }, 'running', '正在执行'],
+    [{ op: 'ended' }, 'done', '已结束'],
+    [{ op: 'error', message: '服务启动失败' }, 'error', '服务启动失败'],
+    [{ op: 'warning', message: '服务启动失败' }, 'error', '服务启动失败'],
+    [{ op: 'plan_failed', message: '规划失败' }, 'error', '规划失败'],
+    [{ op: 'stopped' }, 'paused', '已停止'],
+  ]
+
+  for (const [event, status, subtitle] of cases) {
+    const settled = reduceAgentStream(thinking, event, 20)
+    assert.equal(settled.status, status, event.op)
+    assert.equal(settled.subtitle, subtitle, event.op)
+    if (event.op !== 'working') assert.equal(settled.endedAt, 20, event.op)
+  }
+})
+
+test('keeps the failure reason when a service startup error is nested in data', () => {
+  const thinking = reduceAgentStream(EMPTY_AGENT_STREAM_STATE, { op: 'starting', id: 'turn-2' }, 10)
+  const failed = reduceAgentStream(thinking, {
+    op: 'error',
+    data: { message: '服务启动失败', runId: 'turn-2' },
+  }, 20)
+  assert.equal(failed.status, 'error')
+  assert.equal(failed.error, '服务启动失败')
+  assert.equal(failed.turnId, 'turn-2')
+})
