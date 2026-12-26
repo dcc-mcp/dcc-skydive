@@ -23,14 +23,52 @@ pub(super) fn unconfigured(home: &Path) -> bool {
 }
 
 fn document(workspace: &Path) -> Value {
+    let mut command = codex_app_server_command();
+    command.push("app-server".into());
     json!({"apiVersion":"cuemesh.dev/v1","kind":"Team","metadata":{"name":"DCC SkyDive Voice"},
         "agents":[{
             "id":"codex","type":"generic","name":"Codex","provider":"openai",
-            "entrypoints":{"acp":{"command":["codex","app-server"],
+            "entrypoints":{"acp":{"command":command,
                 "protocol":"codex-app-server","automation_tools":false,"cwd":workspace}},
             "capabilities":{"sessions":"supported","acp":"supported"}
         }]
     })
+}
+
+/// Prefer the Codex Desktop-bundled App Server when the user has the Desktop
+/// app but no standalone CLI on PATH. Desktop's packaged binary speaks the
+/// same `codex app-server` protocol. An explicit override remains available
+/// for enterprise installs with a custom location.
+fn codex_app_server_command() -> Vec<String> {
+    if let Some(path) = std::env::var_os("DCC_SKYDIVE_CODEX_APP_SERVER") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return vec![path.to_string_lossy().into_owned()];
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut candidates = Vec::new();
+        if let Some(root) = std::env::var_os("ProgramFiles") {
+            let root = PathBuf::from(root).join("WindowsApps");
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("OpenAI.Codex_") {
+                        let path = entry.path().join("app/resources/codex.exe");
+                        if path.is_file() {
+                            candidates.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort();
+        if let Some(path) = candidates.pop() {
+            return vec![path.to_string_lossy().into_owned()];
+        }
+    }
+    vec!["codex".into()]
 }
 
 pub(super) struct Profile {
@@ -103,7 +141,9 @@ mod tests {
         let doc = document(Path::new("workspace"));
         let entry = &doc["agents"][0]["entrypoints"]["acp"];
         assert_eq!(entry["automation_tools"], false);
-        assert_eq!(entry["command"], json!(["codex", "app-server"]));
+        let command = entry["command"].as_array().unwrap();
+        assert_eq!(command.last(), Some(&json!("app-server")));
+        assert!(command[0].as_str().unwrap().ends_with("codex") || command[0].as_str().unwrap().ends_with("codex.exe"));
         assert!(entry.get("env").is_none());
     }
 }

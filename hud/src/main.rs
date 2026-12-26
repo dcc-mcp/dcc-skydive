@@ -917,7 +917,14 @@ impl App {
     }
     fn submit_window(&mut self, intent: Intent, caption: &str) -> Result<()> {
         let edit = intent == Intent::Confirm;
-        let hide = intent == Intent::Confirm && self.scope == Some(Scope::Pointer);
+        // The always-on-top HUD must yield before any physical or semantic
+        // target operation. Pointer mode used to be the only hidden route,
+        // which left Field/Form confirmations covering the exact target and
+        // caused DCC-CUA visible-window proof to fail after confirmation.
+        let hide = intent == Intent::Confirm
+            && self
+                .scope
+                .is_some_and(|scope| !matches!(scope, Scope::Guide | Scope::Document | Scope::Controls));
         self.session
             .as_ref()
             .context("请重新连接目标窗口")?
