@@ -107,7 +107,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: dcc-mcp/cuemesh
-          ref: fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+          ref: b13c42210418dcec5dc4228bede1a384c0084158
           path: .work/cuemesh-source
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0

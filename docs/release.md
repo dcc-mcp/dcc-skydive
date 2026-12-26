@@ -20,7 +20,7 @@ $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
 $env:SHERPA_ONNX_ARCHIVE_DIR = (Resolve-Path .work/vendor).Path
 ./scripts/verify-artwork.ps1
 git clone --no-checkout https://github.com/dcc-mcp/cuemesh.git .work/cuemesh-source
-git -C .work/cuemesh-source checkout --detach fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+git -C .work/cuemesh-source checkout --detach b13c42210418dcec5dc4228bede1a384c0084158
 ./scripts/build-cuemesh.ps1
 git clone --no-checkout https://github.com/dcc-mcp/dcc-cua.git .work/cua-source
 git -C .work/cua-source checkout --detach 00e77920c9673b92c2eab593cbc46f0ae82f8e13

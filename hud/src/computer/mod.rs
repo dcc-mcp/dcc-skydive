@@ -3004,4 +3004,36 @@ mod tests {
             _ => panic!("expected ClassifiedRoute::Target"),
         }
     }
+
+    #[test]
+    fn classify_select_route_preserves_mixed_reminder() {
+        let mixed = crate::duplex::TurnDecision {
+            kind: crate::duplex::DuplexKind::Execute,
+            goal: "export current scene".into(),
+            observe_only: true,
+            schedule: Some(crate::duplex::ScheduleIntent {
+                op: "create".into(),
+                kind: "remind".into(),
+                delay_seconds: Some(300),
+                title: "Stand up".into(),
+                prompt: "Stand up".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(mixed.has_mixed_reminder());
+        match classify_select_route(
+            mixed,
+            "export scene and remind me in 5 minutes".into(),
+            None,
+        ) {
+            ClassifiedRoute::Immediate(SelectRoute::Schedule { decision, raw }) => {
+                assert_eq!(raw, "export scene and remind me in 5 minutes");
+                assert_eq!(decision.goal, "export current scene");
+                assert!(decision.observe_only);
+                assert_eq!(decision.schedule.unwrap().delay_seconds, Some(300));
+            }
+            _ => panic!("expected SelectRoute::Schedule for mixed reminder"),
+        }
+    }
 }

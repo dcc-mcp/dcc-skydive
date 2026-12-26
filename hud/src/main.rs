@@ -1956,6 +1956,9 @@ impl App {
             }
             Command::ScheduleConfirm { id, approve } => {
                 let item = self.pending_fired_schedules.remove(&id);
+                if approve && self.consent.locked() {
+                    self.warn(&tr!("app.schedule.offline"));
+                }
                 if approve
                     && !self.consent.locked()
                     && !self.consent.waiting()

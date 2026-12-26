@@ -62,7 +62,7 @@ export DCC_BUDDY_CUA_SHA256 DCC_BUDDY_CUA_SDK_SHA256
 DCC_BUDDY_CUA_SHA256=$(shasum -a 256 "$staged/dcc-cua" | cut -d' ' -f1)
 DCC_BUDDY_CUA_SDK_SHA256=$(shasum -a 256 "$staged/libdcc_cua_sdk.dylib" | cut -d' ' -f1)
 "$staged/dcc-cua" --version
-mesh_rev=fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
+mesh_rev=b13c42210418dcec5dc4228bede1a384c0084158
 if [[ ! -e .work/cuemesh-source ]]; then
   (
     stage=$(mktemp -d "$PWD/.work/cuemesh-checkout.XXXXXXXX")
