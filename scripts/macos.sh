@@ -54,9 +54,9 @@ for file in "$staged/libdcc_cua_sdk.dylib" "$staged/dcc-cua"; do
   fi
   codesign --verify --strict "$file"
 done
-export DCC_BUDDY_CUA_SHA256 DCC_BUDDY_CUA_SDK_SHA256
-DCC_BUDDY_CUA_SHA256=$(shasum -a 256 "$staged/dcc-cua" | cut -d' ' -f1)
-DCC_BUDDY_CUA_SDK_SHA256=$(shasum -a 256 "$staged/libdcc_cua_sdk.dylib" | cut -d' ' -f1)
+export DCC_SKYDIVE_CUA_SHA256 DCC_SKYDIVE_CUA_SDK_SHA256
+DCC_SKYDIVE_CUA_SHA256=$(shasum -a 256 "$staged/dcc-cua" | cut -d' ' -f1)
+DCC_SKYDIVE_CUA_SDK_SHA256=$(shasum -a 256 "$staged/libdcc_cua_sdk.dylib" | cut -d' ' -f1)
 "$staged/dcc-cua" --version
 mesh_rev=fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf
 if [[ ! -e .work/cuemesh-source ]]; then
@@ -77,18 +77,18 @@ test -z "$(git -C .work/cuemesh-source status --porcelain --untracked-files=no)"
 cargo build --manifest-path .work/cuemesh-source/Cargo.toml --target-dir "$PWD/.work/cuemesh-target" --locked --release --bin cuemesh
 mesh="$PWD/.work/cuemesh-target/release/cuemesh"
 codesign --force -s - "$mesh"
-export DCC_BUDDY_CUEMESH_SHA256
-DCC_BUDDY_CUEMESH_SHA256=$(shasum -a 256 "$mesh" | cut -d' ' -f1)
+export DCC_SKYDIVE_CUEMESH_SHA256
+DCC_SKYDIVE_CUEMESH_SHA256=$(shasum -a 256 "$mesh" | cut -d' ' -f1)
 npm ci --prefix hud/web --no-audit --no-fund
 npm run build --prefix hud/web
 npm test --prefix hud/web
-node --check hud/assets/buddy.js
+node --check hud/assets/skydive.js
 # Extract only the slice native to this runner.
 unzip -qo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-0.23.4-macos-universal2.zip" dccmcp -d "$SHERPA_ONNX_ARCHIVE_DIR"
 lipo "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp" -thin "$native" -output "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch"
 codesign --force -s - "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch"
-DCC_BUDDY_MCP_SHA256=$(shasum -a 256 "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch" | cut -d' ' -f1)
-export DCC_BUDDY_MCP_SHA256
+DCC_SKYDIVE_MCP_SHA256=$(shasum -a 256 "$SHERPA_ONNX_ARCHIVE_DIR/dccmcp-$arch" | cut -d' ' -f1)
+export DCC_SKYDIVE_MCP_SHA256
 # Use the verified libraries even if a restored cache has an empty native directory.
 tar -xjf "$SHERPA_ONNX_ARCHIVE_DIR/$speech.tar.bz2" -C "$SHERPA_ONNX_ARCHIVE_DIR"
 export SHERPA_ONNX_LIB_DIR="$SHERPA_ONNX_ARCHIVE_DIR/$speech/lib"
@@ -97,12 +97,12 @@ test -s "$SHERPA_ONNX_LIB_DIR/libonnxruntime.dylib"
 cargo clean --release -p sherpa-onnx-sys --manifest-path hud/Cargo.toml
 cargo build --release --manifest-path hud/Cargo.toml --locked
 DYLD_FALLBACK_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR" cargo test --release --manifest-path hud/Cargo.toml --locked
-app="$PWD/dist/DCC Buddy Voice.app"
+app="$PWD/dist/DCC SkyDive Voice.app"
 bin="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
 helpers="$app/Contents/Helpers"
 mkdir -p "$bin" "$helpers" "$resources/model" "$resources/notices"
-cp target/release/dcc-buddy-voice "$bin/"
+cp target/release/dcc-skydive "$bin/"
 cp -L "$SHERPA_ONNX_LIB_DIR/"*.dylib "$bin/"
 cp notices/*.txt hud/assets/selector.js.LEGAL.txt "$resources/notices/"
 cp README.md LICENSE "$resources/"
@@ -122,12 +122,12 @@ done
 codesign --force -s - "$app"
 codesign --verify --deep --strict "$app"
 (cd "$app/Contents" && shasum -a 256 -c Resources/notices/native-components.sha256)
-otool -L "$bin/dcc-buddy-voice"
-otool -l "$bin/dcc-buddy-voice" | grep 'path @executable_path (offset'
+otool -L "$bin/dcc-skydive"
+otool -l "$bin/dcc-skydive" | grep 'path @executable_path (offset'
 "$helpers/dcc-cua" --version
 "$bin/cuemesh" --version
 "$bin/dccmcp" --version
-env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$bin/dcc-buddy-voice" --check-bundle
-archive="dcc-buddy-voice-$version-macos-$arch.zip"
+env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH "$bin/dcc-skydive" --check-bundle
+archive="dcc-skydive-$version-macos-$arch.zip"
 ditto -c -k --keepParent "$app" "dist/$archive"
 (cd dist && shasum -a 256 "$archive" > "SHA256SUMS-mac-$arch")

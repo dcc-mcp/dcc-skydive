@@ -175,6 +175,18 @@ impl Native {
                 route["activation_scope"] == "same_exact_pid_hwnd_session",
                 "未核实窗口激活范围"
             );
+            // Older 1.35.0 packages expose the sequence descriptor but
+            // reject this client's full Windows input scope at start_task.
+            let keyboard = &manifest["runtime"]["keyboard"];
+            ensure!(
+                keyboard["schema"] == "dcc-cua/windows-keyboard/v1"
+                    && keyboard["scope"] == "foreground_exact_window"
+                    && keyboard["sequence_max_modifiers"] == 4
+                    && keyboard["keys"]
+                        .as_array()
+                        .is_some_and(|keys| { keys.iter().any(|key| key["name"] == "F24") }),
+                "DCC-CUA 缺少 Windows 单窗口键盘能力，请核对随包驱动"
+            );
         } else {
             ensure!(
                 route["input_available"] == true

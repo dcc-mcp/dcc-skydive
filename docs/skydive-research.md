@@ -30,7 +30,40 @@ REA CLI 6.7.0 returned four records. Their input hashes matched the installed fi
 | `Skydive.exe` | `inspect-managed-artifact` · managed metadata unavailable | `ev_6a4663296e5b79345f5725deb18479ea54e3cd3f55d69dc5313f6e9003a087b7` |
 | `SkydiveRTC.dll` | `inspect-managed-artifact` · managed metadata unavailable | `ev_aaf38dbbd62dd5072e3087b3b20f6ec98f7ae2e3292a417244c3f0b3fbbfb8bf` |
 
-## Design implications for DCC Buddy
+## Windows 26.1218.6710.0 · outgoing audio
+
+The newer installed build has a caller that checks audio readiness before entering a send loop. REA 6.7.0 and Ghidra 12.1.4 inspected the files offline. LLVM independently matched the import table to the call sites. The PE records identify the inputs. All call sites below belong to the executable.
+
+| File | SHA-256 | REA resource evidence |
+| --- | --- | --- |
+| `Skydive.exe` | `889a934f2d68cb5109c9bd70bc2dc812cd0b8c76342bd1e9e2c909fa94f7366a` | `ev_4651e28ba19c33e16573b988bceee12cb4b977a6db48e5a28092111c5e0c7edd` |
+| `SkydiveRTC.dll` | `738822b91f07e176a06acb9150253a5e654c41c09263eb83b1e6ec9788fe8721` | `ev_d864286ade162c0fb98d8e9daefe3f3a874d03ac3a6e276091cab0c385e89dde` |
+
+| Question | Static observation | REA evidence |
+| --- | --- | --- |
+| Are the checks distinct? | `0x140840560` calls `skydive_rtc_ready`. A different routine at `0x140842580` returns zero when the peer is unavailable and otherwise calls `skydive_rtc_audio_ready`. | `ev_e63b931217701e6a748c0ba06f7be5a6228ab3e3326ab759592a4786c7cbfc2a` · `ev_6cf9bef7a8ff6d34944bf344cead09713de0f0539735e941885cce261d27ba1a` |
+| Does audio readiness affect sending? | In `0x140176670`, a clear low bit from the readiness call at `0x1401766a1` skips the loop. The loop checks the result of the send routine called at `0x1401769bf` and exits on failure. | `ev_af772f7053d5fe5a52c8f6d104499a0e6a149c2e5059f84e8317eaa8863e5179` · `ev_f7a84c947ab2c0ddc5dacffdae0e26f6b64b8f027bfaa1db98444ae30c2ddb17` |
+| What happens to incomplete blocks? | The send routine at `0x140842980` splits the accumulated count using a remainder modulo 960. It checks non-finite floats during conversion, calls `skydive_rtc_audio_v2` for complete groups and retains a remainder on success. | `ev_07390a0323c21ea0905c8889bddd4354199d1af06e8240e7746355459815a243` |
+
+The default analysis timed out. The successful pass disabled Decompiler Switch Analysis, Stack and Function ID. These observations cover one direct call path. The runtime sample rate, packet cadence, mute policy, buffering inside the DLL and behavior of indirect callers remain unknown.
+
+DCC SkyDive already uses 960 samples per 20 ms at 48 kHz. Our [capture code](../hud/src/audio_io/capture.rs) skips resampling for matching mono input. Our [voice controls](../hud/src/voice/control.rs) preserve mute across playback commands and invalidate stale blocks on resume. Those policies are local design choices. The [offline measurements](../benchmarks/windows-voice/README.md#麦克风分帧开销) cover sample processing and queue transfer.
+
+## Windows 26.1218.6710.0 · video scheduling
+
+This pass reused the executable hash and Ghidra profile above. It followed paths from the `SkydiveRTC.dll` imports into `Skydive.exe`. REA neither launched the program nor attached to a live process.
+
+| Question | Observed control flow | REA evidence |
+| --- | --- | --- |
+| When can the client request video admission? | A callback at `0x1408440f0` forwards to `0x140848b90`. That routine requires an available peer and a return value of 1 from `skydive_rtc_ready` before calling `skydive_rtc_admit_video`. The other path calls a different routine. | `ev_1252577bced33c687b98e8fb3561b1af3236dec56249c4ab42128488ae1515db` · `ev_87040581234dd63f4522b93a1088ab82035c4175324b276887fb329547ead10f` |
+| Does the keyframe signal reach decision logic? | `0x14016b8a0` calls a wrapper for `skydive_rtc_take_keyframe_request` and combines the low bit with two local conditions. Which downstream encoder options change remains unresolved. | `ev_0f2e778b76cb237b10d811c29cdcf2bb4bf4995e433db770c29179879a24931d` · `ev_c9edaa6419fc4a72611acf9b8cd3b2cc2056faa44c5e355d257872e33be1316d` |
+| How is unfinished work released? | The teardown routine at `0x14083fe70` takes an exclusive lock, clears a stored pointer, records completion and conditionally calls `skydive_rtc_finish_video` after releasing the lock. This is consistent with one-time cleanup on that path. | `ev_de69749f66da865f3c17b9a9c45f0413691f52fe0078578f8b97b1595e0407a2` |
+| Is there evidence of scheduled asynchronous work? | `0x140840280` stores the video admission callback before allocating a Swift task. Separately, `0x1401751f0` passes the keyframe handler to a Swift task switch. Neither site establishes the execution order of the two tasks. | `ev_e1978ecb911c8635a2c4f630d7d19e7047c414a2cda63c8f65f486e181ba552c` · `ev_8cc6c934f605471080f38c3dc363a13fbc611a9a9d096710de384b97f43f2870` |
+| Where are elapsed times calculated? | Three routines reference reservation watches, cleanup, Swift continuous-clock duration calculations and advancing a clock instant. One watch registers the callback at `0x1408467a0`. These static references do not identify a timeout value or a particular server queue. | `ev_20ce1b6893586b18fd337e82c4b941228a22f85c1d27123bd8fcd06d240fb51a` · `ev_a02fd45eb7e725de39b915043da45b6120610f253dee18e92a96976bc4aa63e2` · `ev_b2239e0b31d98dd92a0ffcebfd89f22da4362b5091e909eb268a88f03dafe815` |
+
+The checks support separating readiness, preparation and work submission. They cannot establish a frame rate, queue policy, model response time or speech-to-action latency. No runtime comparison with Skydive was performed. DCC SkyDive uses these observations as design guidance for a local, revocable window preparation step. It keeps the live planner receipt and fresh control checks before dispatch.
+
+## Design implications for DCC SkyDive
 
 These are recommendations for the [session design](architecture.md). Runtime behavior in Skydive remains unverified.
 

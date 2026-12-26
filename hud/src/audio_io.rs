@@ -11,14 +11,18 @@ use std::sync::{
 };
 use tokio::sync::mpsc;
 
+mod capture;
+use capture::{CaptureSink, CapturedFrames, capture_queue};
+
 pub type Frame = Vec<f32>;
 pub struct Capture {
     _device: Stream,
-    pub frames: mpsc::Receiver<Frame>,
+    pub frames: CapturedFrames,
     pub failed: Arc<AtomicBool>,
 }
+
 pub fn disabled() -> bool {
-    std::env::var("DCC_BUDDY_DISABLE_MICROPHONE").is_ok_and(|v| {
+    std::env::var("DCC_SKYDIVE_DISABLE_MICROPHONE").is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
@@ -40,14 +44,14 @@ pub fn rms(pcm: &[f32]) -> f32 {
         .clamp(0., 1.)
 }
 impl Capture {
-    pub fn finish(self) -> Result<mpsc::Receiver<Frame>> {
+    pub fn finish(self) -> Result<impl Iterator<Item = Frame>> {
         // Stop the device callback first. Closing its channel while it was
         // producing the final block used to look like an overflow on release.
         drop(self._device);
         if self.failed.load(Ordering::Acquire) {
             bail!("录音中断，未执行")
         }
-        Ok(self.frames)
+        Ok(self.frames.drain())
     }
     pub fn open(name: &str) -> Result<Self> {
         if disabled() {
@@ -62,7 +66,7 @@ impl Capture {
         }
         .context("所选麦克风不可用，请检查设备或 Windows 权限")?;
         let conf = dev.default_input_config()?;
-        let (tx, frames) = mpsc::channel(20);
+        let (tx, frames) = capture_queue();
         let failed = Arc::new(AtomicBool::new(false));
         let stream = match conf.sample_format() {
             SampleFormat::F32 => record::<f32>(&dev, conf.config(), tx, failed.clone()),
@@ -83,7 +87,7 @@ impl Capture {
 fn record<T: SizedSample>(
     dev: &Device,
     conf: StreamConfig,
-    tx: mpsc::Sender<Frame>,
+    mut tx: CaptureSink,
     failed: Arc<AtomicBool>,
 ) -> Result<Stream>
 where
@@ -91,34 +95,16 @@ where
 {
     let channels = usize::from(conf.channels);
     let rate = conf.sample_rate.0;
-    let mut chunk = Vec::with_capacity(FRAME);
-    let mut phase = 0;
-    let mut last = 0f32;
+    if channels == 0 || rate == 0 {
+        bail!("麦克风的声道数或采样率无效")
+    }
     let overflow = failed.clone();
     Ok(dev.build_input_stream(
         &conf,
         move |samples: &[T], _| {
-            for frame in samples.chunks_exact(channels) {
-                let mono =
-                    frame.iter().map(|&s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
-                phase += RATE;
-                while phase >= rate {
-                    phase -= rate;
-                    chunk.push(mono + (last - mono) * (phase as f32 / RATE as f32));
-                    if chunk.len() == FRAME {
-                        let block = std::mem::replace(&mut chunk, Vec::with_capacity(FRAME));
-                        // A gap might change the meaning of a command. Discard the whole turn.
-                        match tx.try_send(block) {
-                            Ok(()) => (),
-                            Err(mpsc::error::TrySendError::Closed(_)) => return,
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                overflow.store(true, Ordering::Release);
-                                return;
-                            }
-                        }
-                    }
-                }
-                last = mono;
+            // A gap might change the meaning of a command. Discard the whole turn.
+            if let Err(mpsc::error::TrySendError::Full(_)) = tx.write(samples, channels, rate) {
+                overflow.store(true, Ordering::Release);
             }
         },
         move |_| failed.store(true, Ordering::Release),

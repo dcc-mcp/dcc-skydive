@@ -111,8 +111,7 @@ impl Edit {
             if turn.updates.merge(&mut turn.goal) {
                 return Ok(ResultState::ChangedGoal);
             }
-            turn.input_attempted = true;
-            (turn.emit)(json!({"op":"computer_dispatch"}));
+            turn.begin_input()?;
             timing::mark("dispatch_requested");
             let reply = field.call("execute_action", body).await?;
             ensure!(

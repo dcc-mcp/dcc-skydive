@@ -38,7 +38,7 @@ pub async fn request(
         &json!({"hwnd":t.window_id,"pid":t.pid,"font":font,"scope":scope,"expected":expected,"apply":expected.is_some()}),
     )?;
     data.push(b'\n');
-    let path = std::env::current_exe()?.with_file_name("dcc-buddy-powerpoint.exe");
+    let path = std::env::current_exe()?.with_file_name("dcc-skydive-powerpoint.exe");
     let mut child = crate::cua::child_process(path)
         .kill_on_drop(true)
         .env_remove("CUEMESH_TOKEN")

@@ -5,6 +5,8 @@ export interface AgentModelSelectorOption {
   value: string;
   label: string;
   provider?: string;
+  recommended?: boolean;
+  recommendation?: string;
 }
 
 export interface AgentModelSelectorProps {
@@ -17,7 +19,7 @@ export interface AgentModelSelectorProps {
   disabled?: boolean;
 }
 
-/** Reusable controlled model selector for DCC Buddy Agent surfaces. */
+/** Reusable controlled model selector for DCC SkyDive Agent surfaces. */
 export function AgentModelSelector({
   models,
   value,
@@ -62,8 +64,10 @@ export function AgentModelSelector({
               aria-pressed={selected}
               onClick={() => void onChange(model.value)}
               className={`flex min-h-[36px] w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${selected ? 'bg-[var(--dcc-active)] font-medium text-[var(--dcc-text)]' : 'text-[var(--dcc-secondary)] hover:bg-[var(--dcc-hover)] hover:text-[var(--dcc-text)]'}`}
+              title={model.recommendation}
             >
               <span className="min-w-0 flex-1 truncate">{model.label || model.value}</span>
+              {model.recommended && <span className="shrink-0 rounded-[4px] bg-[var(--dcc-active)] px-1.5 py-0.5 text-[9px] text-[var(--dcc-text)]">推荐</span>}
               {model.provider && <span className="shrink-0 font-mono-tabular text-[9.5px] text-[var(--dcc-muted)]">{model.provider}</span>}
               {selected && <Check size={13} className="shrink-0 text-[var(--dcc-text)]" />}
             </button>

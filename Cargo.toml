@@ -10,7 +10,7 @@ description = "Standalone creative assistant coordination core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "dcc-buddy-cli"
+name = "dcc-skydive-cli"
 path = "src/main.rs"
 
 [dependencies]

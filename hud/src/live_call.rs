@@ -2,7 +2,7 @@
 use crate::{
     Emit,
     audio_io::{Capture, Speaker, rms},
-    voice::Mode,
+    voice::{Controls, Mode},
     webrtc_peer::Peer,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -178,7 +178,7 @@ impl Conversation {
                     Some(d) if d.choice.agent == agent => d.session.clone(),
                     Some(_) => None,
                     None => (agent == crate::host::Choice::initial().agent)
-                        .then(|| std::env::var("DCC_BUDDY_SESSION").ok())
+                        .then(|| std::env::var("DCC_SKYDIVE_SESSION").ok())
                         .flatten(),
                 }
             };
@@ -396,10 +396,10 @@ impl Conversation {
         let managed = self.computer || crate::helium::selected(&self.choice);
         // The voice provider never inherits the execution model identifier.
         let mut body = json!({"sessionId":session,"agentId":self.choice.agent,"provider":"codex","sdp":sdp,
-            "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-buddy"});
+            "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-skydive"});
         if self.computer {
             body["context"] = json!(
-                "DCC Buddy Computer Use. The local client alone controls the authorized window. Acknowledge speech briefly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
+                "DCC SkyDive Computer Use. The local client alone controls the authorized window. Acknowledge speech briefly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
             );
         }
         if let Some(tag) = target {
@@ -439,7 +439,7 @@ impl Conversation {
         &self,
         pid: Option<u32>,
         device: String,
-        mut mode: watch::Receiver<Mode>,
+        mut controls: Controls,
         emit: &Emit,
         output_muted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
@@ -447,32 +447,17 @@ impl Conversation {
         let result=async {
             let (sdp,(client,session,target))=tokio::try_join!(peer.offer(),self.attach(pid,emit))?;
             let body=self.offer(&session,sdp,&target,false);
-            if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
-            let answer=self.negotiate(&client,body,&mut mode,emit, |_| {}).await?;
+            if controls.ended(){return Ok(())}
+            let answer=self.negotiate(&client,body,&mut controls.mode,emit, |_| {}).await?;
             let call=checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
             let media=async{
                 let sdp=self.verify_answer(&answer,&session,&target,call)?;
-                let mut muted=false;
-                {
-                    let handshake=peer.answer(sdp);
-                    tokio::pin!(handshake);
-                    loop{
-                        tokio::select!{
-                            biased;
-                            update=mode.changed()=>{
-                                if update.is_err(){return Ok(())}
-                                match *mode.borrow_and_update(){
-                                    Mode::Stop|Mode::Hangup=>return Ok(()),
-                                    Mode::Mute=>muted=true,
-                                    Mode::Listen=>muted=false,
-                                    Mode::Interrupt|Mode::Release|Mode::Quiet=>(),
-                                }
-                            },
-                            result=&mut handshake=>{result?;break;},
-                        }
-                    }
+                tokio::select! {
+                    biased;
+                    _ = controls.wait_for_end() => return Ok(()),
+                    result = peer.answer(sdp) => result?,
                 }
-                if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
+                let Some(muted) = controls.initial_mute() else { return Ok(()) };
                 let mut capture=Capture::open(&device)?;
                 let mut speaker=Some(Speaker::open(output_muted.clone())?);
                 let mut mic_started=false;
@@ -490,13 +475,15 @@ impl Conversation {
                 loop{
                     tokio::select!{
                         biased;
-                        state=mode.changed()=>{
-                            if state.is_err(){break}
-                            let action=*mode.borrow_and_update();
+                        action=controls.next()=>{
                             match action{
                                 Mode::Stop|Mode::Hangup=>break,
                                 Mode::Release=>(),
-                                Mode::Mute|Mode::Listen=>{muted=action==Mode::Mute;captions.reset();emit(json!({"op":"mute","muted":muted}));}
+                                Mode::Mute|Mode::Listen=>{
+                                    capture.frames.reset();
+                                    captions.reset();
+                                    emit(json!({"op":"mute","muted":action==Mode::Mute}));
+                                }
                                 Mode::Quiet|Mode::Interrupt=>{
                                     playback.interrupt();
                                     speaker=None;
@@ -530,9 +517,11 @@ impl Conversation {
                         }
                         pcm=capture.frames.recv()=>{
                             let pcm=pcm.context("麦克风已断开")?;
+                            ensure!(!capture.failed.load(Ordering::Acquire),"输入设备中断，已停止发送");
                             last_frame=Instant::now();
                             if !mic_started{emit(json!({"op":"listening","rtc":true}));mic_started=true}
-                            if !muted{
+                            if controls.allows_input(){
+                                ensure!(!peer.disconnected(),"WebRTC 已断开");
                                 if last_level.elapsed()>=Duration::from_millis(32) && last_output.is_none_or(|t:Instant|t.elapsed()>Duration::from_millis(165)){
                                     emit(json!({"op":"level","value":rms(&pcm)}));last_level=Instant::now()
                                 }
@@ -565,7 +554,7 @@ impl Conversation {
                 }
                 Ok::<(),anyhow::Error>(())
             }.await;
-            let hangup=finish(&client,call,emit,&mut mode).await;
+            let hangup=finish(&client,call,emit,&mut controls.mode).await;
             emit(json!({"op":"backend","message":if hangup.is_ok(){"通话已结束，会话保留"}else{"未收到挂断回执，请在原会话核对"}}));
             media
         }.await;
@@ -1017,7 +1006,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires an explicitly configured realtime provider and a synthetic speech fixture"]
     async fn configured_service_media() {
-        let path = std::env::var("DCC_BUDDY_RTC_TEST_WAV").unwrap();
+        let path = std::env::var("DCC_SKYDIVE_RTC_TEST_WAV").unwrap();
         assert!(std::env::var_os("CUEMESH_TOKEN").is_some());
         let mut conversation = Conversation::default();
         conversation.choose(crate::host::Choice::initial());
@@ -1035,7 +1024,7 @@ mod tests {
             offer.contains("m=audio"),
             offer.contains("m=application")
         );
-        let answer=client.negotiate(json!({"sessionId":session,"provider":"codex","agentId":"codex","sdp":offer,"permissionMode":"read-only","source":"dcc-buddy"})).await.unwrap();
+        let answer=client.negotiate(json!({"sessionId":session,"provider":"codex","agentId":"codex","sdp":offer,"permissionMode":"read-only","source":"dcc-skydive"})).await.unwrap();
         let id = answer["callId"].as_str().unwrap();
         let result = async {
             let sdp = validate_answer(&answer, &session, &None, id)?;

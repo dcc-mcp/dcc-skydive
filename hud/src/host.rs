@@ -15,7 +15,7 @@ use uuid::Uuid;
 mod voice_profile;
 
 pub fn local_only() -> bool {
-    std::env::var("DCC_BUDDY_LOCAL_ONLY").is_ok_and(|v| {
+    std::env::var("DCC_SKYDIVE_LOCAL_ONLY").is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
@@ -37,13 +37,13 @@ impl Choice {
     pub fn initial() -> Self {
         let from = |k: &str| std::env::var(k).unwrap_or_default();
         Self {
-            agent: std::env::var("DCC_BUDDY_AGENT")
+            agent: std::env::var("DCC_SKYDIVE_AGENT")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "codex".into()),
-            model: from("DCC_BUDDY_MODEL"),
-            effort: from("DCC_BUDDY_EFFORT"),
-            tier: from("DCC_BUDDY_TIER"),
+            model: from("DCC_SKYDIVE_MODEL"),
+            effort: from("DCC_SKYDIVE_EFFORT"),
+            tier: from("DCC_SKYDIVE_TIER"),
         }
     }
     pub fn run_options(&self) -> Value {
@@ -92,6 +92,25 @@ pub struct DesktopTarget {
 pub struct Model {
     pub(crate) value: String,
     pub(crate) label: String,
+}
+
+fn recommendation_for_model(value: &str) -> Option<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        // Current DCC SkyDive policy. The provider catalog does not expose a
+        // stable visual-capability field, so this is a product recommendation
+        // and is labeled as such in the UI.
+        "gpt-6.1-terra" => Some("DCC SkyDive 推荐 · 实时语音/视觉候选 · 低推理"),
+        _ => None,
+    }
+}
+
+fn catalog_model(value: &str, label: &str, provider: &str) -> Value {
+    let mut item = json!({"value":value,"label":label,"provider":provider});
+    if let Some(reason) = recommendation_for_model(value) {
+        item["recommended"] = json!(true);
+        item["recommendation"] = json!(reason);
+    }
+    item
 }
 /// Only public catalog fields are deserialized. Do not open credential or config files.
 pub(crate) fn local_models() -> Vec<Model> {
@@ -194,7 +213,7 @@ impl Host {
         let explicit = [
             "CUEMESH_API_URL",
             "CUEMESH_TOKEN",
-            "DCC_BUDDY_SESSION",
+            "DCC_SKYDIVE_SESSION",
             "CUEMESH_DIR",
         ]
         .iter()
@@ -224,7 +243,7 @@ impl Host {
             match std::env::var("CUEMESH_API_URL") {
                 Ok(url) => {
                     let token = std::env::var("CUEMESH_TOKEN")
-                        .context("缺少共享 CueMesh 的授权，请从 DCC Buddy 重新打开")?;
+                        .context("缺少共享 CueMesh 的授权，请从 DCC SkyDive 重新打开")?;
                     Client::new(url, token)?
                 }
                 Err(_) if std::env::var_os("CUEMESH_TOKEN").is_some() => {
@@ -274,12 +293,13 @@ impl Host {
                 "efforts":helium::LEVELS,"tiers":[],"choice":chosen}));
         }
         let mut models = vec![json!({"value":"","label":"使用运行器默认模型"})];
+        let mut response_choice = chosen.clone();
         if let Some(desktop) = &self.desktop
             && desktop.choice.agent == chosen.agent
         {
             for model in &desktop.models {
                 if !model.value.is_empty() && model.value != "default" && model.value.len() <= 200 {
-                    models.push(json!({"value":model.value,"label":model.label,"provider":id}));
+                    models.push(catalog_model(&model.value, &model.label, id));
                 }
             }
         }
@@ -288,7 +308,7 @@ impl Host {
             && o["models"].as_array().is_some_and(Vec::is_empty)
         {
             for item in local_models() {
-                models.push(json!({"value":item.value,"label":item.label,"provider":id}));
+                models.push(catalog_model(&item.value, &item.label, id));
             }
         }
         for item in o["models"].as_array().into_iter().flatten() {
@@ -302,13 +322,27 @@ impl Host {
                 .as_str()
                 .or_else(|| o["model_labels"][value].as_str())
                 .unwrap_or(value);
-            models.push(json!({"value":value,"label":label,"provider":id}));
+            models.push(catalog_model(value, label, id));
         }
         if !chosen.model.is_empty() && !models.iter().any(|m| m["value"] == chosen.model) {
-            models.push(json!({"value":chosen.model,"label":chosen.model,"provider":id}));
+            models.push(catalog_model(&chosen.model, &chosen.model, id));
+        }
+        let recommended_model = models
+            .iter()
+            .find(|model| model["value"] == "gpt-6.1-terra")
+            .or_else(|| models.iter().find(|model| model["recommended"] == true))
+            .and_then(|model| model["value"].as_str())
+            .map(str::to_owned);
+        if response_choice.model.is_empty()
+            && let Some(model) = &recommended_model
+        {
+            response_choice.model = model.clone();
+            if response_choice.effort.is_empty() {
+                response_choice.effort = "low".into();
+            }
         }
         Ok(
-            json!({"op":"catalog","runtimes":runtimes,"models":models,"efforts":o["efforts"],"tiers":o["tiers"],"choice":chosen}),
+            json!({"op":"catalog","runtimes":runtimes,"models":models,"recommended_model":recommended_model,"efforts":o["efforts"],"tiers":o["tiers"],"choice":response_choice}),
         )
     }
 }
@@ -365,7 +399,7 @@ pub fn verify_bundle() -> Result<PathBuf> {
     } else {
         "cuemesh"
     };
-    let hash = option_env!("DCC_BUDDY_CUEMESH_SHA256")
+    let hash = option_env!("DCC_SKYDIVE_CUEMESH_SHA256")
         .context("当前构建未固定 CueMesh 版本，请使用完整发行包")?;
     crate::cua::verified_exe(name, hash)
 }
@@ -386,12 +420,12 @@ pub(crate) fn xdg_home(variable: &str, fallback: &str) -> Result<PathBuf> {
 fn service_home() -> Result<PathBuf> {
     #[cfg(windows)]
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("找不到本机应用目录")?)
-        .join("DccBuddy/Voice/CueMesh");
+        .join("DccSkyDive/Voice/CueMesh");
     #[cfg(target_os = "macos")]
     let home = PathBuf::from(std::env::var_os("HOME").context("找不到用户目录")?)
-        .join("Library/Application Support/DccBuddy/Voice/CueMesh");
+        .join("Library/Application Support/DccSkyDive/Voice/CueMesh");
     #[cfg(target_os = "linux")]
-    let home = xdg_home("XDG_STATE_HOME", ".local/state")?.join("DccBuddy/Voice/CueMesh");
+    let home = xdg_home("XDG_STATE_HOME", ".local/state")?.join("DccSkyDive/Voice/CueMesh");
     Ok(home)
 }
 async fn owned(native: bool) -> Result<Client> {
@@ -498,5 +532,14 @@ mod tests {
         agents["agents"][0]["can_chat"] = json!(false);
         assert_eq!(availability(&agents, "codex"), Unavailable);
         assert_eq!(availability(&agents, "unconfigured"), Unavailable);
+    }
+
+    #[test]
+    fn terra_is_the_only_policy_recommendation_without_provider_capability_data() {
+        let terra = catalog_model("gpt-6.1-terra", "GPT-6.1 Terra", "codex");
+        let sol = catalog_model("gpt-6.1-sol", "GPT-6.1-Sol", "codex");
+        assert_eq!(terra["recommended"], true);
+        assert!(terra["recommendation"].as_str().unwrap().contains("低推理"));
+        assert!(sol.get("recommended").is_none());
     }
 }

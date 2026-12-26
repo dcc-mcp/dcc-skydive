@@ -1,4 +1,4 @@
-//! Overlap a pre-authorized exact window's native capture with speech.
+//! Overlap a pre-authorized exact window's preparation with speech.
 //! The driver retains its newest frame. No image is requested from it, sent
 //! to a model, or persisted until a complete goal is admitted. No activation,
 //! keyboard, mouse or semantic input occurs on this preparatory path.
@@ -7,7 +7,7 @@ use crate::{
     Emit,
     cua::{Binding, Lease, Target},
     intent::{Action, Intent},
-    session::FieldRead,
+    session::{self, FieldRead},
     timing,
 };
 use anyhow::{Result, ensure};
@@ -22,7 +22,7 @@ pub struct Preview {
 }
 enum Prepared {
     Pixels(Box<Lease>),
-    Field(Box<FieldRead>),
+    Semantic(session::Prepared),
 }
 
 // A dropped sender means the voice session stopped or was superseded.
@@ -37,7 +37,7 @@ impl Prepared {
     fn lease(&mut self) -> &mut Lease {
         match self {
             Self::Pixels(lease) => lease,
-            Self::Field(field) => &mut field.lease,
+            Self::Semantic(ready) => ready.lease(),
         }
     }
 }
@@ -63,6 +63,16 @@ fn field_hint(words: &str) -> Option<Action> {
 }
 impl Preview {
     pub fn begin(binding: Binding, emit: Emit) -> Self {
+        Self::open(binding, emit, Scope::Computer)
+    }
+
+    /// Only an explicitly bound, authorized local utterance may preheat
+    /// accessibility. No values or single-use tokens survive the warm-up.
+    pub fn controls(binding: Binding, emit: Emit) -> Self {
+        Self::open(binding, emit, Scope::Controls)
+    }
+
+    fn open(binding: Binding, emit: Emit, scope: Scope) -> Self {
         let (transfer, mut request) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut windows = cua::matching_windows(Some(binding)).await?;
@@ -70,7 +80,7 @@ impl Preview {
                 .pop()
                 .ok_or_else(|| anyhow::anyhow!("已限定的窗口不可见"))?;
             decision::allowed_application(&target.app_name)?;
-            let Some(ready) = claimed(&mut request) else {
+            let Some(mut ready) = claimed(&mut request) else {
                 return Ok(None);
             };
             let identity = format!(
@@ -80,18 +90,39 @@ impl Preview {
                 binding.1
             );
             emit(json!({"op":"preview_binding","binding":identity}));
-            let mut lease = Lease::start(target, Scope::Computer).await?;
-            let prepare = lease.start_feed().await;
-            if let Err(e) = prepare {
-                lease.stop().await?;
-                return Err(e);
-            }
-            timing::mark("preview_ready_locally");
+            let mut lease = Lease::start(target, scope).await?;
+            let mut prepared = if scope == Scope::Controls {
+                if !ready {
+                    let Some(claim) = claimed(&mut request) else {
+                        lease.stop().await?;
+                        return Ok(None);
+                    };
+                    ready = claim;
+                }
+                if let Err(err) = lease.pin_for_speech().await {
+                    lease.stop().await?;
+                    return Err(err);
+                }
+                let reader = session::Standby::begin(lease.target.clone());
+                if let Err(err) = session::warm(&mut lease).await {
+                    lease.stop().await?;
+                    return Err(err);
+                }
+                timing::mark("controls_ready_locally");
+                Prepared::Semantic(session::Prepared::Controls(Box::new(lease), reader))
+            } else {
+                if let Err(e) = lease.start_feed().await {
+                    lease.stop().await?;
+                    return Err(e);
+                }
+                timing::mark("preview_ready_locally");
+                Prepared::Pixels(Box::new(lease))
+            };
             if ready || matches!(timeout(Duration::from_secs(60), request).await, Ok(Ok(()))) {
                 timing::mark("preview_transferred");
-                return Ok(Some(Prepared::Pixels(Box::new(lease))));
+                return Ok(Some(prepared));
             }
-            lease.stop().await?;
+            prepared.lease().stop().await?;
             timing::mark("preview_released");
             Ok(None)
         });
@@ -130,14 +161,22 @@ impl Preview {
                 };
                 ready = claim;
             }
+            if let Err(err) = lease.pin_for_speech().await {
+                lease.stop().await?;
+                return Err(err);
+            }
             let mut read = FieldRead::read(lease, action).await?;
             timing::mark("field_prepared_locally");
             if ready {
-                return Ok(Some(Prepared::Field(Box::new(read))));
+                return Ok(Some(Prepared::Semantic(session::Prepared::Field(
+                    Box::new(read),
+                ))));
             }
             let accepted = timeout(Duration::from_secs(20), request).await;
             if matches!(accepted, Ok(Ok(()))) {
-                return Ok(Some(Prepared::Field(Box::new(read))));
+                return Ok(Some(Prepared::Semantic(session::Prepared::Field(
+                    Box::new(read),
+                ))));
             }
             read.lease.stop().await?;
             timing::mark("field_preview_released");
@@ -172,18 +211,21 @@ impl Preview {
     pub async fn take(self, target: &Target) -> Result<Option<Lease>> {
         match self.checked(target).await? {
             Some(Prepared::Pixels(lease)) => Ok(Some(*lease)),
-            Some(Prepared::Field(mut field)) => {
-                field.lease.stop().await?;
+            Some(mut other) => {
+                other.lease().stop().await?;
                 Ok(None)
             }
             None => Ok(None),
         }
     }
-    pub async fn field(self, target: &Target) -> Result<Option<Box<FieldRead>>> {
-        match self.checked(target).await? {
-            Some(Prepared::Field(read)) => Ok(Some(read)),
-            Some(Prepared::Pixels(mut lease)) => {
-                lease.stop().await?;
+    // Hand off only to the original explicit binding. The active session
+    // rechecks its native instance and the control before dispatch.
+    pub async fn semantic(self, binding: Binding) -> Result<Option<session::Prepared>> {
+        ensure!(self.binding == binding, "预读窗口与当前授权不符");
+        match self.finish().await? {
+            Some(Prepared::Semantic(ready)) => Ok(Some(ready)),
+            Some(mut other) => {
+                other.lease().stop().await?;
                 Ok(None)
             }
             None => Ok(None),

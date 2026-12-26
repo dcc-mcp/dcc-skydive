@@ -12,6 +12,6 @@ if ((git -C $Source rev-parse HEAD) -ne $revision -or (git -C $Source status --p
 if ($LASTEXITCODE){throw 'CueMesh build failed'}
 [void](New-Item -ItemType Directory -Force $Destination)
 Copy-Item -LiteralPath "$Target/release/cuemesh.exe" -Destination "$Destination/cuemesh.exe" -Force
-$env:DCC_BUDDY_CUEMESH_SHA256=(Get-FileHash -LiteralPath "$Destination/cuemesh.exe").Hash.ToLowerInvariant()
+$env:DCC_SKYDIVE_CUEMESH_SHA256=(Get-FileHash -LiteralPath "$Destination/cuemesh.exe").Hash.ToLowerInvariant()
 & "$Destination/cuemesh.exe" --version
 if ($LASTEXITCODE){throw 'CueMesh executable failed'}

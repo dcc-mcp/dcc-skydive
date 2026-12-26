@@ -179,7 +179,9 @@ export function handleVoicePeer(e:Command){
     case 'rtc_frame':if(e.data)feed(c,e.data);break
     case 'rtc_mute':
       c.muted=!!e.muted
-      if(c.muted)clearFrames(c)
+      // A quick mute/resume can arrive as a single state update. In either
+      // direction no scheduled microphone audio may cross the boundary.
+      clearFrames(c)
       c.dial?.setMuted(c.muted);break
     case 'rtc_output':c.speakerOff=!!e.silent;applyOutput(c);break
     case 'rtc_quiet': {

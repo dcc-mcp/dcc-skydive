@@ -12,16 +12,16 @@ $clientVersion = ($manifest | Select-String '^version = "(\d+\.\d+\.\d+)"$').Mat
 if (!$Version) { $Version = $clientVersion }
 if ($Version -ne $clientVersion) { throw 'Requested version differs from the voice client' }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected an MSI version' }
-$base = "dcc-buddy-voice-$Version-windows-x64"
+$base = "dcc-skydive-voice-$Version-windows-x64"
 $root = (New-Item -ItemType Directory -Force $Output).FullName
 $vendor = (Resolve-Path $Directory).Path
 $files = (New-Item -ItemType Directory -Path (Join-Path $root ([Guid]::NewGuid().ToString('N')))).FullName
 try {
     foreach ($sub in @('model','cua','notices')) { New-Item -ItemType Directory (Join-Path $files $sub) | Out-Null }
-    Copy-Item -LiteralPath "$Bin/dcc-buddy-voice.exe","$Bin/dcc-buddy-powerpoint.exe","$Bin/dcc-buddy-cli.exe" -Destination $files
+    Copy-Item -LiteralPath "$Bin/dcc-skydive.exe","$Bin/dcc-skydive-powerpoint.exe","$Bin/dcc-skydive-cli.exe" -Destination $files
     Copy-Item -LiteralPath "$Bin/onnxruntime.dll","$Bin/onnxruntime_providers_shared.dll","$Bin/sherpa-onnx-c-api.dll" -Destination $files
     if (!$CueMesh) { $CueMesh = "$vendor/tools/cuemesh.exe" }
-    if (!$env:DCC_BUDDY_CUEMESH_SHA256 -or (Get-FileHash -LiteralPath $CueMesh).Hash -ne $env:DCC_BUDDY_CUEMESH_SHA256) {
+    if (!$env:DCC_SKYDIVE_CUEMESH_SHA256 -or (Get-FileHash -LiteralPath $CueMesh).Hash -ne $env:DCC_SKYDIVE_CUEMESH_SHA256) {
         throw 'CueMesh is missing or differs from the pinned client build. Run scripts/build-cuemesh.ps1 first.'
     }
     Copy-Item -LiteralPath $CueMesh -Destination "$files/cuemesh.exe"
@@ -29,9 +29,9 @@ try {
     $driver = Split-Path -Parent (Resolve-Path -LiteralPath $Cua).Path
     if ((Split-Path -Leaf $Cua) -ne 'dcc-cua.exe') { throw 'Expected the DCC-CUA executable' }
     $pins = @{
-        'dcc-cua.exe'=$env:DCC_BUDDY_CUA_SHA256
-        'dcc-cua-uia.exe'=$env:DCC_BUDDY_CUA_UIA_SHA256
-        'dcc_cua_sdk.dll'=$env:DCC_BUDDY_CUA_SDK_SHA256
+        'dcc-cua.exe'=$env:DCC_SKYDIVE_CUA_SHA256
+        'dcc-cua-uia.exe'=$env:DCC_SKYDIVE_CUA_UIA_SHA256
+        'dcc_cua_sdk.dll'=$env:DCC_SKYDIVE_CUA_SDK_SHA256
     }
     foreach ($pair in $pins.GetEnumerator()) {
         $dest = Join-Path "$files/cua" $pair.Key

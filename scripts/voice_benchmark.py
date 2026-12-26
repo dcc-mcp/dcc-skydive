@@ -1,4 +1,4 @@
-"""Audit one-utterance DCC Buddy fixture traces, without invoking a model or UI."""
+"""Audit one-utterance DCC SkyDive fixture traces, without invoking a model or UI."""
 
 import argparse
 import csv

@@ -32,18 +32,18 @@ for source in .work/cua-source .work/cuemesh-source; do
 done
 export SHERPA_ONNX_ARCHIVE_DIR="$vendor"
 export SHERPA_ONNX_LIB_DIR="$vendor/$speech/lib"
-export DCC_BUDDY_DISABLE_MICROPHONE=1
+export DCC_SKYDIVE_DISABLE_MICROPHONE=1
 tar -xjf "$vendor/$speech.tar.bz2" -C "$vendor"
 tar -xjf "$vendor/$model.tar.bz2" -C "$vendor"
 npm ci --prefix hud/web --no-fund --no-audit
 npm run build --prefix hud/web
 npm test --prefix hud/web
-node --check hud/assets/buddy.js
+node --check hud/assets/skydive.js
 cargo +stable fmt --manifest-path hud/Cargo.toml -- --check
 cargo +stable check --locked --manifest-path hud/Cargo.toml
 cargo +stable build --locked --release --manifest-path .work/cua-source/Cargo.toml -p dcc-cua-cli -p dcc-cua-sdk
 cargo +stable build --locked --release --manifest-path .work/cuemesh-source/Cargo.toml --bin cuemesh
-name="dcc-buddy-voice-$version-linux-x64"
+name="dcc-skydive-$version-linux-x64"
 tmp=$(mktemp -d "$vendor/build.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 bin="$tmp/$name"
@@ -64,16 +64,16 @@ done
 cp notices/*.txt hud/assets/selector.js.LEGAL.txt "$bin/notices/"
 cp README.md LICENSE "$bin/"
 function file_hash() { sha256sum "$1" | cut -d' ' -f1; }
-export DCC_BUDDY_CUA_SHA256 DCC_BUDDY_CUA_SDK_SHA256 DCC_BUDDY_CUEMESH_SHA256 DCC_BUDDY_MCP_SHA256
-DCC_BUDDY_CUA_SHA256=$(file_hash "$bin/cua/dcc-cua")
-DCC_BUDDY_CUA_SDK_SHA256=$(file_hash "$bin/cua/libdcc_cua_sdk.so")
-DCC_BUDDY_CUEMESH_SHA256=$(file_hash "$bin/cuemesh")
-DCC_BUDDY_MCP_SHA256=$(file_hash "$bin/dccmcp")
+export DCC_SKYDIVE_CUA_SHA256 DCC_SKYDIVE_CUA_SDK_SHA256 DCC_SKYDIVE_CUEMESH_SHA256 DCC_SKYDIVE_MCP_SHA256
+DCC_SKYDIVE_CUA_SHA256=$(file_hash "$bin/cua/dcc-cua")
+DCC_SKYDIVE_CUA_SDK_SHA256=$(file_hash "$bin/cua/libdcc_cua_sdk.so")
+DCC_SKYDIVE_CUEMESH_SHA256=$(file_hash "$bin/cuemesh")
+DCC_SKYDIVE_MCP_SHA256=$(file_hash "$bin/dccmcp")
 cargo +stable clippy --locked --manifest-path hud/Cargo.toml --all-targets -- -D warnings
 LD_LIBRARY_PATH="$bin/lib" cargo +stable test --locked --manifest-path hud/Cargo.toml
 cargo +stable build --release --locked --manifest-path hud/Cargo.toml
 cargo +stable build --release --locked
-cp hud/target/release/dcc-buddy-voice target/release/dcc-buddy-cli "$bin/"
+cp hud/target/release/dcc-skydive target/release/dcc-skydive-cli "$bin/"
 (cd "$bin" && sha256sum cua/* dccmcp cuemesh lib/*.so model/* > notices/native-components.sha256)
 tar -czf "dist/$name.tar.gz" -C "$tmp" "$name"
 mkdir "$tmp/unpack"
@@ -82,12 +82,12 @@ tar -xzf "dist/$name.tar.gz" -C "$tmp/unpack"
   cd "$tmp/unpack/$name"
   unset LD_LIBRARY_PATH
   sha256sum -c notices/native-components.sha256
-  for item in dcc-buddy-voice dcc-buddy-cli cua/dcc-cua cua/libdcc_cua_sdk.so cuemesh dccmcp; do
+  for item in dcc-skydive dcc-skydive-cli cua/dcc-cua cua/libdcc_cua_sdk.so cuemesh dccmcp; do
     file "$item" | grep -F 'x86-64'
     if ldd "$item" | grep 'not found'; then exit 1; fi
   done
-  ./dcc-buddy-voice --check-bundle
-  ./dcc-buddy-cli --version | grep -F "$version"
+  ./dcc-skydive --check-bundle
+  ./dcc-skydive-cli --version | grep -F "$version"
   ./cua/dcc-cua --version
   ./cua/dcc-cua manifest | python3 -c 'import sys,json; m=json.load(sys.stdin)["runtime"]["exact_window_pixels"]; assert m["whole_desktop_fallback"] is False and "key_sequence" in m["input_actions"]'
   ./cuemesh --version

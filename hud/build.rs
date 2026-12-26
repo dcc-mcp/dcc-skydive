@@ -14,8 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
     winresource::WindowsResource::new()
         .set_icon("assets/app.ico")
-        .set("ProductName", "DCC Buddy")
-        .set("FileDescription", "DCC Buddy Voice")
+        .set("ProductName", "DCC SkyDive")
+        .set("FileDescription", "DCC SkyDive Voice")
         .compile()
-        .expect("compile DCC Buddy window resources");
+        .expect("compile DCC SkyDive window resources");
 }

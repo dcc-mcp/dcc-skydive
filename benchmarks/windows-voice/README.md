@@ -1,4 +1,4 @@
-# DCC Buddy 语音操作复核
+# DCC SkyDive 语音操作复核
 
 这里保留 Windows 实验的相对时间和文件摘要，便于复算和追踪失败。输入为本机合成中文，音频经 Codex 订阅通话发送，模型为 GPT‑6.1 Terra。没有使用真人录音。不同开发版、网络状态、目标初态和测试启动方式的结果分开看。这里的样本不足以证明与任何竞品同速。
 
@@ -18,6 +18,17 @@ vx python scripts/voice_benchmark.py benchmarks/windows-voice/samples.json --med
 ```
 
 工具验证时间顺序、指令与回执配对、同一录音、重复派发、停止后的操作、录像等待和目标变化。加上 `--media` 后，还会重算摘要、检查格式并完整解码。CI 只能检查仓库内记录和测试用例，不能访问本地录像或重新拨打订阅通话。摘要能检测文件是否改变，无法单独证明画面里发生了什么。核对时须查看原始视频，按授权窗口对照操作前后的值和计数。
+
+## 麦克风分帧开销
+
+2026 年 12 月 25 日，在 Windows x64 上比较 `f7f5edc` 的采集回调和新的 `CaptureSink::write`。两版在同一个 Rust 优化构建中处理相同的合成浮点正弦波，每次输入 10 毫秒，输出 960 个采样点。每种格式先核对首帧逐点相同，再交替测量两版，预热 4 轮后保留 30 轮。每轮每版处理 6,000 帧，含分帧、入队和同线程取出。
+
+| 设备输入 | 原版中位数 | 新版中位数 | 原版 P95 | 新版 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 48 kHz 单声道 | 1.379 µs | 0.145 µs | 2.052 µs | 0.181 µs |
+| 44.1 kHz 双声道 | 2.449 µs | 2.211 µs | 2.669 µs | 2.548 µs |
+
+[每轮记录](microphone-blocks.csv)中的耗时是该轮每个输出帧的平均值。表中位数取排序后第 15 和 16 个值的均值，P95 取第 29 个值。单声道输入省去了混音和插值。双声道仍需重采样，结果受机器负载影响较大。测试不包含麦克风硬件、编码、网络、模型或界面，无法据此推算用户说完话到执行动作的等待时间。
 
 ## 本轮实测
 
@@ -53,14 +64,14 @@ vx python scripts/voice_benchmark.py benchmarks/windows-voice/samples.json --med
 
 1. 记录操作系统、应用版本、屏幕缩放、输入样本摘要、实际驱动二进制摘要、运行器、模型、速度档和提交号。新建测试目录，不使用个人文档。
 2. 在 Windows 上运行 `./scripts/build-voice-target.ps1` 与 `./scripts/voice-fixtures.ps1 -Directory .work/voice-target/audio -LiveBenchmark`。需要本机普通话 SAPI 语音。检查生成的 WAV 为 48 kHz 单声道 PCM。合成引擎不同会改变音频，摘要不同时单列。
-3. 通过 DCC-CUA 启动 `.work/voice-target/DccBuddyControlForm.exe`，核对新进程和唯一的窗口句柄。使用完整的客户端包，单独指定本次进程的环境，不修改全局默认。先启动独立产品，应用内继续通过 DCC-CUA 执行。
+3. 通过 DCC-CUA 启动 `.work/voice-target/DccSkyDiveControlForm.exe`，核对新进程和唯一的窗口句柄。使用完整的客户端包，单独指定本次进程的环境，不修改全局默认。先启动独立产品，应用内继续通过 DCC-CUA 执行。
 
 ```powershell
-$env:DCC_BUDDY_DISABLE_MICROPHONE = '1'
-$env:DCC_BUDDY_TIMING_PATH = Join-Path $Trial 'timing.csv'
-$env:DCC_BUDDY_AGENT = 'codex'
-$env:DCC_BUDDY_MODEL = 'gpt-6.1-terra'
-$env:DCC_BUDDY_EFFORT = 'low'
+$env:DCC_SKYDIVE_DISABLE_MICROPHONE = '1'
+$env:DCC_SKYDIVE_TIMING_PATH = Join-Path $Trial 'timing.csv'
+$env:DCC_SKYDIVE_AGENT = 'codex'
+$env:DCC_SKYDIVE_MODEL = 'gpt-6.1-terra'
+$env:DCC_SKYDIVE_EFFORT = 'low'
 & $Client --target $TargetPid $TargetHwnd --voice-files (Resolve-Path .work/voice-target/audio/pair.wav)
 ```
 

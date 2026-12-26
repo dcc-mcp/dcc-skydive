@@ -23,7 +23,7 @@ pub(super) fn unconfigured(home: &Path) -> bool {
 }
 
 fn document(workspace: &Path) -> Value {
-    json!({"apiVersion":"cuemesh.dev/v1","kind":"Team","metadata":{"name":"DCC Buddy Voice"},
+    json!({"apiVersion":"cuemesh.dev/v1","kind":"Team","metadata":{"name":"DCC SkyDive Voice"},
         "agents":[{
             "id":"codex","type":"generic","name":"Codex","provider":"openai",
             "entrypoints":{"acp":{"command":["codex","app-server"],
@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn the_voice_manifest_is_reused_but_never_overwrites_modified_files() {
         let home = std::env::temp_dir().join(format!(
-            "dcc-buddy-profile-{}",
+            "dcc-skydive-profile-{}",
             uuid::Uuid::new_v4().simple()
         ));
         let a = Profile::create(&home).unwrap();

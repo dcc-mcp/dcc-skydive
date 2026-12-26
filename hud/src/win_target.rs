@@ -1,4 +1,4 @@
-//! Only DCC Buddy's own windows. DCC-CUA owns all target I/O.
+//! Only DCC SkyDive's own windows. DCC-CUA owns all target I/O.
 use tao::{platform::windows::WindowExtWindows, window::Window};
 use windows_sys::Win32::{
     Graphics::Gdi::{

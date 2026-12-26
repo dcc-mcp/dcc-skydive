@@ -29,7 +29,7 @@ pub(crate) enum JpegProfile {
 impl JpegProfile {
     pub(crate) fn current() -> Self {
         if AUTO_WEAK_NETWORK.load(Ordering::Relaxed)
-            || std::env::var("DCC_BUDDY_WEAK_NETWORK")
+            || std::env::var("DCC_SKYDIVE_WEAK_NETWORK")
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
         {
@@ -159,6 +159,30 @@ impl Frame {
     }
     pub fn same_surface(&self, other: &Self) -> bool {
         self.same_window(other) && !self.changed(other)
+    }
+    /// Compare a previously used tool locally. This is an additional guard,
+    /// never a substitute for the full fresh frame or control identity.
+    pub(super) fn patch(&self, [x, y]: [u32; 2]) -> Option<Vec<u8>> {
+        const RADIUS: u32 = 10;
+        if x < RADIUS
+            || y < RADIUS
+            || x.checked_add(RADIUS)? > self.size[0]
+            || y.checked_add(RADIUS)? > self.size[1]
+        {
+            return None;
+        }
+        let image = self
+            .image
+            .crop_imm(x - RADIUS, y - RADIUS, 2 * RADIUS, 2 * RADIUS)
+            .into_rgb8();
+        let pixels = image.into_raw();
+        let first = &pixels[..3];
+        pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|rgb| rgb.iter().zip(first).any(|(a, b)| a.abs_diff(*b) > 28))
+            .then_some(pixels)
     }
     pub(super) fn same_window(&self, other: &Self) -> bool {
         self.size == other.size && self.title == other.title && self.rect == other.rect

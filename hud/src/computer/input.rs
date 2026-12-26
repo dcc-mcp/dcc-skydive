@@ -46,6 +46,7 @@ pub(super) enum Step {
     },
     SetField(super::field::Edit),
     NumericFields(super::numbers::Fields),
+    NumericSeries(super::numbers::Series),
     ExchangePath {
         part: super::exchange::PathPart,
     },
@@ -297,7 +298,7 @@ impl Step {
         crate::cua::NATIVE.validate_raw(&a)?;
         a["input_kind"] = json!("raw_input");
         a["delivery_mode"] = json!("foreground");
-        a["intent"] = json!("DCC Buddy user-delegated visual action in an exact window");
+        a["intent"] = json!("DCC SkyDive user-delegated visual action in an exact window");
         Ok(a)
     }
 }

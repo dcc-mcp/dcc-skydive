@@ -5,7 +5,7 @@ use crate::{
     audio_io::{Capture, rms},
     live_call::{self, Conversation},
     timing,
-    voice::Mode,
+    voice::{Controls, Mode},
     webrtc_peer::{FRAME, RATE},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,10 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{mpsc, watch},
-    time::timeout,
-};
+use tokio::{sync::mpsc, time::timeout};
 
 pub struct Event {
     pub state: String,
@@ -75,19 +72,19 @@ fn diagnostic(event: &str) -> Result<()> {
 impl Dial {
     pub async fn run(
         mut self,
-        mut mode: watch::Receiver<Mode>,
+        mut controls: Controls,
         emit: &Emit,
         muted_output: Arc<AtomicBool>,
     ) -> Result<()> {
         let id = self.id;
         timing::mark("desktop_peer_start");
         emit(json!({"op":"rtc_open","id":id,"silent":muted_output.load(Ordering::Acquire)}));
-        let result = self.negotiate(&mut mode, emit).await;
+        let result = self.negotiate(&mut controls, emit).await;
         emit(json!({"op":"rtc_close","id":id}));
         result
     }
-    async fn negotiate(&mut self, mode: &mut watch::Receiver<Mode>, emit: &Emit) -> Result<()> {
-        if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
+    async fn negotiate(&mut self, controls: &mut Controls, emit: &Emit) -> Result<()> {
+        if controls.ended() {
             return Ok(());
         }
         // Prepare the silent offer while the local service checks the
@@ -115,7 +112,7 @@ impl Dial {
         let (sdp, (client, session, target)) =
             tokio::try_join!(local_offer, self.agent.attach(self.pid, emit))?;
         timing::mark("call_identity_ready");
-        if matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
+        if controls.ended() {
             return Ok(());
         }
         let body = self
@@ -126,7 +123,7 @@ impl Dial {
         let id = self.id;
         let answer = self
             .agent
-            .negotiate(&client, body, mode, emit, |reply| {
+            .negotiate(&client, body, &mut controls.mode, emit, |reply| {
                 if let Some(call) = reply["callId"].as_str().filter(|v| checked_id(v).is_ok())
                     && let Ok(sdp) = self.agent.verify_answer(reply, &session, &target, call)
                 {
@@ -138,20 +135,12 @@ impl Dial {
         let call = checked_id(answer["callId"].as_str().context("缺少通话编号")?)?;
         let media=async{
             self.agent.verify_answer(&answer,&session,&target,call)?;
-            if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
-            let mut muted=matches!(*mode.borrow(),Mode::Mute);
             let deadline=tokio::time::sleep(Duration::from_secs(28));
             tokio::pin!(deadline);
             loop{
                 tokio::select!{
                     biased;
-                    change=mode.changed()=>{
-                        if change.is_err(){return Ok(())}
-                        match *mode.borrow_and_update(){
-                            Mode::Stop|Mode::Hangup=>return Ok(()),
-                            Mode::Mute=>muted=true,Mode::Listen=>muted=false,_=>()
-                        }
-                    }
+                    _=controls.wait_for_end()=>return Ok(()),
                     _=&mut deadline=>bail!("Codex 已应答，Desktop WebRTC 媒体或事件通道未连通。请检查网络，或使用本机转写"),
                     event=self.events.recv()=>{
                         let event=event.context("通话窗口已关闭")?;
@@ -166,14 +155,16 @@ impl Dial {
                 diagnostic(&event.state)?;
             }
             ensure!(!self.events.is_closed(),"通话窗口已关闭");
-            if mode.has_changed().is_err() || matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
+            let Some(muted) = controls.initial_mute() else { return Ok(()) };
+            emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
             emit(json!({"op":"rtc_admit","id":self.id}));
+            emit(json!({"op":"mute","muted":muted}));
             timing::mark("desktop_connected");
-            self.stream(&client,call,&session,muted,mode,emit).await
+            self.stream(&client,call,&session,controls,emit).await
         }.await;
         // Teardown the local media sinks before waiting on a network receipt.
         emit(json!({"op":"rtc_close","id":self.id}));
-        let hung = live_call::finish(&client, call, emit, mode).await;
+        let hung = live_call::finish(&client, call, emit, &mut controls.mode).await;
         emit(
             json!({"op":"backend","message":if hung.is_ok(){"通话已结束，会话保留"}else{"未收到挂断回执，请在原会话核对"}}),
         );
@@ -184,8 +175,7 @@ impl Dial {
         client: &Client,
         call: &str,
         session: &str,
-        mut muted: bool,
-        mode: &mut watch::Receiver<Mode>,
+        controls: &mut Controls,
         emit: &Emit,
     ) -> Result<()> {
         let sample = if let Some(path) = &self.sample {
@@ -210,16 +200,9 @@ impl Dial {
         } else {
             None
         };
-        let last_voiced = sample
-            .as_ref()
-            .and_then(|frames| {
-                frames
-                    .as_chunks::<FRAME>()
-                    .0
-                    .iter()
-                    .rposition(|frame| rms(frame) >= 0.005)
-            })
-            .map(|i| i * FRAME);
+        let voiced = sample
+            .as_deref()
+            .and_then(|frames| timing::voiced_range(frames, FRAME));
         let heard = Arc::new(AtomicBool::new(false));
         let settled = Arc::new(AtomicBool::new(false));
         let reply_seen = settled.clone();
@@ -248,18 +231,15 @@ impl Dial {
         let mut mic_started = false;
         let mut output = false;
         let mut transcribed = false;
-        emit(json!({"op":"mute","muted":muted}));
-        emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
         loop {
             tokio::select! {
                 biased;
-                change=mode.changed()=>{
-                    if change.is_err(){break}
-                    let action=*mode.borrow_and_update();
+                action=controls.next()=>{
                     match action{
                         Mode::Stop|Mode::Hangup=>break,
                         Mode::Mute|Mode::Listen=>{
-                            muted=action==Mode::Mute;
+                            let muted=action==Mode::Mute;
+                            if let Some(mic)=&mut mic { mic.frames.reset(); }
                             captions.reset();
                             emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
                             emit(json!({"op":"mute","muted":muted}));
@@ -292,7 +272,8 @@ impl Dial {
                         clock.tick().await;
                         let samples=sample.as_ref().context("测试音频不可用")?;
                         if index == 0 {timing::mark("rtc_sample_begin")}
-                        if Some(index)==last_voiced {timing::mark("rtc_last_voiced_frame")}
+                        if voiced.is_some_and(|(first,_)| index==first) {timing::mark("rtc_first_voiced_frame")}
+                        if voiced.is_some_and(|(_,last)| index==last) {timing::mark("rtc_last_voiced_frame")}
                         if index == samples.len() {timing::mark("rtc_sample_end")}
                         let tail=index.saturating_sub(samples.len());
                         let complete=settled.load(Ordering::Acquire)&&output&&tail>=RATE as usize*3;
@@ -316,7 +297,7 @@ impl Dial {
                         emit(json!({"op":"listening","rtc":true,"fixture":sample.is_some()}));
                         mic_started=true
                     }
-                    if !muted{
+                    if controls.allows_input(){
                         if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":rms(&frame)}));level=Instant::now()}
                         send_frame(emit,self.id,&frame);
                         captions.feed(&frame);

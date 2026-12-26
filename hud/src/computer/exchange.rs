@@ -92,7 +92,7 @@ pub(crate) fn configure(source: &str, destination: &str, file: &str, fixture: bo
     let file = PathBuf::from(file);
     check_file(&file)?;
     let gate = if fixture {
-        std::env::var_os("DCC_BUDDY_RECORD_BARRIER").map(PathBuf::from)
+        std::env::var_os("DCC_SKYDIVE_RECORD_BARRIER").map(PathBuf::from)
     } else {
         None
     };
@@ -497,6 +497,7 @@ pub(crate) async fn run(
         audio: false,
         opening_wave: None,
         input_attempted: false,
+        budget: super::budget::Budget::new(true),
         goal: text,
         exchange: None,
     };
@@ -513,6 +514,7 @@ pub(crate) async fn run(
             !turn.updates.merge(&mut turn.goal),
             "指令发生变化，请重新核对传输目标"
         );
+        turn.budget.check()?;
         let target = new_window(app, &programs[i], turn.mode, emit).await?;
         turn.input_attempted = false;
         let mut stage = Stage {
@@ -582,13 +584,12 @@ async fn run_editor(
     actions: &mut usize,
 ) -> Result<(String, bool)> {
     let mut resumed = false;
-    let started = Instant::now();
     loop {
         let result = turn.work(lease, actions, resumed).await;
         let Err(error) = &result else { return result };
         if !error.is::<cua::FocusLeft>()
             || *actions == 0
-            || started.elapsed() > Duration::from_secs(1200)
+            || turn.budget.check().is_err()
             || !turn
                 .exchange
                 .as_ref()
@@ -610,6 +611,7 @@ async fn run_editor(
             "窗口已更换，已停止"
         );
         turn.updates.review.request(turn.mode, turn.emit).await?;
+        turn.budget.check()?;
         ensure!(
             !turn.updates.merge(&mut turn.goal),
             "指令已变化，未沿用旧确认"

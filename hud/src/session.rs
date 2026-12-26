@@ -16,6 +16,20 @@ use tokio::sync::mpsc;
 mod field_read;
 mod verifier;
 pub(crate) use field_read::FieldRead;
+pub(crate) use verifier::{Standby, warm};
+
+pub(crate) enum Prepared {
+    Field(Box<FieldRead>),
+    Controls(Box<Lease>, Standby),
+}
+impl Prepared {
+    pub(crate) fn lease(&mut self) -> &mut Lease {
+        match self {
+            Self::Field(read) => &mut read.lease,
+            Self::Controls(lease, _) => lease,
+        }
+    }
+}
 
 pub struct Session {
     gate: Arc<Mutex<SessionGate>>,
@@ -38,18 +52,24 @@ impl Drop for Session {
     }
 }
 impl Session {
-    pub fn start(
-        target: Target,
-        scope: Scope,
-        emit: Emit,
-        prepared: Option<Box<FieldRead>>,
-    ) -> Self {
+    pub fn start(target: Target, scope: Scope, emit: Emit, prepared: Option<Prepared>) -> Self {
         let (tx, mut rx) = mpsc::channel::<(Intent, String)>(1);
         let gate = Arc::new(Mutex::new(SessionGate::default()));
         let local = gate.clone();
         tokio::spawn(async move {
+            let mut reader = None;
             let opened = match prepared {
-                Some(field) => field.bind(&target, scope).await,
+                Some(Prepared::Field(field)) => field.bind(&target, scope).await,
+                Some(Prepared::Controls(mut lease, standby)) => {
+                    if scope == Scope::Controls && lease.target.same_window(&target) {
+                        crate::timing::mark("controls_lease_reused");
+                        reader = Some(standby);
+                        Ok((*lease, None))
+                    } else {
+                        let _ = lease.stop().await;
+                        Err(anyhow::anyhow!("预备控件窗口与当前授权不符，未执行"))
+                    }
+                }
                 None => Lease::start(target, scope).await.map(|lease| (lease, None)),
             };
             let (mut host, read) = match opened {
@@ -76,6 +96,7 @@ impl Session {
             let mut machine = Machine {
                 scope,
                 gate: local,
+                reader,
                 read,
                 seq: 0,
                 pending: None,
@@ -140,6 +161,7 @@ struct Pending {
 struct Machine {
     gate: Arc<Mutex<SessionGate>>,
     scope: Scope,
+    reader: Option<Standby>,
     read: Option<field_read::Evidence>,
     seq: u64,
     pending: Option<Pending>,
@@ -358,7 +380,7 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
     }
     let coord = |index| grid.context("请先显示网格")?.pixel(index, s);
     let mut body = json!({"observation_id":s["observation_id"]});
-    let mut a = json!({"action":action.name(),"intent":"DCC Buddy · user-confirmed voice command"});
+    let mut a = json!({"action":action.name(),"intent":"DCC SkyDive · user-confirmed voice command"});
     if let Some(label) = action.label() {
         let e = pick(s, label)?;
         body["accessibility_state_id"] = s["accessibility_state_id"].clone();
@@ -444,7 +466,7 @@ pub(crate) fn field_parameters(action: &Action, tree: &Value) -> Result<Value> {
     ensure!(matches!(action, Action::Fill(..)), "需要唯一的文字字段");
     preview(action, tree, None)?;
     let mut body = params(action, tree, None)?;
-    body["action"]["intent"] = json!("DCC Buddy · authorized single-window field edit");
+    body["action"]["intent"] = json!("DCC SkyDive · authorized single-window field edit");
     Ok(body)
 }
 
@@ -608,7 +630,22 @@ impl Machine {
                 }
             }
             let now = Instant::now();
+            let prepared = lease.has_speech_identity();
+            if prepared {
+                // Keep the native instance check on the bound driver. Do it
+                // before minting the one-use accessibility token for this edit.
+                lease.revalidate_prepared().await.context(TransportError)?;
+                crate::timing::mark("window_instance_verified");
+                crate::timing::mark("discovery_complete");
+            }
             let (s, obs) = self.observe(lease).await?;
+            if prepared {
+                ensure!(
+                    lease.target.matches(&s["target"])
+                        && s["target"]["window_title"] == lease.target.title,
+                    "控件与原始窗口不符，未执行"
+                );
+            }
             let observed = now.elapsed();
             if matches!(self.scope, Scope::Field | Scope::Form) {
                 field_read::validate(&plan.action, &s, lease.target.pid)?;
@@ -688,6 +725,10 @@ impl Machine {
             Intent::Grid | Intent::Zoom(_) => ensure!(self.scope == Scope::Pointer, "请先显示网格"),
             _ => bail!("无效指令"),
         }
+        let verifier = match (self.reader.take(), &cmd) {
+            (Some(reader), Intent::Act(Action::Fill(name, _))) => reader.select(name.clone()),
+            _ => None,
+        };
         let (s, _) = self.observe(lease).await?;
         if matches!(self.scope, Scope::Field | Scope::Form)
             && let Intent::Act(ref action) = cmd
@@ -730,7 +771,7 @@ impl Machine {
                     before,
                     at: Instant::now(),
                     caption: caption.to_owned(),
-                    verifier: None,
+                    verifier,
                 });
                 Ok(
                     json!({"pending":true,"message":format!("「{caption}」 · 请在 20 秒内说“确认”或“取消”")}),

@@ -10,11 +10,11 @@ internal static class VoiceCanvas {
     static void Main(string[] args) {
         var zh = args.Length == 1 && args[0] == "--zh";
         var box = new StackPanel { Margin = new Thickness(24) };
-        var window = new Window { Title = "DCC Buddy | Voice Canvas", Left = 40, Top = 150, Width = 530, Height = 310,
+        var window = new Window { Title = "DCC SkyDive | Voice Canvas", Left = 40, Top = 150, Width = 530, Height = 310,
             Background = new SolidColorBrush(Color.FromRgb(20,35,56)), Foreground = Brushes.White, FontSize = 20,
             Content = box };
         var title = new TextBox { Height = 42, Padding = new Thickness(8,4,8,4), Margin = new Thickness(0,18,0,14) };
-        if (zh) window.Title = "DCC Buddy | 语音测试画布";
+        if (zh) window.Title = "DCC SkyDive | 语音测试画布";
         AutomationProperties.SetName(title, zh ? "标题" : "Title");
         var grid = new CheckBox { Content = zh ? "网格" : "Grid", Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
         var apply = new Button { Content = zh ? "应用" : "Apply", Width = 140, Height = 42 };
@@ -27,7 +27,7 @@ internal static class VoiceCanvas {
             grid.Unchecked += delegate { changes++; update(); };
         }
         apply.Click += delegate { status.Text = "Applied   /   " + title.Text + "   /   Grid = " + grid.IsChecked; };
-        box.Children.Add(new TextBlock {Text = zh ? "语音测试画布    /    标题" : "DCC Buddy    /    Voice Canvas"});
+        box.Children.Add(new TextBlock {Text = zh ? "语音测试画布    /    标题" : "DCC SkyDive    /    Voice Canvas"});
         box.Children.Add(title);
         var row = new DockPanel();
         DockPanel.SetDock(apply, Dock.Right);

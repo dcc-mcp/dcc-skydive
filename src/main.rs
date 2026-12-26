@@ -1,4 +1,4 @@
-//! Text commands and diagnostics for DCC Buddy.
+//! Text commands and diagnostics for DCC SkyDive.
 //!
 //! CLI mode uses no microphone, screen capture, credential copy
 //! or implicit Desktop dependency. All backend state lives in CueMesh.
@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "dcc-buddy-cli",
+    name = "dcc-skydive-cli",
     version,
-    about = "DCC Buddy CueMesh text client"
+    about = "DCC SkyDive CueMesh text client"
 )]
 struct Cli {
     /// CueMesh v1 service URL.
@@ -25,7 +25,7 @@ struct Cli {
     token: Option<String>,
 
     /// Exact existing CueMesh conversation id to reopen.
-    #[arg(long, env = "DCC_BUDDY_SESSION")]
+    #[arg(long, env = "DCC_SKYDIVE_SESSION")]
     session: Option<String>,
 
     #[command(subcommand)]
@@ -121,10 +121,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Keyboard { .. } => unreachable!("handled locally"),
         Command::Status => {
             let status = json!({
-                "client": "dcc-buddy-cli",
+                "client": "dcc-skydive-cli",
                 "client_version": env!("CARGO_PKG_VERSION"),
                 "mode": "cli",
-                "voice": "dcc-buddy-voice.exe",
+                "voice": "dcc-skydive.exe",
                 "capture": "disabled",
 
                 "capability_gaps": [
@@ -221,7 +221,7 @@ fn receipt(
         "agent_id": agent_id,
         "text": text,
         "run": run,
-        "voice": "dcc-buddy-voice.exe",
+        "voice": "dcc-skydive.exe",
         "capture": "disabled",
     })
 }
@@ -384,9 +384,13 @@ mod tests {
     fn help_hides_owner_token_from_env() {
         // SAFETY: this test runs in its own process binary; no other test reads CUEMESH_TOKEN.
         unsafe { std::env::set_var("CUEMESH_TOKEN", "help-leak-canary-token") };
-        let cli =
-            Cli::try_parse_from(["dcc-buddy-cli", "--url", "http://127.0.0.1:7474", "status"])
-                .unwrap();
+        let cli = Cli::try_parse_from([
+            "dcc-skydive-cli",
+            "--url",
+            "http://127.0.0.1:7474",
+            "status",
+        ])
+        .unwrap();
         assert_eq!(cli.token.as_deref(), Some("help-leak-canary-token"));
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("help-leak-canary-token"));

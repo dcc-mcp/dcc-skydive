@@ -1,9 +1,9 @@
 {
-  "name": "dcc-buddy-voice-ui",
+  "name": "dcc-skydive-ui",
   "private": true,
   "version": "0.1.3",
   "scripts": {
-    "test": "node --test sounds.test.mjs responseGate.test.mjs",
+    "test": "node --test sounds.test.mjs responseGate.test.mjs voicePeer.test.mjs",
     "build": "esbuild main.tsx --bundle --jsx=automatic --minify --legal-comments=external --outfile=../assets/selector.js"
   },
   "dependencies": {

@@ -1,6 +1,6 @@
-# DCC Buddy Voice
+# DCC SkyDive Voice
 
-Speak a complete goal or type it in DCC Buddy. The client resolves the app, checks its window and asks when the target is ambiguous. Say **停止** or **stop** to stop further actions. The optional [Computer Use mode](docs/computer-use.md) uses the active window image, keyboard and mouse. It requires no application plugin.
+Speak a complete goal or type it in DCC SkyDive. The client resolves the app, checks its window and asks when the target is ambiguous. Say **停止** or **stop** to stop further actions. The optional [Computer Use mode](docs/computer-use.md) uses the active window image, keyboard and mouse. It requires no application plugin.
 
 **Windows x64 · Apple Silicon · Intel Mac · Linux x64 previews** · [Releases](https://github.com/dcc-mcp/dcc-skydive/releases) · [Build and verification](docs/release.md) · [Reference research](docs/skydive-research.md) · [Skydive 架构和实测时延](docs/skydive-latency.zh-CN.md)
 
@@ -8,13 +8,13 @@ Speak a complete goal or type it in DCC Buddy. The client resolves the app, chec
 
 See the [cross-project analysis](docs/computer-use-comparison.zh-CN.md) and [reproducible voice measurements](benchmarks/windows-voice/README.md) for how to distinguish an input acknowledgement from an independently verified result.
 
-1. Download the MSI or extract the entire ZIP. Verify SHA-256 using `SHA256SUMS`. This preview is unsigned. The MSI installs in the current user's profile, with a Start menu entry. The portable client is `dcc-buddy-voice.exe`. Keep the model, DLLs and tools together.
-2. Windows requires WebView2 and .NET Framework 4.8. Standalone startup leaves the microphone off. The three controls below 小模 open a new chat, start the selected voice mode and show recent messages. A new Codex profile starts a live call when you press voice. That call can share the selected window with the planner and perform ordinary actions directly. Existing preferences are preserved. To stay offline, choose **本机识别** before speaking or launch with `DCC_BUDDY_LOCAL_ONLY=1`.
-3. Local X-ASR works offline. When the client needs a planner it shows the unexecuted request. **仅发送本次文字** sends that text once to the selected runtime. Discarding, stopping, switching conversations or changing targets invalidates the request. It also expires after 90 seconds. Set `DCC_BUDDY_LOCAL_ONLY=1` to disable remote planning and live calls entirely.
+1. Download the MSI or extract the entire ZIP. Verify SHA-256 using `SHA256SUMS`. This preview is unsigned. The MSI installs in the current user's profile, with a Start menu entry. The portable client is `dcc-skydive.exe`. Keep the model, DLLs and tools together.
+2. Windows requires WebView2 and .NET Framework 4.8. Standalone startup leaves the microphone off. The three controls below 小模 open a new chat, start the selected voice mode and show recent messages. A new Codex profile starts a live call when you press voice. That call can share the selected window with the planner and perform ordinary actions directly. Existing preferences are preserved. To stay offline, choose **本机识别** before speaking or launch with `DCC_SKYDIVE_LOCAL_ONLY=1`.
+3. Local X-ASR works offline. When the client needs a planner it shows the unexecuted request. **仅发送本次文字** sends that text once to the selected runtime. Discarding, stopping, switching conversations or changing targets invalidates the request. It also expires after 90 seconds. Set `DCC_SKYDIVE_LOCAL_ONLY=1` to disable remote planning and live calls entirely.
 4. To change the voice source or decision model, open **语音与执行** from the chat. A new standalone call prefers GPT‑6.1 Terra at low reasoning effort when it is listed locally and no model has been selected. The call setting does not send typed requests or local dictation. Enabling **电脑操作** also grants the selected runtime access to those requests and target window images. Use disposable documents and keep the target visible.
 5. **Ctrl+Alt+Esc** stops further steps and **Ctrl+Alt+Space** opens the chat when those shortcuts are available. Settings supports per-action shortcuts, including push-to-talk and a hardware preset using F13–F24. A stop preserves the conversation. Check any in-flight edit before retrying.
 
-Set `DCC_BUDDY_DISABLE_MICROPHONE=1` for a process that should never access audio input. The Desktop handoff opens text input in this mode. Explicit test files can still be played.
+Set `DCC_SKYDIVE_DISABLE_MICROPHONE=1` for a process that should never access audio input. The Desktop handoff opens text input in this mode. Explicit test files can still be played.
 
 With Computer Use off, the client supports the following shortcuts and adapters. Direct execution defaults to on for supported field edits, explicit checkbox states and validated document operations. Other mutations show a review first. Switch to **逐条确认** to review every change.
 
@@ -43,15 +43,17 @@ The bundled CueMesh service builds from [the realtime capability fix](https://gi
 
 **本机识别** uses local X-ASR. **Codex 通话** uses the signed-in Codex voice provider through CueMesh, with Desktop WebRTC as the default media engine. Its final transcript goes to the selected agent. **Helium 原声** sends a completed WAV utterance via the local Antigravity ACP runtime. This option requires a signed-in `agy` CLI and registers a dedicated planner with the local CueMesh service on first use. It cannot provide a continuous two-way call. The client never sends a second copy of a live utterance to the WAV route.
 
-To use a compatible local service, set `CUEMESH_API_URL` and `CUEMESH_TOKEN`. Optional `DCC_BUDDY_AGENT`, `DCC_BUDDY_SESSION`, `DCC_BUDDY_MODEL`, `DCC_BUDDY_EFFORT` and `DCC_BUDDY_TIER` select initial settings. Use `dcc-buddy-cli.exe` for text diagnostics.
+To use a compatible local service, set `CUEMESH_API_URL` and `CUEMESH_TOKEN`. Optional `DCC_SKYDIVE_AGENT`, `DCC_SKYDIVE_SESSION`, `DCC_SKYDIVE_MODEL`, `DCC_SKYDIVE_EFFORT` and `DCC_SKYDIVE_TIER` select initial settings. Use `dcc-skydive-cli.exe` for text diagnostics.
 
 Desktop integration uses the MSI path and a native pipe. A compatible Desktop voice button explicitly enables listening with the active runtime, catalog and conversation. The integration requires the local-only embedded CueMesh endpoint. A LAN-enabled service is refused.
 
 **Codex 实时通话** requests the Codex subscription provider explicitly. It never falls back to a separately billed API key. A real call sends microphone audio only after the peer connects and the session is checked. CueMesh handles final transcripts. The client does not resubmit duplicate transcripts from the data channel. Mute suppresses input. Stop cancels pending work and requests a backend interruption. Hanging up closes the media connection. A successful negotiation alone does not establish bidirectional audio. Check the original conversation for remote approvals and uncertain outcomes.
 
+The model picker marks the current DCC SkyDive recommendation when the provider catalog exposes the candidate. The current policy recommends `gpt-6.1-terra` with low reasoning for realtime voice and visual work. The provider catalog does not currently expose a stable vision-capability field, so the badge is a product recommendation rather than a claim that the model name proves vision support. If a provider exposes a genuine no-thinking effort, the picker labels it **不思考 · 最快**. DCC SkyDive keeps the lowest verified supported effort as the default and never sends an unsupported effort just to reduce latency.
+
 ## Keyboard capability API
 
-Run `dcc-buddy-cli keyboard` for the pinned Windows catalog or `dcc-buddy-cli keyboard --chord "Ctrl+Alt+Shift+Win+F24"` for a single parse. Neither command sends input or requires CueMesh credentials. DCC-CUA publishes the same vocabulary as `runtime.keyboard` in `dcc-cua manifest`. See [the native input contract](https://github.com/dcc-mcp/dcc-cua/blob/00e77920c9673b92c2eab593cbc46f0ae82f8e13/docs/windows-keyboard.md).
+Run `dcc-skydive-cli keyboard` for the pinned Windows catalog or `dcc-skydive-cli keyboard --chord "Ctrl+Alt+Shift+Win+F24"` for a single parse. Neither command sends input or requires CueMesh credentials. DCC-CUA publishes the same vocabulary as `runtime.keyboard` in `dcc-cua manifest`. See [the native input contract](https://github.com/dcc-mcp/dcc-cua/blob/00e77920c9673b92c2eab593cbc46f0ae82f8e13/docs/windows-keyboard.md).
 
 Windows builds include [the overlay routing fix](https://github.com/dcc-mcp/dcc-cua/pull/654). A disabled pass-through layer can coexist with verified input. An interactive overlay, an ambiguous recipient or a changed target still blocks delivery. The client never disables an overlay or replays a refused edit automatically.
 
@@ -63,6 +65,8 @@ The preview has a bounded action set. Passwords, privileged surfaces, system-wid
 
 To limit observation and operations to an existing instance, launch with `--target PID WINDOW_ID` or choose **只操作当前目标** in settings after locating a document. A host-bound instance cannot switch to another app through a voice request.
 
+For named fields on Windows, **本机识别** can prepare an authorized window while you speak. Pin the target, enable direct execution and keep **电脑操作** off for this path. The client waits for the final command, checks that the same window and field are still available, then reads back the change. An active Codex call also requires a completed, matching planner decision. See the [speech-to-edit benchmark](benchmarks/windows-voice/speech-to-edit/README.md) for the timing method and scope.
+
 ### Native control across platforms
 
 | Platform | How the client observes a permitted window | Available input in pixel mode |
@@ -71,8 +75,8 @@ To limit observation and operations to an existing instance, launch with `--targ
 | macOS arm64 and x64 | A fresh, exact-window snapshot per observation. Keep the target in front and grant Accessibility and Screen Recording. | Hover, primary click, primary drag and a limited key sequence including Command and F1–F12. |
 | Linux x64 | Retained stream on a local non-composited X11 session. Keep the target in front. | Hover, primary click, primary drag and key sequences with Ctrl, Alt, Shift and F1–F24 where the base layout supports them. |
 
-The Mac preview is ad hoc signed and awaits notarization. On Linux, extract the complete tarball and run `./dcc-buddy-voice` in its directory. A GTK window opening on Wayland or XWayland does not enable computer control. Mac and Linux builds pass through native CI. Interactive acceptance on those desktops is pending. The two-application transfer experiment, the multi-control speech shortcut, the Desktop launch button and PowerPoint document editing currently require Windows. See [the test boundaries](docs/release.md).
+The Mac preview is ad hoc signed and awaits notarization. On Linux, extract the complete tarball and run `./dcc-skydive` in its directory. A GTK window opening on Wayland or XWayland does not enable computer control. Mac and Linux builds pass through native CI. Interactive acceptance on those desktops is pending. The two-application transfer experiment, the multi-control speech shortcut, the Desktop launch button and PowerPoint document editing currently require Windows. See [the test boundaries](docs/release.md).
 
-For networks requiring a configured relay, the RTC peer reads `DCC_BUDDY_TURN_URL`, `DCC_BUDDY_TURN_USER` and `DCC_BUDDY_TURN_CREDENTIAL` at connection time. A service answer alone does not prove an audio path. Use local speech recognition and CueMesh text planning when realtime connectivity is unavailable.
+For networks requiring a configured relay, the RTC peer reads `DCC_SKYDIVE_TURN_URL`, `DCC_SKYDIVE_TURN_USER` and `DCC_SKYDIVE_TURN_CREDENTIAL` at connection time. A service answer alone does not prove an audio path. Use local speech recognition and CueMesh text planning when realtime connectivity is unavailable.
 
 MIT licensed. See the included notices and [asset provenance](hud/assets/sources.json).

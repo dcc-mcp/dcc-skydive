@@ -203,8 +203,7 @@ pub(super) async fn after_click(turn: &mut Turn<'_>, editor: &mut Lease) -> Resu
             && item["bounds"]==proposed["bounds"],"菜单内容已变化");
         let state=editor.call("get_window_state",json!({})).await?;
         ensure!(capture(&state["state"],&editor.target)?.as_ref()==Some(&proof),"菜单已关闭或焦点变化");
-        running(turn.mode)?;
-        ensure!(!turn.updates.merge(&mut turn.goal),"请求已改变，未操作菜单");
+        turn.begin_input()?;
         status(turn.emit,"正在打开所选对象的导出窗口");
         timing::mark("menu_dispatch_requested");
         let receipt=menu.call("execute_action",json!({"observation_id":fresh["observation_id"],

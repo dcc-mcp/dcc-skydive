@@ -52,7 +52,7 @@ pub enum Decision {
         Scope,
         Intent,
         String,
-        Option<Box<crate::session::FieldRead>>,
+        Option<crate::session::Prepared>,
     ),
     Reply(String),
     NeedsModel(String, Routing),
@@ -60,7 +60,7 @@ pub enum Decision {
 }
 
 pub(crate) const INSTRUCTIONS: &str = r#"When the host specifies COMPUTER_USE, follow the requested screen protocol instead of the default schema. For COMPUTER_USE use only mouse and keyboard proposals; no external tool execution, code, scripts or plugins. Otherwise follow these instructions:
-You are DCC Buddy's desktop decision planner. Never execute anything, invoke tools, inspect files, or claim completion. Return only one JSON object. The local application may apply routine, verifiable edits automatically. Preserve all requests, names and literal values. Never replace missing details with guesses. Operations:
+You are DCC SkyDive's desktop decision planner. Never execute anything, invoke tools, inspect files, or claim completion. Return only one JSON object. The local application may apply routine, verifiable edits automatically. Preserve all requests, names and literal values. Never replace missing details with guesses. Operations:
 {"kind":"font","scope":"title"|"slide"|"selection","font":"the requested installed font"} for local PowerPoint current slide. Never infer all slides.
 {"kind":"model","name":"short name","parts":[{"shape":"box"|"cylinder"|"cone"|"sphere"|"ring"|"vase"|"mug","center":[x,y,z],"size":[x,y,z],"rotate":[x,y,z]}]} for Blender. Assemble the requested model from 1-32 primitives. Coordinates, dimensions in integer centimeters, Z up, rotations integer degrees, size 1..3000, centers -5000..5000. Model a recognizable shape. Use a base near [230,0,0] to avoid the startup cube, dimensions ~200 cm overall. Mug and vase have a hollow interior. Only create new objects.
 {"kind":"command","app":"application name or empty for current window","command":"one valid instruction"} for a precise desktop action. Valid instructions: click LABEL, toggle LABEL, set FIELD to TEXT, type TEXT, press MODIFIERS KEY, sequence CTRL+A,CTRL+C, hold SHIFT W for 1s, scroll up, scroll down, find LABEL, list controls, grid. Use original button names, never guess coordinates. No shell, secrets, sending, publishing, purchasing or deleting.
@@ -574,7 +574,7 @@ pub(crate) async fn ask(
 fn voice_context(reference: &str) -> Value {
     // CueMesh accepts the voice product as a source. A desktop program is
     // not itself a registered DCC host or a separate context kind.
-    json!({"kind":"voice","app":"dcc-buddy","attrs":{"reference_image_id":reference}})
+    json!({"kind":"voice","app":"dcc-skydive","attrs":{"reference_image_id":reference}})
 }
 
 #[derive(Default, Clone, Copy)]
@@ -586,12 +586,31 @@ pub struct Routing {
     pub replacement: bool,
 }
 
+/// Keep the offline voice check and the local decision path on the same
+/// grammar. A window qualifier is part of the command, the caption is not.
+fn local_command(text: &str) -> Option<(String, Intent, String)> {
+    if let Some(cmd) = intent::parse(text) {
+        return Some((String::new(), cmd, text.to_owned()));
+    }
+    let controls = crate::mandarin::controls(text)?;
+    crate::timing::mark("local_form_plan");
+    Some(controls)
+}
+
+pub(crate) fn same_local_command(heard: &str, expected: &str) -> bool {
+    let Some((app, cmd, _)) = local_command(expected) else {
+        return false;
+    };
+    local_command(heard).is_some_and(|(name, actual, _)| name == app && actual == cmd)
+}
+
 pub async fn resolve(
     goal: Goal,
     routing: Routing,
     agent: Conversation,
     mut mode: watch::Receiver<Mode>,
     emit: &Emit,
+    preview: Option<crate::computer::Preview>,
 ) -> Result<Decision> {
     let Routing {
         only,
@@ -636,10 +655,7 @@ pub async fn resolve(
         let plan = model(&agent, &text, &mut mode, emit).await?;
         return resolve_proposal(plan, routing, &mode).await;
     }
-    let (name, cmd, caption) = if let Some(parsed) = intent::parse(&text) {
-        (String::new(), parsed, text.clone())
-    } else if let Some(parsed) = crate::mandarin::controls(&text) {
-        crate::timing::mark("local_form_plan");
+    let (name, cmd, caption) = if let Some(parsed) = local_command(&text) {
         parsed
     } else {
         let plan = if let Some(p) = local(&text) {
@@ -656,6 +672,14 @@ pub async fn resolve(
         };
         return resolve_proposal(plan, routing, &mode).await;
     };
+    if !routing.replacement
+        && matches!(&cmd, Intent::Act(action) if action.semantic())
+        && crate::preferences::direct(&cmd, true, false, false)
+        && let (Some(preview), Some(binding)) = (preview, only)
+        && let Some(ready) = preview.semantic(binding).await?
+    {
+        return prepared_route((name, cmd, caption), Scope::Controls, binding, ready, &mode).await;
+    }
     route(name, cmd, caption, routing, &mode).await
 }
 async fn resolve_proposal(
@@ -672,6 +696,73 @@ async fn resolve_proposal(
         }
     }
 }
+async fn prepared_route(
+    (name, cmd, caption): (String, Intent, String),
+    scope: Scope,
+    binding: cua::Binding,
+    mut ready: crate::session::Prepared,
+    mode: &watch::Receiver<Mode>,
+) -> Result<Decision> {
+    use crate::session::Prepared;
+    let lease = ready.lease();
+    let target = lease.target.clone();
+    let pinned = lease.has_speech_identity();
+    let check = || -> Result<()> {
+        ensure!(
+            matches!(
+                (&ready, scope),
+                (Prepared::Controls(..), Scope::Controls)
+                    | (Prepared::Field(_), Scope::Field | Scope::Form)
+            ),
+            "预备窗口权限不匹配，未执行"
+        );
+        ensure!(
+            pinned && (target.pid, target.window_id) == binding,
+            "预读目标发生变化"
+        );
+        choose(std::slice::from_ref(&target), &name, Some(binding))?;
+        allowed_application(&target.app_name)?;
+        ensure!(!mode.has_changed().unwrap_or(true), "已停止");
+        Ok(())
+    };
+    if let Err(err) = check() {
+        ready.lease().stop().await?;
+        return Err(err);
+    }
+    crate::timing::mark("plan_validated");
+    Ok(Decision::Route(target, scope, cmd, caption, Some(ready)))
+}
+
+/// The caller already checked the completed, read-only model run and the
+/// full literal utterance. A prepared field fixes exactly one candidate.
+/// Its current native identity is checked again before any write.
+pub(crate) async fn live_edit(
+    proposal: (String, Intent, String),
+    routing: Routing,
+    mode: &watch::Receiver<Mode>,
+    preview: Option<crate::computer::Preview>,
+) -> Result<Decision> {
+    let (name, cmd, caption) = proposal;
+    let Intent::Act(action) = &cmd else {
+        bail!("没有可核对的字段操作");
+    };
+    let scope = crate::session::FieldRead::scope(action)?;
+    if scope == Scope::Form {
+        crate::timing::mark("live_form_selected");
+    }
+    if let (Some(preview), Some(binding)) = (preview, routing.only)
+        && let Some(ready) = preview.semantic(binding).await?
+    {
+        return prepared_route((name, cmd, caption), scope, binding, ready, mode).await;
+    }
+    let mut decision = route(name, cmd, caption, routing, mode).await?;
+    if let Decision::Route(target, selected, ..) = &mut decision {
+        allowed_application(&target.app_name)?;
+        *selected = scope;
+    }
+    Ok(decision)
+}
+
 pub(crate) async fn route(
     name: String,
     cmd: Intent,
@@ -754,6 +845,16 @@ fn advice(text: &str) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
+    fn smoke_check_compares_complete_local_commands_and_targets() {
+        let field = "把标题填成白云";
+        assert!(same_local_command(field, field));
+        assert!(same_local_command("停止", "停止"));
+        assert!(!same_local_command("把标题填成蓝天", field));
+        assert!(!same_local_command("在语音测试画布里把标题填成白云", field));
+        assert!(!same_local_command("把标题填成白云然后打开网格", field));
+        assert!(!same_local_command("无法识别", "无法识别"));
+    }
+    #[test]
     fn a_window_reference_uses_a_supported_cuemesh_source() {
         let context = voice_context("frame-1");
         assert_eq!(context["kind"], "voice");
@@ -819,9 +920,9 @@ mod tests {
         let (_signal, mut mode) = watch::channel(Mode::Listen);
         let emit: Emit = std::sync::Arc::new(|_| {});
         let mut asr = crate::recognizer::Recognizer::load(std::path::Path::new(&std::env::var(
-            "BUDDY_TEST_MODEL",
+            "DCC_SKYDIVE_TEST_MODEL",
         )?))?;
-        let root = std::path::PathBuf::from(std::env::var("BUDDY_TEST_VOICE")?);
+        let root = std::path::PathBuf::from(std::env::var("DCC_SKYDIVE_TEST_VOICE")?);
         let mut previous = None;
         for name in ["zh-plan", "zh-clarify"] {
             let started = Instant::now();

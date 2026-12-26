@@ -12,8 +12,41 @@ pub(super) struct Readback {
 }
 pub(super) struct Ready(oneshot::Sender<oneshot::Sender<Result<Value>>>);
 
+pub(crate) struct Standby {
+    select: oneshot::Sender<String>,
+    readback: Readback,
+}
+
+impl Standby {
+    pub fn begin(target: Target) -> Self {
+        let (select, selected) = oneshot::channel();
+        let readback = Readback::spawn(target, Field::AfterSpeech(selected));
+        Self { select, readback }
+    }
+
+    pub(super) fn select(self, name: String) -> Option<Readback> {
+        self.select.send(name).ok().map(|_| self.readback)
+    }
+}
+
+enum Field {
+    Known(String),
+    AfterSpeech(oneshot::Receiver<String>),
+}
+
+/// Initialize the task's accessibility worker. Discard all contents and
+/// tokens. Neither the original value nor the action can come from this read.
+pub(crate) async fn warm(lease: &mut Lease) -> Result<()> {
+    drop(snapshot(lease, None).await?);
+    Ok(())
+}
+
 impl Readback {
     pub fn start(target: Target, name: String) -> Self {
+        Self::spawn(target, Field::Known(name))
+    }
+
+    fn spawn(target: Target, field: Field) -> Self {
         let (publish, baseline) = oneshot::channel();
         let (request, mut proceed) = oneshot::channel::<oneshot::Sender<Result<Value>>>();
         tokio::spawn(async move {
@@ -24,6 +57,18 @@ impl Readback {
                 if publish.is_closed() {
                     return Ok(());
                 }
+                let name = match field {
+                    Field::Known(name) => name,
+                    Field::AfterSpeech(selected) => {
+                        warm(&mut observer).await?;
+                        let Ok(Ok(name)) =
+                            tokio::time::timeout(Duration::from_secs(30), selected).await
+                        else {
+                            return Ok(());
+                        };
+                        name
+                    }
+                };
                 let action = Action::Fill(name, String::new());
                 let initial = snapshot(&mut observer, None).await?;
                 field_read::validate(&action, &initial, observer.target.pid)?;

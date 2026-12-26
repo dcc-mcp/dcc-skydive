@@ -85,15 +85,15 @@ mod tests {
 
     #[tokio::test]
     async fn mute_and_playback_controls_do_not_cancel_or_consume_the_media_state() {
-        let (tx, mut rx) = watch::channel(Mode::Listen);
+        let (voice, mut controls) = crate::voice::Voice::channel(false);
         let dial = async {
-            for mode in [Mode::Quiet, Mode::Interrupt, Mode::Listen, Mode::Mute] {
-                tx.send(mode).unwrap();
+            for mode in [Mode::Listen, Mode::Mute, Mode::Interrupt, Mode::Quiet] {
+                voice.signal(mode);
                 tokio::task::yield_now().await;
             }
             Ok(42)
         };
-        let (answer, role) = connect(rx.clone(), dial, |stop| async move {
+        let (answer, role) = connect(controls.mode.clone(), dial, |stop| async move {
             assert!(!stop.has_changed().unwrap());
             Ok(())
         })
@@ -101,8 +101,15 @@ mod tests {
         .unwrap();
         assert_eq!(answer, 42);
         role.unwrap();
-        assert!(rx.has_changed().unwrap());
-        assert_eq!(*rx.borrow_and_update(), Mode::Mute);
+        assert!(controls.mode.has_changed().unwrap());
+        assert_eq!(controls.initial_mute(), Some(true));
+        assert_eq!(
+            timeout(Duration::from_secs(1), controls.next())
+                .await
+                .unwrap(),
+            Mode::Interrupt
+        );
+        assert!(!controls.allows_input());
     }
 
     #[tokio::test]

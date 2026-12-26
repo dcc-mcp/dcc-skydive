@@ -10,10 +10,10 @@ internal static class ShortcutCanvas {
     [STAThread]
     static void Main() {
         var body = new StackPanel { Margin = new Thickness(24) };
-        var window = new Window { Title = "DCC Buddy | Shortcut Canvas", Left = 372, Top = 22,
+        var window = new Window { Title = "DCC SkyDive | Shortcut Canvas", Left = 372, Top = 22,
             Width = 464, Height = 296, Background = new SolidColorBrush(Color.FromRgb(20,35,56)),
             Foreground = Brushes.White, FontSize = 18, Content = body };
-        body.Children.Add(new TextBlock {Text="DCC Buddy   /   Keyboard and pointer", FontSize=18});
+        body.Children.Add(new TextBlock {Text="DCC SkyDive   /   Keyboard and pointer", FontSize=18});
         var edit = new TextBox { Text="Select this text", Height=42, Margin=new Thickness(0,16,0,12) };
         AutomationProperties.SetName(edit,"Sample");
         body.Children.Add(edit);

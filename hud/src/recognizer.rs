@@ -144,8 +144,8 @@ mod tests {
     #[ignore = "needs the pinned X-ASR files and local SAPI speech fixtures"]
     fn speech_via_real_decoder() {
         let mut asr =
-            Recognizer::load(Path::new(&std::env::var("BUDDY_TEST_MODEL").unwrap())).unwrap();
-        let fixtures = PathBuf::from(std::env::var("BUDDY_TEST_VOICE").unwrap());
+            Recognizer::load(Path::new(&std::env::var("DCC_SKYDIVE_TEST_MODEL").unwrap())).unwrap();
+        let fixtures = PathBuf::from(std::env::var("DCC_SKYDIVE_TEST_VOICE").unwrap());
         let mut checked = 0;
         for (name, expected) in [
             ("stop", "stop"),

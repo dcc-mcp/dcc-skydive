@@ -207,13 +207,13 @@ async fn cli(args: &[&str]) -> Result<Value> {
     #[cfg(target_os = "macos")]
     let exe = crate::cua::verified_exe(
         "dccmcp",
-        option_env!("DCC_BUDDY_MCP_SHA256")
+        option_env!("DCC_SKYDIVE_MCP_SHA256")
             .unwrap_or("65008bf5f2c94416c64fbf9d95dbff061edb3c3897e2f6b6013911959a66a1af"),
     )?;
     #[cfg(target_os = "linux")]
     let exe = crate::cua::verified_exe(
         "dccmcp",
-        option_env!("DCC_BUDDY_MCP_SHA256").context("缺少 Linux 工具摘要")?,
+        option_env!("DCC_SKYDIVE_MCP_SHA256").context("缺少 Linux 工具摘要")?,
     )?;
     let out = timeout(
         Duration::from_secs(25),
@@ -280,7 +280,7 @@ impl Drop for Temp {
 }
 async fn call(id: &str, tool: &str, body: Value, gate: Option<&Fence>) -> Result<Value> {
     use std::io::Write;
-    let tmp = Temp(std::env::temp_dir().join(format!("dcc-buddy-{}.json", Uuid::new_v4())));
+    let tmp = Temp(std::env::temp_dir().join(format!("dcc-skydive-{}.json", Uuid::new_v4())));
     let mut file = std::fs::File::create_new(&tmp.0)?;
     file.write_all(&serde_json::to_vec(&body)?)?;
     drop(file);

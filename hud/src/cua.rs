@@ -12,6 +12,7 @@ use tokio::{
 
 pub const VERSION: &str = "1.35.0";
 mod native;
+mod window_identity;
 pub(crate) use native::{NATIVE, check_driver};
 
 #[derive(Debug)]
@@ -30,30 +31,30 @@ const fn digest(value: Option<&'static str>) -> &'static str {
 }
 #[cfg(windows)]
 const BINARIES: [(&str, &str); 3] = [
-    ("dcc-cua.exe", digest(option_env!("DCC_BUDDY_CUA_SHA256"))),
+    ("dcc-cua.exe", digest(option_env!("DCC_SKYDIVE_CUA_SHA256"))),
     (
         "dcc-cua-uia.exe",
-        digest(option_env!("DCC_BUDDY_CUA_UIA_SHA256")),
+        digest(option_env!("DCC_SKYDIVE_CUA_UIA_SHA256")),
     ),
     (
         "dcc_cua_sdk.dll",
-        digest(option_env!("DCC_BUDDY_CUA_SDK_SHA256")),
+        digest(option_env!("DCC_SKYDIVE_CUA_SDK_SHA256")),
     ),
 ];
 #[cfg(target_os = "macos")]
 const BINARIES: [(&str, &str); 2] = [
-    ("dcc-cua", digest(option_env!("DCC_BUDDY_CUA_SHA256"))),
+    ("dcc-cua", digest(option_env!("DCC_SKYDIVE_CUA_SHA256"))),
     (
         "libdcc_cua_sdk.dylib",
-        digest(option_env!("DCC_BUDDY_CUA_SDK_SHA256")),
+        digest(option_env!("DCC_SKYDIVE_CUA_SDK_SHA256")),
     ),
 ];
 #[cfg(target_os = "linux")]
 const BINARIES: [(&str, &str); 2] = [
-    ("dcc-cua", digest(option_env!("DCC_BUDDY_CUA_SHA256"))),
+    ("dcc-cua", digest(option_env!("DCC_SKYDIVE_CUA_SHA256"))),
     (
         "libdcc_cua_sdk.so",
-        digest(option_env!("DCC_BUDDY_CUA_SDK_SHA256")),
+        digest(option_env!("DCC_SKYDIVE_CUA_SDK_SHA256")),
     ),
 ];
 
@@ -62,7 +63,7 @@ pub fn child_process(path: PathBuf) -> Command {
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     cmd.env_remove("CUEMESH_TOKEN")
-        .env_remove("DCC_BUDDY_TURN_CREDENTIAL")
+        .env_remove("DCC_SKYDIVE_TURN_CREDENTIAL")
         .kill_on_drop(true);
     cmd
 }
@@ -564,6 +565,7 @@ pub struct Lease {
     stdout: BufReader<ChildStdout>,
     id: String,
     pub target: Target,
+    prepared_identity: Option<window_identity::Instance>,
     serial: u64,
 }
 
@@ -651,6 +653,7 @@ impl Lease {
         let stdout = BufReader::new(process.stdout.take().context("缺少 DCC-CUA 输出")?);
         let mut lease = Self {
             target,
+            prepared_identity: None,
             process,
             stdout,
             id: String::new(),
@@ -659,7 +662,7 @@ impl Lease {
         let pixel = matches!(scope, Scope::Pointer | Scope::Computer);
         let methods = NATIVE.methods(scope);
         let grant=lease.request("start_task",json!({
-            "application_label":"DCC Buddy","surface":"window","target_process_id":lease.target.pid,
+            "application_label":"DCC SkyDive","surface":"window","target_process_id":lease.target.pid,
             "target_window_handle":lease.target.window_id,
             "observation_mode":if pixel{"pixels_only"}else{"semantic"},
             "allowed_methods":methods,"allowed_actions":scope.actions()

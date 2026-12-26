@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: DCC-Buddy-macOS-${{ inputs.arch }}
+          name: DCC-SkyDive-macOS-${{ inputs.arch }}
           path: dist
       - name: Check the native files before attaching them to the same prerelease
         working-directory: dist

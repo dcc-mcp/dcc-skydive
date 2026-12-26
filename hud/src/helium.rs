@@ -8,7 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-pub const AGENT: &str = "dcc-buddy-helium";
+pub const AGENT: &str = "dcc-skydive-helium";
 pub const MODEL: &str = "gemini-helium";
 pub const LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 pub fn selected(choice: &Choice) -> bool {

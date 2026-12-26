@@ -1,6 +1,7 @@
 //! An observed, single-window desktop turn. App-specific skills, shell commands
 //! and generated macros never cross this boundary. A launch is one observation,
 //! not evidence that the rest of a user's goal was completed.
+mod budget;
 mod compact;
 pub(crate) mod exchange;
 mod field;
@@ -31,7 +32,7 @@ use std::{
 };
 use tokio::{sync::watch, time::sleep};
 
-pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol.
+pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC SkyDive. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol.
 For subsequent live voice turns (voice_live_call), return ONLY one JSON object. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. Use the following routes in order.
 1. If unsafe, ambiguous, a question, a password or a permission request: {"ask":"short answer or clarification"}.
 2. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order.
@@ -310,10 +311,22 @@ struct Turn<'a> {
     audio: bool,
     opening_wave: Option<String>,
     input_attempted: bool,
+    budget: budget::Budget,
     goal: String,
     exchange: Option<exchange::Stage>,
 }
 impl Turn<'_> {
+    fn begin_input(&mut self) -> Result<()> {
+        running(self.mode)?;
+        ensure!(
+            !self.updates.merge(&mut self.goal),
+            "收到新指令，已停止旧操作"
+        );
+        self.budget.input()?;
+        self.input_attempted = true;
+        (self.emit)(json!({"op":"computer_dispatch"}));
+        Ok(())
+    }
     async fn think(&mut self, prompt: &str, frame: Option<&str>) -> Result<String> {
         running(self.mode)?;
         if self.audio
@@ -502,17 +515,12 @@ impl Turn<'_> {
         let mut consecutive_replies = 0u8;
         let mut prev_was_reply = false;
         let mut last_action: Option<serde_json::Value> = None;
-        let options = step_options(std::env::consts::OS, self.exchange.is_some());
-        let started = Instant::now();
+        let mut origin: Option<numbers::Origin> = None;
         let limit = if self.exchange.is_some() { 80 } else { 30 };
         for i in 1..=limit {
             running(self.mode)?;
             self.updates.wait(self.mode).await?;
-            ensure!(
-                started.elapsed()
-                    < Duration::from_secs(if self.exchange.is_some() { 1200 } else { 360 }),
-                "已达到本轮时间上限，停止后续输入"
-            );
+            self.budget.step()?;
             self.updates.merge(&mut self.goal);
             ensure!(self.goal.len() <= 8192, "本轮指令过长，已停止");
             if let Some(stage) = self.exchange.as_mut()
@@ -533,6 +541,7 @@ impl Turn<'_> {
                 consecutive_replies = 0;
                 prev_was_reply = false;
                 last_action = None;
+                origin = None;
                 history.push("Switched to the exact, authorized application window or its file dialog. Reinspect.".to_owned());
             }
             let frame = {
@@ -605,6 +614,11 @@ impl Turn<'_> {
             status(self.emit, &format!("正在查看窗口 · 第 {i} 步"));
             if let Some(stage) = &self.exchange {
                 stage.instruct(&mut prompt, &lease.target)?;
+                if stage.source_editor(&lease.target)
+                    && let Some(first) = &origin
+                {
+                    first.instruct(&mut prompt, &frame, &self.goal);
+                }
             }
             let probe = if self
                 .exchange
@@ -721,6 +735,19 @@ impl Turn<'_> {
                 next.step.respects_user_limit(&self.goal, &next.purpose),
                 "这一步超出仅移动指针的要求，未执行"
             );
+            if let Step::NumericSeries(series) = &next.step {
+                let first = origin.take().context("没有本轮已核实的首个工具操作")?;
+                status(self.emit, &next.purpose);
+                let last = series
+                    .apply(self, lease, frame, actions, probe, first)
+                    .await?;
+                history.push(format!("Step {i}: {}. Finished this COMPLETE series, including the original item. All numeric groups were read back. Do not create more. Check the entire result and continue the remaining task. {}",next.purpose,serde_json::to_string(series)?));
+                changed = true;
+                last_action = None;
+                previous = Some(last);
+                continue;
+            }
+            origin = None;
             if let Step::NumericFields(fields) = &next.step {
                 status(self.emit, &next.purpose);
                 fields.apply(self, lease, &frame, actions, probe).await?;
@@ -789,11 +816,10 @@ impl Turn<'_> {
             }
             status(self.emit, &next.purpose);
             last_action = Some(action.clone());
-            self.input_attempted = true;
+            self.begin_input()?;
             if matches!(next.step, Step::Move { .. }) {
                 timing::mark("hover_requested");
             }
-            (self.emit)(json!({"op":"computer_dispatch"}));
             timing::mark("dispatch_requested");
             let receipt = if self.exchange.is_some() {
                 lease
@@ -829,6 +855,14 @@ impl Turn<'_> {
             drop(clear);
             *actions += 1;
             running(self.mode)?;
+            if *actions == 1
+                && self
+                    .exchange
+                    .as_ref()
+                    .is_some_and(|s| s.source_editor(&lease.target))
+            {
+                origin = numbers::Origin::after_first_click(&fresh, &action, &self.goal);
+            }
             if matches!(next.step,Step::Click{ref modifiers,..} if modifiers.is_empty())
                 && self
                     .exchange
@@ -875,6 +909,7 @@ pub async fn run(
         audio: matches!(goal, Goal::Audio { .. }),
         opening_wave: None,
         input_attempted: false,
+        budget: budget::Budget::new(false),
         goal: String::new(),
         exchange: None,
     };
@@ -932,27 +967,6 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_planner_only_sees_supported_actions() {
-        let normal = step_options("windows", false);
-        assert!(normal.contains("set_field") && normal.contains("double_click"));
-        assert!(!step_options("windows", true).contains("set_field"));
-        for os in ["macos", "linux"] {
-            let options = step_options(os, false);
-            for action in [
-                "set_field",
-                "right_click",
-                "middle_click",
-                "double_click",
-                "\"action\":\"scroll\"",
-                "\"action\":\"type\"",
-            ] {
-                assert!(!options.contains(action), "{os} {action}");
-            }
-            assert_eq!(options.contains("Cmd"), os == "macos");
-        }
-    }
 
     #[test]
     fn speech_punctuation_never_changes_literal_values_or_drops_a_suffix() {

@@ -157,7 +157,7 @@ impl Peer {
         )?;
         let mut config = RTCConfigurationBuilder::new().with_certificates(vec![certificate]);
         if address != "127.0.0.1:0"
-            && let Ok(url) = std::env::var("DCC_BUDDY_TURN_URL")
+            && let Ok(url) = std::env::var("DCC_SKYDIVE_TURN_URL")
         {
             use rtc::peer_connection::transport::RTCIceServer;
             ensure!(
@@ -167,8 +167,8 @@ impl Peer {
             );
             config = config.with_ice_servers(vec![RTCIceServer {
                 urls: vec![url],
-                username: std::env::var("DCC_BUDDY_TURN_USER").context("未配置 TURN 用户")?,
-                credential: std::env::var("DCC_BUDDY_TURN_CREDENTIAL")
+                username: std::env::var("DCC_SKYDIVE_TURN_USER").context("未配置 TURN 用户")?,
+                credential: std::env::var("DCC_SKYDIVE_TURN_CREDENTIAL")
                     .context("未配置 TURN 凭据")?,
             }]);
         }
@@ -199,7 +199,7 @@ impl Peer {
         };
         let ssrc = uuid::Uuid::new_v4().as_fields().0.max(1);
         let stream = MediaStreamTrack::new(
-            "dcc-buddy".into(),
+            "dcc-skydive".into(),
             "voice".into(),
             "Microphone".into(),
             RtpCodecKind::Audio,

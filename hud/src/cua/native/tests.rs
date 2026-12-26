@@ -95,12 +95,22 @@ fn a_different_binary_or_a_desktop_wide_fallback_fails_package_checks() {
             "x86_64",
         ),
     ] {
-        let manifest = json!({"name":"dcc-cua","version":VERSION,"target":{"os":os,"arch":arch},
+        let mut manifest = json!({"name":"dcc-cua","version":VERSION,"target":{"os":os,"arch":arch},
             "runtime":{"exact_window_pixels":{"availability":availability,"whole_desktop_fallback":false,
             "required_selectors":["--pid","--window-id"],"input_available":true,"input_actions":BASIC,
             "activation_available":false,"activation_scope":"same_exact_pid_hwnd_session","wayland_supported":false,
             "key_sequence":{"capability":"guarded_key_sequence_v1","action_scope":"raw_input/key_sequence",
             "delivery_mode":"foreground","requires_visible_execution_frame":true,"max_steps":64}}}});
+        if platform == Native::Windows {
+            assert!(platform.validate(&manifest, arch).is_err());
+            manifest["runtime"]["keyboard"] = json!({
+                "schema":"dcc-cua/windows-keyboard/v1", "scope":"foreground_exact_window",
+                "sequence_max_modifiers":4, "keys":[{"name":"F24"}]
+            });
+            let mut wrong_scope = manifest.clone();
+            wrong_scope["runtime"]["keyboard"]["scope"] = json!("global");
+            assert!(platform.validate(&wrong_scope, arch).is_err());
+        }
         platform.validate(&manifest, arch).unwrap();
         assert!(platform.validate(&manifest, "unknown").is_err());
         for (path, value) in [

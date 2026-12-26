@@ -14,7 +14,9 @@ use std::{
 };
 use tokio::sync::{Mutex, MutexGuard, watch};
 
+mod control;
 mod live_caption;
+pub(crate) use control::{Controls, Voice};
 pub(crate) use live_caption::LiveCaption;
 
 // Retain expensive model weights, never a previous stream's samples or transcript.
@@ -59,18 +61,14 @@ pub enum Source {
     Text(Conversation, Option<u32>, String),
 }
 
-pub struct Voice(watch::Sender<Mode>);
 impl Voice {
-    pub fn signal(&self, mode: Mode) {
-        let _ = self.0.send(mode);
-    }
     pub fn start(
         source: Source,
         emit: Emit,
         output: std::sync::Arc<std::sync::atomic::AtomicBool>,
         send_audio: bool,
     ) -> Self {
-        let (tx, rx) = watch::channel(Mode::Listen);
+        let (voice, rx) = Self::channel(matches!(source, Source::Push(_)));
         // Keep CPAL streams and the Opus codec on their owning thread.
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
@@ -78,16 +76,16 @@ impl Voice {
                 let res = match source {
                     Source::Local(device) => local(device, false, send_audio, rx, &emit).await,
                     Source::Push(device) => local(device, true, send_audio, rx, &emit).await,
-                    Source::File(path) => file(path, send_audio, rx, &emit).await,
-                    Source::Playback(path) => sample(path, rx, &emit, output).await,
+                    Source::File(path) => file(path, send_audio, rx.mode, &emit).await,
+                    Source::Playback(path) => sample(path, rx.mode, &emit, output).await,
                     Source::Live(c, pid, device) => c.live(pid, device, rx, &emit, output).await,
                     Source::Desktop(dial) => dial.run(rx, &emit, output).await,
-                    Source::Text(c, pid, text) => c.text(pid, text, rx, &emit).await,
+                    Source::Text(c, pid, text) => c.text(pid, text, rx.mode, &emit).await,
                 };
                 emit(json!({"op":"ended","error":res.err().map(|e|e.to_string())}));
             })
         });
-        Self(tx)
+        voice
     }
 }
 // Explicit playback fixture. The first pass reads a local sample as the input
@@ -229,12 +227,7 @@ async fn paced(
     let length = rate as usize / 50;
     let mut pcm = vec![0.; length * 20];
     pcm.extend_from_slice(wav.samples());
-    let last = pcm
-        .chunks(length)
-        .enumerate()
-        .rfind(|(_, frame)| rms(frame) >= 0.005)
-        .map(|(i, _)| i)
-        .context("未检测到语音")?;
+    let (first, last) = crate::timing::voiced_range(&pcm, length).context("未检测到语音")?;
     pcm.resize(pcm.len() + length * 120, 0.);
     let mut timer = tokio::time::interval(Duration::from_millis(20));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
@@ -243,13 +236,16 @@ async fn paced(
     for (i, chunk) in pcm.chunks(length).enumerate() {
         timer.tick().await;
         ensure!(!stop.has_changed().unwrap_or(true), "已停止回放");
-        if i == last {
+        if i * length == first {
+            mark("first_voiced_frame")
+        }
+        if i * length == last {
             mark("last_voiced_frame")
         }
         if let Some(t) = asr.push(rate, chunk)? {
             if t.complete {
                 result.push(t.text);
-                if i >= last {
+                if i * length >= last {
                     break;
                 }
             } else {
@@ -263,19 +259,16 @@ async fn local(
     device: String,
     hold: bool,
     send_audio: bool,
-    mut mode: watch::Receiver<Mode>,
+    mut controls: Controls,
     emit: &Emit,
 ) -> Result<()> {
     let mut decoder = Decoder(prepare().await?);
     let recognizer = decoder.recognizer();
-    if mode.has_changed().unwrap_or(true)
-        && matches!(*mode.borrow(), Mode::Stop | Mode::Hangup | Mode::Release)
-    {
+    if controls.ended() || *controls.mode.borrow() == Mode::Release {
         return Ok(());
     }
     let mut mic = Capture::open(&device)?;
     let mut first = true;
-    let mut muted = false;
     let mut finals = Vec::new();
     let mut clip = Vec::new();
     let began = Instant::now();
@@ -283,21 +276,17 @@ async fn local(
     loop {
         tokio::select! {
             biased;
-            result=mode.changed()=>{
-                if result.is_err(){return Ok(())}
-                let signal=*mode.borrow_and_update();
+            signal=controls.next()=>{
                 match signal{
                     Mode::Stop|Mode::Hangup=>return Ok(()),
                     Mode::Release if hold=>{
-                        ensure!(!muted,"录音中断，未执行");
-                        let mut frames=mic.finish()?;
-                        while let Ok(frame)=frames.try_recv(){
+                        for frame in mic.finish()? {
                             if send_audio{clip.extend_from_slice(&frame)}
                             if let Some(t)=recognizer.push(RATE,&frame)? && t.complete {finals.push(t.text)}
                         }
                         if let Some(text)=recognizer.finish(RATE)? {finals.push(text)}
                         ensure!(finals.len()==1,"请按住说完一条指令再松开");
-                        if !mode.has_changed().unwrap_or(true) {
+                        if !controls.mode.has_changed().unwrap_or(true) {
                             let audio=send_audio.then(||wav_clip(&clip,RATE)).transpose()?;
                             emit(json!({"op":"final","text":finals[0],"audio":audio}));
                         }
@@ -308,9 +297,8 @@ async fn local(
                         if hold && signal!=Mode::Listen{return Ok(())}
                         recognizer.reset();
                         clip.clear();
-                        while mic.frames.try_recv().is_ok(){}
-                        if signal!=Mode::Interrupt{muted=signal==Mode::Mute;}
-                        emit(json!({"op":"mute","muted":muted}));
+                        mic.frames.reset();
+                        emit(json!({"op":"mute","muted":!controls.allows_input()}));
                     }
                 }
             },
@@ -318,7 +306,7 @@ async fn local(
                 let pcm=data.context("麦克风没有音频，请检查设备权限")?.context("麦克风已断开")?;
                 ensure!(!mic.failed.load(Ordering::Acquire),"音频已中断，未提交未完成的语音");
                 ensure!(!hold || began.elapsed()<Duration::from_secs(30),"按住说话已超时，未发送");
-                if muted {continue}
+                if !controls.allows_input() {continue}
                 if first{
                     emit(json!({"op":"listening","rtc":false}));
                     first=false;
@@ -331,7 +319,7 @@ async fn local(
                     clip.extend_from_slice(&pcm);
                 }
                 let heard=recognizer.push(RATE,&pcm)?;
-                if let Some(heard)=heard && !mode.has_changed().unwrap_or(true) && !mic.failed.load(Ordering::Acquire) {
+                if let Some(heard)=heard && controls.allows_transcript() && !mic.failed.load(Ordering::Acquire) {
                     if hold && heard.complete{finals.push(heard.text.clone())}
                     let audio=(send_audio && heard.complete&&!hold).then(||wav_clip(&clip,RATE)).transpose()?;
                     emit(json!({"op":if heard.complete&&!hold{"final"}else{"partial"},"text":heard.text,"audio":audio}));

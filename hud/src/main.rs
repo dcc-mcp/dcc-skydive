@@ -218,6 +218,30 @@ impl App {
             self.prefs.computer
         }
     }
+    /// A continuous microphone can be idle for minutes. Paced fixtures and
+    /// the microphone both wait for speech. Push-to-talk has an explicit start.
+    fn prepare_local_controls(&mut self) {
+        if cfg!(windows)
+            && let Some(binding) = self.only
+            && !self.computer_active()
+            && self.prefs.speech == preferences::Speech::Local
+            && self.prefs.direct
+            && !self.remote
+            && !self.busy
+            && !self.pending
+            && !self.consent.waiting()
+            && self.session.is_none()
+            && self.preview.is_none()
+            && (matches!(self.voice_kind, "mic" | "ptt")
+                || (self.voice_kind == "file" && self.armed_fixture))
+        {
+            timing::mark("controls_preparing");
+            self.preview = Some(computer::Preview::controls(
+                binding,
+                self.callback(Lane::Voice(self.voice_epoch)),
+            ));
+        }
+    }
     fn reveal_panel(&self) {
         if self.panel.is_minimized() {
             self.panel.set_minimized(false);
@@ -256,6 +280,11 @@ impl App {
         self.hide = None;
         platform::overlay(&self.guide, None);
     }
+    fn disarm_fixture(&mut self) {
+        if matches!(self.voice_kind, "file" | "rtc") && std::mem::take(&mut self.armed_fixture) {
+            self.show(json!({"op":"armed","value":false}));
+        }
+    }
     fn stop_voice(&mut self, mode: Mode) {
         let held = self.voice_kind == "rtc"
             && self
@@ -263,6 +292,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|u| u.held() || u.pending_focus());
         self.preview = None;
+        self.disarm_fixture();
         if self.desktop_events.take().is_some() {
             self.show(json!({"op":"rtc_close","id":self.voice_epoch}))
         }
@@ -475,6 +505,8 @@ impl App {
                 binding,
                 self.callback(Lane::Voice(self.voice_epoch)),
             ));
+        } else if kind == "ptt" {
+            self.prepare_local_controls();
         }
         let original_audio =
             self.prefs.speech == preferences::Speech::Helium && !self.consent.locked();
@@ -750,22 +782,10 @@ impl App {
                     computer::exchange::run(goal, routing, &agent, updates, &mut rx, &speak)
                         .await
                         .map(decision::Decision::Computer)
-                } else if let Some((name, cmd, caption)) = computer::spoken_edit(&goal) {
+                } else if let Some(proposal) = computer::spoken_edit(&goal) {
                     timing::mark("live_field_selected");
                     async {
-                        let mut route = decision::route(name, cmd, caption, routing, &rx).await?;
-                        if let decision::Decision::Route(t, scope, Intent::Act(action), _, read) =
-                            &mut route
-                        {
-                            decision::allowed_application(&t.app_name)?;
-                            *scope = session::FieldRead::scope(action)?;
-                            if *scope == cua::Scope::Form {
-                                timing::mark("live_form_selected");
-                            }
-                            if let Some(p) = preview {
-                                *read = p.field(t).await?;
-                            }
-                        }
+                        let route = decision::live_edit(proposal, routing, &rx, preview).await?;
                         ensure!(!rx.has_changed().unwrap_or(true), "已停止，未执行字段操作");
                         ensure!(updates.seal_if_idle(), "目标有新补充，本次字段修改已暂停");
                         Ok(route)
@@ -778,7 +798,8 @@ impl App {
                         .map(decision::Decision::Computer)
                 }
             } else {
-                decision::resolve(goal, routing, agent, rx, &speak).await
+                let controls = preview.filter(|_| authorized && !routing.replacement);
+                decision::resolve(goal, routing, agent, rx, &speak, controls).await
             };
             let _ = proxy.send_event(EventMsg::Decision(epoch, result));
         });
@@ -1433,9 +1454,10 @@ impl App {
             }
             "ended" => {
                 self.preview = None;
+                self.disarm_fixture();
                 if self.voice_kind == "rtc" {
                     self.live_goal.clear();
-                    self.armed_fixture = false;
+                    timing::mark("rtc_stream_ended");
                     if self
                         .computer_updates
                         .as_ref()
@@ -1457,6 +1479,12 @@ impl App {
                         return Ok(());
                     }
                     timing::mark("rtc_caption_received");
+                } else if matches!(self.voice_kind, "mic" | "file")
+                    && value["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty() && !interruption::early(text))
+                {
+                    self.prepare_local_controls();
                 }
                 if !self.cut_early
                     && (self.busy
@@ -1521,9 +1549,7 @@ fn smoke(args: &[String]) -> Result<()> {
     ensure!(args.len() == 3, "--self-test WAV EXPECTED");
     let heard = rec.transcribe(std::path::Path::new(&args[1]))?;
     ensure!(
-        heard.len() == 1
-            && intent::parse(&heard[0]).is_some()
-            && intent::parse(&heard[0]) == intent::parse(&args[2]),
+        heard.len() == 1 && decision::same_local_command(&heard[0], &args[2]),
         "unexpected speech result {heard:?}"
     );
     Ok(())
@@ -1632,7 +1658,7 @@ fn main() -> Result<()> {
     let shortcuts = hotkeys::Hotkeys::setup(move |id, pressed| {
         let _ = hot.send_event(EventMsg::Shortcut(id, pressed));
     });
-    let panel = WindowBuilder::new().with_title("DCC Buddy · Voice");
+    let panel = WindowBuilder::new().with_title("DCC SkyDive · Voice");
     #[cfg(windows)]
     let panel = {
         let icon = Icon::from_resource(1, None).ok();
@@ -1649,12 +1675,13 @@ fn main() -> Result<()> {
         .with_resizable(false)
         .with_inner_size(LogicalSize::new(WIDTH, OPEN))
         .build(&event_loop)?;
+    timing::mark("panel_created");
     place_on_screen(&panel, true);
     let guide = WindowBuilder::new();
     #[cfg(windows)]
     let guide = guide.with_skip_taskbar(true);
     let guide = guide
-        .with_title("DCC Buddy · 指引")
+        .with_title("DCC SkyDive · 指引")
         .with_decorations(false)
         .with_visible(false)
         .with_transparent(true)
@@ -1664,7 +1691,7 @@ fn main() -> Result<()> {
     platform::configure_overlay(&guide);
     let ipc = proxy.clone();
     let html = include_str!("../assets/hud.html")
-        .replace("__BUDDY__", include_str!("../assets/buddy.js"))
+        .replace("__SKYDIVE__", include_str!("../assets/skydive.js"))
         .replace("__STYLES__", include_str!("../assets/island.css"))
         .replace("__SELECTOR__", include_str!("../assets/selector.js"))
         .replace("__TOKENS__", TOKENS)
@@ -1693,6 +1720,7 @@ fn main() -> Result<()> {
     let hud = hud.build(&panel)?;
     #[cfg(target_os = "linux")]
     let hud = hud.build_gtk(panel.default_vbox().context("缺少 GTK 窗口容器")?)?;
+    timing::mark("voice_webview_created");
     let overlay = WebViewBuilder::new()
         .with_html(include_str!("../assets/overlay.html").replace("__TOKENS__", TOKENS))
         .with_transparent(true)
@@ -1702,6 +1730,7 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     let overlay = overlay.build_gtk(guide.default_vbox().context("缺少 GTK 指引容器")?)?;
     platform::show_without_activation(&panel);
+    timing::mark("panel_shown");
     let mut agent = live_call::Conversation::default();
     let start_listening = desktop.as_ref().is_some_and(|d| d.listen);
     let prefs = preferences::Preferences::load(desktop.as_deref(), host::local_only());

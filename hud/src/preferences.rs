@@ -57,13 +57,13 @@ impl Preferences {
     }
     pub fn load(desktop: Option<&crate::host::Desktop>, locked: bool) -> Self {
         let choice = desktop.map(|ctx| ctx.choice.clone()).or_else(|| {
-            std::env::var("DCC_BUDDY_AGENT")
+            std::env::var("DCC_SKYDIVE_AGENT")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .map(|_| Choice::initial())
         });
         let saved = Self::path().ok().map(fs::read);
-        let standalone = choice.is_none() && std::env::var_os("DCC_BUDDY_SESSION").is_none();
+        let standalone = choice.is_none() && std::env::var_os("DCC_SKYDIVE_SESSION").is_none();
         let fresh = matches!(&saved, Some(Err(e)) if e.kind()==std::io::ErrorKind::NotFound);
         let mut prefs = Self::resolve(saved, choice, locked);
         if fresh && standalone && prefs.call_control && prefs.choice.model.is_empty() {

@@ -69,7 +69,7 @@ pub fn normalize(s: &str) -> String {
         .collect()
 }
 
-fn cell(raw: &str) -> Option<u8> {
+pub(crate) fn cell(raw: &str) -> Option<u8> {
     let raw = raw.trim().trim_end_matches(['号', '格']);
     if raw.is_ascii() && raw.chars().any(char::is_alphabetic) {
         let english = raw.to_lowercase().replace('-', " ");

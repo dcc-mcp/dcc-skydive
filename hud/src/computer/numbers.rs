@@ -7,9 +7,11 @@ use crate::{
     intent::{Action, Intent, normalize},
     preferences, session,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+mod series;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub(super) use series::{Origin, Series};
 use std::{
     collections::HashSet,
     time::{Duration, Instant},
@@ -254,39 +256,10 @@ impl Fields {
         probe: Option<Probe>,
     ) -> Result<()> {
         self.validate()?;
-        ensure!(
-            cfg!(windows)
-                && turn
-                    .exchange
-                    .as_ref()
-                    .is_some_and(|stage| stage.source_editor(&visual.target)),
-            "数值组只允许在本轮新建的源窗口中使用"
-        );
-        let mut target = visual.target.clone();
-        target.title = frame.title.clone();
-        running(turn.mode)?;
-        let prepared = if let Some(probe) = probe {
-            probe.claim().await
-        } else {
-            None
-        };
-        running(turn.mode)?;
-        let (mut reader, state) = if let Some((reader, state)) = prepared {
-            timing::mark("numeric_probe_claimed");
-            (reader, Some(state))
-        } else {
-            (Lease::start(target.clone(), Scope::Guide).await?, None)
-        };
-        let result = async {
-            ensure!(reader.target.same_window(&target), "预读窗口已变化，未执行");
-            let baseline = match state {
-                Some(tree) => tree,
-                None => read(&mut reader, turn.mode, None).await?,
-            };
-            self.edit(turn, visual, frame, actions, &mut reader, baseline)
-                .await
-        }
-        .await;
+        let (mut reader, baseline) = open(turn, visual, frame, probe).await?;
+        let result = self
+            .edit(turn, visual, frame, actions, &mut reader, baseline)
+            .await;
         let cleanup = reader.stop().await;
         result?;
         cleanup
@@ -300,7 +273,7 @@ impl Fields {
         actions: &mut usize,
         reader: &mut Lease,
         mut state: Value,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let fields = self.inspect(&state, visual.target.pid, frame.rect, 0, None)?;
         timing::mark("numeric_controls_resolved");
         let mut focus = None;
@@ -322,7 +295,7 @@ impl Fields {
                 )
                 .await?;
                 drop(input);
-                state = read(reader, turn.mode, Some(&state)).await?;
+                state = read_for(reader, turn.mode, Some(&state), &frame.title).await?;
                 ensure!(
                     self.inspect(&state, visual.target.pid, frame.rect, i, Some(i))? == fields,
                     "数值控件已改变"
@@ -341,7 +314,7 @@ impl Fields {
                     send(turn, visual, &current, actions, action).await?;
                 }
             }
-            state = read(reader, turn.mode, Some(&state)).await?;
+            state = read_for(reader, turn.mode, Some(&state), &frame.title).await?;
             ensure!(
                 self.inspect(&state, visual.target.pid, frame.rect, i + 1, focus)? == fields,
                 "数值字段已改变"
@@ -349,7 +322,45 @@ impl Fields {
             timing::mark("numeric_step_verified");
         }
         timing::mark("numeric_group_verified");
-        Ok(())
+        Ok(state)
+    }
+}
+
+async fn open(
+    turn: &Turn<'_>,
+    visual: &Lease,
+    frame: &Frame,
+    probe: Option<Probe>,
+) -> Result<(Lease, Value)> {
+    ensure!(
+        cfg!(windows)
+            && turn
+                .exchange
+                .as_ref()
+                .is_some_and(|s| s.source_editor(&visual.target)),
+        "数值组只允许在本轮新建的源窗口中使用"
+    );
+    let mut target = visual.target.clone();
+    target.title = frame.title.clone();
+    running(turn.mode)?;
+    if let Some(probe) = probe
+        && let Some((mut reader, state)) = probe.claim().await
+    {
+        if reader.target.same_window(&target) && running(turn.mode).is_ok() {
+            timing::mark("numeric_probe_claimed");
+            return Ok((reader, state));
+        }
+        reader.stop().await?;
+        anyhow::bail!("预读窗口或指令已变化，未执行");
+    }
+    running(turn.mode)?;
+    let mut reader = Lease::start(target, Scope::Guide).await?;
+    match read(&mut reader, turn.mode, None).await {
+        Ok(state) => Ok((reader, state)),
+        Err(error) => {
+            reader.stop().await?;
+            Err(error)
+        }
     }
 }
 
@@ -357,6 +368,16 @@ async fn read(
     reader: &mut Lease,
     mode: &watch::Receiver<Mode>,
     previous: Option<&Value>,
+) -> Result<Value> {
+    let title = reader.target.title.clone();
+    read_for(reader, mode, previous, &title).await
+}
+
+async fn read_for(
+    reader: &mut Lease,
+    mode: &watch::Receiver<Mode>,
+    previous: Option<&Value>,
+    title: &str,
 ) -> Result<Value> {
     running(mode)?;
     let tree = reader
@@ -368,7 +389,7 @@ async fn read(
     running(mode)?;
     ensure!(
         reader.target.matches(&tree["target"])
-            && tree["target"]["window_title"] == reader.target.title
+            && tree["target"]["window_title"] == title
             && tree["observation_id"].is_string()
             && previous.is_none_or(|old| old["observation_id"] != tree["observation_id"]),
         "数值回读不是同一窗口的新观察"
@@ -385,13 +406,8 @@ async fn send(
 ) -> Result<()> {
     action["input_kind"] = json!("raw_input");
     action["delivery_mode"] = json!("foreground");
-    action["intent"] = json!("Edit one verified numeric field in a temporary document");
-    running(turn.mode)?;
-    if turn.updates.merge(&mut turn.goal) {
-        bail!("收到新指令，已停止这组数值输入");
-    }
-    turn.input_attempted = true;
-    (turn.emit)(json!({"op":"computer_dispatch"}));
+    action["intent"] = json!("Apply the requested edit in the verified temporary document");
+    turn.begin_input()?;
     timing::mark("dispatch_requested");
     let receipt = visual
         .call(

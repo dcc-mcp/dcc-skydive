@@ -2,9 +2,9 @@ param([Parameter(Mandatory)][string]$Directory)
 $ErrorActionPreference = 'Stop'
 # Bind all three outputs of one checkout before compiling the client.
 $names = [ordered]@{
-    DCC_BUDDY_CUA_SHA256 = 'dcc-cua.exe'
-    DCC_BUDDY_CUA_UIA_SHA256 = 'dcc-cua-uia.exe'
-    DCC_BUDDY_CUA_SDK_SHA256 = 'dcc_cua_sdk.dll'
+    DCC_SKYDIVE_CUA_SHA256 = 'dcc-cua.exe'
+    DCC_SKYDIVE_CUA_UIA_SHA256 = 'dcc-cua-uia.exe'
+    DCC_SKYDIVE_CUA_SDK_SHA256 = 'dcc_cua_sdk.dll'
 }
 $digests = @{}
 foreach ($pair in $names.GetEnumerator()) {

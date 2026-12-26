@@ -107,12 +107,12 @@ mod tests {
     #[ignore = "requires the bundled X-ASR model and local synthetic Mandarin fixtures"]
     fn synthetic_interruptions() {
         use std::path::PathBuf;
-        let root = PathBuf::from(std::env::var("BUDDY_TEST_VOICE").unwrap());
+        let root = PathBuf::from(std::env::var("DCC_SKYDIVE_TEST_VOICE").unwrap());
         if !root.join("zh-switch.wav").is_file() {
             return;
         }
         let mut rec = crate::recognizer::Recognizer::load(&PathBuf::from(
-            std::env::var("BUDDY_TEST_MODEL").unwrap(),
+            std::env::var("DCC_SKYDIVE_TEST_MODEL").unwrap(),
         ))
         .unwrap();
         for name in ["zh-switch", "zh-change", "zh-halt", "zh-dictate"] {

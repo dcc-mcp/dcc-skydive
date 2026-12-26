@@ -19,7 +19,7 @@ export class ResponseGate {
     if (!cancelGeneration || !this.current) return
     const id = this.current
     this.current = undefined
-    this.cancelId = 'buddy_cancel_' + ++this.sequence
+    this.cancelId = 'skydive_cancel_' + ++this.sequence
     return {type: 'response.cancel', event_id: this.cancelId, response_id: id}
   }
 

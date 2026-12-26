@@ -754,7 +754,7 @@ mod tests {
             "y": 522,
             "input_kind": "raw_input",
             "delivery_mode": "foreground",
-            "intent": "DCC Buddy user-delegated visual action in an exact window"
+            "intent": "DCC SkyDive user-delegated visual action in an exact window"
         });
         let compact = summarize_action(&raw_action);
         assert_eq!(compact, "click(1920,522)");

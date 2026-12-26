@@ -1,4 +1,4 @@
-name: Test and package DCC Buddy
+name: Test and package DCC SkyDive
 on:
   pull_request:
   push:
@@ -31,7 +31,7 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable test --locked
       - name: Verify historical timing records and failure handling
-        run: python -m unittest discover -s scripts -p test_voice_benchmark.py
+        run: python -m unittest discover -s scripts -p "test_voice*.py"
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
 
   cua:
@@ -154,7 +154,7 @@ jobs:
           ./scripts/smoke.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: DCC-Buddy-Windows-x64
+          name: DCC-SkyDive-Windows-x64
           path: |
             dist/*.msi
             dist/*.zip
@@ -191,7 +191,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: DCC-Buddy-Windows-x64
+          name: DCC-SkyDive-Windows-x64
           path: dist
       - name: Publish verified Windows preview
         working-directory: dist
@@ -205,7 +205,7 @@ jobs:
           test -s "$base.zip" && test -s "$base.msi"
           sha256sum -c SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "DCC Buddy Voice $TAG" --notes "Windows x64 preview. Start with the MSI or unpack the entire ZIP. On a new Codex profile, pressing voice starts a live call with direct actions and target-window sharing. Choose local speech first for offline dictation. Existing preferences are preserved. Use disposable documents. Visual steps can be slow and may need review. Windows packages are unsigned. Each Mac preview and its separate checksum are attached only after its native checks pass. Mac builds are ad hoc signed and have not been notarized or interactively verified." "$base.msi" "$base.zip" SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "DCC SkyDive Voice $TAG" --notes "Windows x64 preview. Start with the MSI or unpack the entire ZIP. On a new Codex profile, pressing voice starts a live call with direct actions and target-window sharing. Choose local speech first for offline dictation. Existing preferences are preserved. Use disposable documents. Visual steps can be slow and may need review. Windows packages are unsigned. Each Mac preview and its separate checksum are attached only after its native checks pass. Mac builds are ad hoc signed and have not been notarized or interactively verified." "$base.msi" "$base.zip" SHA256SUMS
 
   preview-apple:
     needs: [preview, apple]
@@ -232,7 +232,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: DCC-Buddy-Linux-x64
+          name: DCC-SkyDive-Linux-x64
           path: dist
       - name: Attach verified Linux preview to the same commit
         working-directory: dist
@@ -258,7 +258,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: DCC-Buddy-*
+          pattern: DCC-SkyDive-*
           merge-multiple: true
           path: dist
       - name: Verify all native packages and publish a stable version
@@ -277,4 +277,4 @@ jobs:
           cat SHA256SUMS-mac-arm64 SHA256SUMS-mac-x64 SHA256SUMS-linux-x64 >> SHA256SUMS
           sha256sum -c SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DCC Buddy Voice $TAG" --notes "Windows x64, Apple Silicon, Intel Mac and Linux x64. See README for setup, sharing permissions and validation limits." "$base-windows-x64.msi" "$base-windows-x64.zip" "$base-macos-arm64.zip" "$base-macos-x64.zip" "$base-linux-x64.tar.gz" SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DCC SkyDive Voice $TAG" --notes "Windows x64, Apple Silicon, Intel Mac and Linux x64. See README for setup, sharing permissions and validation limits." "$base-windows-x64.msi" "$base-windows-x64.zip" "$base-macos-arm64.zip" "$base-macos-x64.zip" "$base-linux-x64.tar.gz" SHA256SUMS

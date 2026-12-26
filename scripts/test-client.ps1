@@ -1,7 +1,7 @@
 param([string]$Root="$PSScriptRoot/../.work")
 $ErrorActionPreference='Stop'
-$env:BUDDY_TEST_MODEL=(Get-ChildItem "$Root/vendor/*x-asr*" -Directory).FullName
-$env:BUDDY_TEST_VOICE=(Resolve-Path "$Root/voice").Path
+$env:DCC_SKYDIVE_TEST_MODEL=(Get-ChildItem "$Root/vendor/*x-asr*" -Directory).FullName
+$env:DCC_SKYDIVE_TEST_VOICE=(Resolve-Path "$Root/voice").Path
 $results = & cargo test --manifest-path hud/Cargo.toml --release --locked --no-run --message-format=json
 if ($LASTEXITCODE) {throw 'HUD test build failed'}
 $executables = @($results | ForEach-Object {

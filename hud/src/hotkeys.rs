@@ -126,7 +126,7 @@ pub(crate) fn settings_dir() -> Result<PathBuf> {
         .join("Library/Application Support");
     #[cfg(target_os = "linux")]
     let base = crate::host::xdg_home("XDG_CONFIG_HOME", ".config")?;
-    Ok(base.join("DccBuddy/Voice/Settings"))
+    Ok(base.join("DccSkyDive/Voice/Settings"))
 }
 fn file() -> Result<PathBuf> {
     Ok(settings_dir()?.join("hotkeys.json"))
@@ -236,7 +236,7 @@ impl Hotkeys {
         self.warning.clear();
         for (id, (_, key)) in &self.active {
             if !proposed.contains_key(id) && native.unregister(*key).is_err() {
-                self.warning = "有旧快捷键未能释放，请重新打开 DCC Buddy".into();
+                self.warning = "有旧快捷键未能释放，请重新打开 DCC SkyDive".into();
             }
         }
         self.desired = bindings;

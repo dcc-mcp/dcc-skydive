@@ -1,4 +1,4 @@
-# Computer Use in DCC Buddy
+# Computer Use in DCC SkyDive
 
 ## How a request runs
 
@@ -12,8 +12,8 @@ Explicitly scoped windows can combine an original audio clip and the initial ima
 
 ## Design references
 
-* [OpenSky's realtime adapter](https://github.com/saadkamal/opensky/blob/74d5ffc89b2e226566711c428eb3aff845706757/app/realtime.js#L1-L15) uses normalized coordinates and a new observation after each operation. The DCC Buddy driver maps the model's 0–999 coordinates to native image pixels using the exact window dimensions.
-* [Freefall's live agent](https://github.com/walidboulanouar/freefall/blob/29eb69b4c4c58cfafed943e89b47bdf88d31c2ad/src/freefall/live/agent.py#L1-L13) separates conversation from its [longer planning loop](https://github.com/walidboulanouar/freefall/blob/29eb69b4c4c58cfafed943e89b47bdf88d31c2ad/src/freefall/brain/loop.py#L2044). DCC Buddy keeps the voice provider independent from the decision model and checks cancellation before each physical dispatch.
+* [OpenSky's realtime adapter](https://github.com/saadkamal/opensky/blob/74d5ffc89b2e226566711c428eb3aff845706757/app/realtime.js#L1-L15) uses normalized coordinates and a new observation after each operation. The DCC SkyDive driver maps the model's 0–999 coordinates to native image pixels using the exact window dimensions.
+* [Freefall's live agent](https://github.com/walidboulanouar/freefall/blob/29eb69b4c4c58cfafed943e89b47bdf88d31c2ad/src/freefall/live/agent.py#L1-L13) separates conversation from its [longer planning loop](https://github.com/walidboulanouar/freefall/blob/29eb69b4c4c58cfafed943e89b47bdf88d31c2ad/src/freefall/brain/loop.py#L2044). DCC SkyDive keeps the voice provider independent from the decision model and checks cancellation before each physical dispatch.
 * [OpenAI's computer use guide](https://developers.openai.com/api/docs/guides/tools-computer-use/) explains the observation and action cycle. [Gemini Helium](https://ai.google.dev/gemini-api/docs/models/gemini-helium) accepts audio and image inputs and returns text. The client uses the audio capability of the installed [Antigravity ACP runtime](https://antigravity.google/docs/ide/extensions/acp/) for the separate utterance mode.
 
 ## Preview evidence and limits

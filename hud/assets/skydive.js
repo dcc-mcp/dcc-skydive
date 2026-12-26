@@ -29,7 +29,7 @@ const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fiel
 let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=false, exchange=''
 let busy=false, pending=false, online=false, localOnly=false, speaking=false
 let draft=null, localHint=false, reviewId=0
-const heliumAgent='dcc-buddy-helium'
+const heliumAgent='dcc-skydive-helium'
 const speechName={local:'本机',codex:'Codex',helium:'原声'}
 let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true}, route='local', installed=false, armed=false, canArm=false
 let computer=false
@@ -41,7 +41,7 @@ function computerChoice(enabled){
  $('shareRow').hidden=route!=='local'||computer
  describeRoute()
 }
-const sound=name=>{if(prefs.sounds)window.playBuddySound(name)}
+const sound=name=>{if(prefs.sounds)window.playSkyDiveSound(name)}
 function chooseRoute(next,selected=false){
  const previous=route
  route=next
@@ -85,7 +85,7 @@ let target='', limit=null, choice={}, catalog, requested='', hotkeys={}, message
 let responsePending=false, noticeTimer, approvalTimer, outputTimer, transcript, following=true
 let previousShape='', scheduled=false
 const logs=[], notices=[]
-const pages={chat:'DCC Buddy',settings:'设置',modelsPanel:'运行器和模型',keysPanel:'快捷键'}
+const pages={chat:'DCC SkyDive',settings:'设置',modelsPanel:'运行器和模型',keysPanel:'快捷键'}
 const labels={chat:'打开对话',new_chat:'新建对话',voice:'语音启停',push_to_talk:'按住说话',microphone:'麦克风静音',speaker:'扬声器',messages:'消息',hangup:'挂断',stop:'立即停止',interrupt:'打断回复',approve:'确认操作',cancel:'取消操作',settings:'设置'}
 const submit=text=>dispatch('submit',{text})
 function label(id,name){$(id).ariaLabel=$(id).title=name}
@@ -365,7 +365,11 @@ function renderCatalog(e){
      value:item.id,label:(item.name||item.id)+(item.status==='unavailable'?' · 不可用':item.status==='checking'?' · 检测中':''),
      disabled:item.status==='unavailable'
  })),requested)
- options($('effort'),e.efforts||[],e.choice.effort,hel?'':'默认推理力度')
+ const effortLabels={none:'不思考 · 最快',minimal:'极低推理',low:'低推理 · 推荐',medium:'平衡',high:'深度推理',xhigh:'更深推理',max:'最大推理',ultra:'极限推理'}
+ options($('effort'),(e.efforts||[]).map(item=>{
+   const value=typeof item==='string'?item:item.value
+   return typeof item==='string'?{value,label:effortLabels[value]||value}:{...item,label:effortLabels[value]||item.label||value}
+ }),e.choice.effort,hel?'':'默认推理力度')
  $('tier').hidden=hel||!e.tiers?.length
  $('models').hidden=hel
  options($('tier'),e.tiers||[],e.choice.tier,'默认速度')
@@ -441,7 +445,7 @@ function key(action){
 }
 window.receive=e=>{
  if(e.op==='rtc_caption'){showLiveCaption(e.text);return}
- if(e.op.startsWith('rtc_')){window.buddyPeer(e);return}
+ if(e.op.startsWith('rtc_')){window.skyDivePeer(e);return}
  const msg=e.message||''
  if(e.op==='level'){audioLevel(e);return}
  const heardLive=e.op==='live'&&e.event==='live.transcript.done'

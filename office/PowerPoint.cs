@@ -9,7 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 
-public static class DccBuddyPowerPoint
+public static class DccSkyDivePowerPoint
 {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     [DllImport("user32.dll")]
