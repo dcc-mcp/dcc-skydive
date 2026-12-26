@@ -465,6 +465,10 @@ fn single(raw: &str) -> Option<Intent> {
         return Some(Locate(s));
     }
     if let Some(s) = tail(cmd, &["切换", "勾选切换", "toggle "]) {
+        let is_switch_to = cmd.starts_with("切换") && s.starts_with(['到', '至']); // i18n-allow
+        if is_switch_to {
+            return None;
+        }
         return Some(Act(Action::Toggle(s)));
     }
     if let Some(s) = tail(cmd, &["勾选", "选中复选框", "check "]) {
@@ -615,6 +619,13 @@ mod tests {
         assert_eq!(parse("please click Save?!"), None);
         assert_eq!(parse("帮我点击保存吗"), None);
         assert_eq!(parse("scroll down 50"), None);
+        assert_eq!(parse("切换到三维建模软件"), None);
+        assert_eq!(parse("切换至浏览器"), None);
+        assert_eq!(parse("切换到 Maya"), None);
+        assert_eq!(
+            parse("切换 Grid"),
+            Some(Intent::Act(Action::Toggle("Grid".into())))
+        );
     }
     #[test]
     fn refuse_invalid_and_mixed_actions() {

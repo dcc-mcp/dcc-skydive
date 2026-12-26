@@ -47,7 +47,7 @@ For subsequent live voice turns (voice_live_call), return ONLY one JSON object �
 6. For visual tasks, including creating and transferring objects: {"app":"spoken source application, or empty","launch":false,"goal":"entire original transcript","ask":""}. Set launch true only for explicit requests to start that app. Never discard later steps.
 Keep app empty unless explicitly named. For any later COMPUTER_USE screen turn follow the schema with the image. This protocol does not apply to ordinary text conversations."#;
 
-pub(crate) const KNOWN_APP_ALIASES: &[(&str, &str)] = &[
+const KNOWN_APP_ALIASES: &[(&str, &str)] = &[
     ("blender", "blender"),
     ("布兰德", "blender"), // i18n-allow
     ("布伦德", "blender"), // i18n-allow

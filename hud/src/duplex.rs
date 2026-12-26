@@ -184,6 +184,22 @@ pub fn is_pure_breath_filler(text: &str) -> bool {
 
 pub(crate) mod jev;
 
+fn local_shortcut(raw_utterance: &str) -> Option<TurnDecision> {
+    if is_pure_breath_filler(raw_utterance) {
+        return Some(TurnDecision {
+            kind: DuplexKind::Ignore,
+            ..Default::default()
+        });
+    }
+    if crate::intent::parse(raw_utterance) == Some(crate::intent::Intent::Stop) {
+        return Some(TurnDecision {
+            kind: DuplexKind::Stop,
+            ..Default::default()
+        });
+    }
+    None
+}
+
 pub async fn classify_turn(
     agent: &Conversation,
     raw_utterance: &str,
@@ -193,19 +209,10 @@ pub async fn classify_turn(
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<TurnDecision> {
-    if is_pure_breath_filler(raw_utterance) {
-        return Ok(TurnDecision {
-            kind: DuplexKind::Ignore,
-            ..Default::default()
-        });
+    if let Some(decision) = local_shortcut(raw_utterance) {
+        return Ok(decision);
     }
     if let Some(config) = clarification.filter(|_| active_task.is_none()) {
-        if crate::intent::parse(raw_utterance) == Some(crate::intent::Intent::Stop) {
-            return Ok(TurnDecision {
-                kind: DuplexKind::Stop,
-                ..Default::default()
-            });
-        }
         tokio::select! {
             biased;
             _ = mode.changed() => anyhow::bail!("{}", tr!("planner.error.stopped_before_router")),
@@ -380,5 +387,13 @@ The user said "呃帮我打开本创建十个随机的小球". In open_windows w
         .unwrap();
         assert!(coach.observe_only);
         assert_eq!(coach.kind, DuplexKind::Execute);
+    }
+
+    #[test]
+    fn local_shortcut_handles_filler_and_stop_without_clarification() {
+        assert_eq!(local_shortcut("呃。").unwrap().kind, DuplexKind::Ignore);
+        assert_eq!(local_shortcut("停止").unwrap().kind, DuplexKind::Stop);
+        assert_eq!(local_shortcut("stop").unwrap().kind, DuplexKind::Stop);
+        assert!(local_shortcut("切到三维建模软件").is_none());
     }
 }
