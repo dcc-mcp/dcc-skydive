@@ -390,6 +390,24 @@ impl App {
             self.warn(&tr!("app.schedule.offline"));
             return;
         }
+        if cls.has_mixed_reminder() {
+            let reminder = duplex::TurnDecision {
+                kind: duplex::DuplexKind::Schedule,
+                schedule: cls.schedule,
+                ..Default::default()
+            };
+            self.handle_schedule_intent(reminder, raw);
+            if cls.tasks.is_empty() {
+                let app = (!cls.app.is_empty()).then_some(cls.app);
+                self.enqueue_routed_task(cls.goal, app, cls.launch, cls.observe_only);
+            } else {
+                for goal in cls.tasks {
+                    self.enqueue_routed_task(goal, None, false, cls.observe_only);
+                }
+            }
+            self.drain_task_queue();
+            return;
+        }
         let intent = cls.schedule.unwrap_or_default();
         match intent.op.as_str() {
             "list" => {
@@ -489,7 +507,9 @@ impl App {
                     kind: Some(kind.clone()),
                     prompt: prompt.clone(),
                     target_app,
-                    requires_confirm: intent.requires_confirm.or(Some(kind == "execute")),
+                    requires_confirm: Some(
+                        kind == "execute" || intent.requires_confirm.unwrap_or(false),
+                    ),
                     delay_seconds: intent.delay_seconds,
                     run_at: None,
                     cron: intent.cron.filter(|s| !s.trim().is_empty()),
@@ -1877,6 +1897,7 @@ impl App {
                 self.exit_exec_island();
             }
             Command::ScheduleCancel { id } => {
+                self.pending_fired_schedules.remove(&id);
                 if self.consent.locked() {
                     self.warn(&tr!("app.schedule.offline"));
                 } else {
@@ -1935,7 +1956,11 @@ impl App {
             }
             Command::ScheduleConfirm { id, approve } => {
                 let item = self.pending_fired_schedules.remove(&id);
-                if approve && let Some(item) = item {
+                if approve
+                    && !self.consent.locked()
+                    && !self.consent.waiting()
+                    && let Some(item) = item
+                {
                     let app = item.target_app.filter(|s| !s.trim().is_empty());
                     self.enqueue_routed_task(item.prompt, app, true, false);
                     self.drain_task_queue();
@@ -2236,35 +2261,9 @@ impl App {
                         self.schedules.push(item.clone());
                     }
                     self.show(json!({"op":"schedules","items":self.schedules}));
-                    if item.kind == "execute" {
-                        if item.requires_confirm {
-                            let msg = tr!("app.schedule.fired_confirm", title = item.title);
-                            self.pending_fired_schedules
-                                .insert(item.id.clone(), item.clone());
-                            self.enter_exec_island();
-                            self.show(json!({
-                                "op": "schedule_fired",
-                                "item": item,
-                                "needs_confirm": true,
-                                "message": msg,
-                            }));
-                        } else {
-                            let msg = tr!("app.schedule.fired_running", title = item.title);
-                            self.show(json!({"op":"assistant","message":msg}));
-                            let app = item.target_app.filter(|s| !s.trim().is_empty());
-                            self.enqueue_routed_task(item.prompt, app, true, false);
-                            self.drain_task_queue();
-                        }
-                    } else {
-                        let msg = tr!("app.schedule.fired_remind", text = item.prompt);
-                        self.enter_exec_island();
-                        self.show(json!({
-                            "op": "schedule_fired",
-                            "item": item,
-                            "needs_confirm": false,
-                            "message": msg,
-                        }));
-                    }
+                    let alert = schedule_alert(item, &mut self.pending_fired_schedules);
+                    self.enter_exec_island();
+                    self.show(alert);
                 }
                 return Ok(());
             }
@@ -2741,6 +2740,10 @@ impl App {
                 else {
                     return Ok(());
                 };
+                if cls.has_mixed_reminder() {
+                    self.handle_schedule_intent(cls, &raw);
+                    return Ok(());
+                }
                 match cls.kind {
                     duplex::DuplexKind::Ignore => {
                         self.show(json!({
@@ -2961,6 +2964,27 @@ impl App {
         self.show(value);
         Ok(())
     }
+}
+
+fn schedule_alert(
+    item: dcc_skydive::cuemesh::ScheduleItem,
+    pending: &mut std::collections::HashMap<String, dcc_skydive::cuemesh::ScheduleItem>,
+) -> Value {
+    // A legacy false flag carries no user grant. Only ScheduleConfirm can queue work.
+    let needs_confirm = item.kind == "execute";
+    let message = if needs_confirm {
+        let message = tr!("app.schedule.fired_confirm", title = item.title);
+        pending.insert(item.id.clone(), item.clone());
+        message
+    } else {
+        tr!("app.schedule.fired_remind", text = item.prompt)
+    };
+    json!({
+        "op": "schedule_fired",
+        "item": item,
+        "needs_confirm": needs_confirm,
+        "message": message,
+    })
 }
 
 fn parse_schedule_sse_event(event_name: &str, raw: &str) -> Option<Value> {
@@ -3585,6 +3609,42 @@ mod tests {
             }
             _ => panic!("expected Goal::Routed for observe_only switch_task"),
         }
+    }
+
+    #[test]
+    fn fired_events_separate_reminders_from_pending_execution() {
+        for (kind, flag, expected) in [
+            ("remind", Some(false), false),
+            ("execute", Some(false), true),
+            ("execute", Some(true), true),
+            ("execute", None, true),
+        ] {
+            let mut item =
+                json!({"id":"s1","title":"Fixture","kind":kind,"prompt":"Synthetic reminder"});
+            if let Some(flag) = flag {
+                item["requires_confirm"] = json!(flag);
+            }
+            let payload = json!({"schedule":item}).to_string();
+            let event = parse_schedule_sse_event("schedule.fired", &payload).unwrap();
+            let mut pending = std::collections::HashMap::new();
+            let alert = schedule_alert(
+                serde_json::from_value(event["schedule"].clone()).unwrap(),
+                &mut pending,
+            );
+            assert_eq!(alert["op"], "schedule_fired");
+            assert_eq!(alert["needs_confirm"], expected);
+            assert_eq!(pending.contains_key("s1"), expected);
+            if !expected {
+                assert!(
+                    alert["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Synthetic reminder")
+                );
+            }
+        }
+        let cancelled = parse_schedule_sse_event("schedule.cancelled", r#"{"id":"s1"}"#).unwrap();
+        assert_eq!(cancelled, json!({"op":"schedule_cancelled","id":"s1"}));
     }
 
     #[test]
