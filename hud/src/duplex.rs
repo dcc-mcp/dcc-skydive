@@ -182,11 +182,14 @@ pub fn is_pure_breath_filler(text: &str) -> bool {
     )
 }
 
+pub(crate) mod jev;
+
 pub async fn classify_turn(
     agent: &Conversation,
     raw_utterance: &str,
     windows: &[Target],
     active_task: Option<ActiveTaskBrief>,
+    clarification: Option<jev::Config>,
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<TurnDecision> {
@@ -195,6 +198,21 @@ pub async fn classify_turn(
             kind: DuplexKind::Ignore,
             ..Default::default()
         });
+    }
+    if let Some(config) = clarification.filter(|_| active_task.is_none()) {
+        if crate::intent::parse(raw_utterance) == Some(crate::intent::Intent::Stop) {
+            return Ok(TurnDecision {
+                kind: DuplexKind::Stop,
+                ..Default::default()
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = mode.changed() => anyhow::bail!("{}", tr!("planner.error.stopped_before_router")),
+            reply = config.clarify(raw_utterance, windows) => {
+                if let Some(decision) = reply { return Ok(decision); }
+            }
+        }
     }
     let payload = json!({
         "transcript": raw_utterance,
