@@ -86,6 +86,25 @@ The main actionable parity rule is therefore a four-stage state machine.
 
 This order preserves the original readiness separation while allowing local preparation to overlap with speech and remote planning. It also gives the performance harness a place to measure each millisecond budget without attributing provider or network time to the local executor.
 
+### Independent Ghidra MCP revalidation
+
+The original Codex MCP process had captured an old environment and reported Ghidra as unconfigured. An independent REA 6.7.0 process was started with `GHIDRA_INSTALL_DIR=C:\tools\ghidra_12.1.4_PUBLIC`, Java 21 and the following large-binary profile overrides.
+
+```text
+REA_GHIDRA_STARTUP_TIMEOUT_MS=900000
+REA_GHIDRA_DISABLED_ANALYZERS=Decompiler Switch Analysis,Stack,Function ID
+```
+
+REA doctor reported Ghidra 12.1.4, headless analysis, native decompiler and Java 21 as healthy. The new function evidence was obtained from the same `Skydive.exe` SHA-256 as this document's original investigation.
+
+| Function | New evidence | Result |
+| --- | --- | --- |
+| `0x140848600` | `ev_415b89bcb8c3fd4b0614515b223b1def2ce63a4704a7e3927c16b65ef581a826` | `skydive_rtc_opening_v1` is read, peer readiness is checked, and a compact readiness state is packed under the state lock. |
+| `0x140840280` | `ev_d5dcf91c2a4c3a025337ee1b36fb870e92e6096f6112421c91f4c8d92cbfb652` | Positive dimensions are validated before allocating the operation and entering Swift's task cancellation handler with `0x1408440f0`. |
+| `0x140848b90` | `ev_56fc6bc6c287a09605660c682a315c77cfddb7c551554cf1ec40a2f5c992bb59` | Video admission calls `skydive_rtc_admit_video` only after `skydive_rtc_ready()` returns `1`, otherwise it enters cleanup. |
+
+These are static shipped-artifact observations. They do not prove a server queue policy or a runtime frame rate. They do establish the readiness separation and cancellation shape that the local executor now follows.
+
 ## Design implications for DCC SkyDive
 
 These are recommendations for the [session design](architecture.md). Runtime behavior in Skydive remains unverified.
