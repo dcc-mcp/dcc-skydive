@@ -1176,6 +1176,12 @@ fn classify_select_route(
     raw: String,
     fallback_reply: Option<String>,
 ) -> ClassifiedRoute {
+    if classified.has_mixed_reminder() {
+        return ClassifiedRoute::Immediate(SelectRoute::Schedule {
+            decision: Box::new(classified),
+            raw,
+        });
+    }
     match classified.kind {
         crate::duplex::DuplexKind::Ignore => ClassifiedRoute::Immediate(SelectRoute::Ignored),
         crate::duplex::DuplexKind::Hangup => ClassifiedRoute::Immediate(SelectRoute::Hangup),

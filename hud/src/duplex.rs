@@ -103,6 +103,22 @@ pub struct TurnDecision {
     pub schedule: Option<ScheduleIntent>,
 }
 
+impl TurnDecision {
+    pub fn has_mixed_reminder(&self) -> bool {
+        matches!(self.kind, DuplexKind::Execute | DuplexKind::Enqueue)
+            && (!self.goal.trim().is_empty() || !self.tasks.is_empty())
+            && self.schedule.as_ref().is_some_and(|s| {
+                s.op == "create"
+                    && s.kind == "remind"
+                    && matches!(s.delay_seconds, Some(1..=31_536_000))
+                    && s.cron.is_none()
+                    && s.target_app.is_empty()
+                    && !s.requires_confirm.unwrap_or(false)
+                    && !s.prompt.trim().is_empty()
+            })
+    }
+}
+
 fn default_undo_steps() -> usize {
     1
 }
@@ -113,6 +129,7 @@ const DUPLEX_PROMPT: &str = concat!(
     "Rules:\n",
     "1. ASR Homophone & App Correction: Speech transcripts often contain homophones or clipped English names (e.g. \"打开本\"/\"打开 BLEND\" -> \"Blender\", \"玛雅\" -> \"Maya\", \"胡迪尼\" -> \"Houdini\", \"沙箱\" -> \"Windows Sandbox\"). Cross-reference `open_windows` to infer the intended app and write the clean, corrected full instruction in `goal` while preserving ALL user numbers, literal text, and sub-steps.\n", // i18n-allow
     "2. Implicit Browser / App Selection: If the user asks to visit a website, search GitHub/web, or check online info (e.g. \"帮我访问 GitHub 看今天热点项目\") and a browser (`Google Chrome` / `Microsoft Edge`) appears in `open_windows` (or needs opening), set `app` to that browser (\"chrome\" or \"msedge\") and `launch: true` only if no browser is open—NEVER leave a web task bound to an unrelated 3D DCC window like Blender!\n", // i18n-allow
+    "When an immediate task also includes an independent countdown reminder, use execute (idle) or enqueue (busy), keep only immediate work in goal/tasks, and also set schedule with op=create, kind=remind, delay_seconds and the separate reminder prompt. Never turn a delayed action into immediate work.\n",
     "3. Compound Multi-App Decomposition: If a single utterance contains multiple independent tasks across DIFFERENT applications (e.g. \"打开 Blender 创建 10 个随机小球，再打开 UE，再用 Chrome 搜索 dccm 视频\"), return \"kind\":\"enqueue\" (when `active_task` is non-null) or \"kind\":\"execute\" (when idle) and split them into `tasks`, one self-contained per-app task per element (e.g. [\"打开 Blender 并创建 10 个随机小球\", \"打开 Unreal Engine\", \"用 Chrome 搜索 dccm 视频\"]). When idle, also put the first task in `app`/`launch`/`goal`.\n", // i18n-allow
     "4. Side-Talk & Incomplete Fragment Filtering (`\"kind\":\"ignore\"`): If the transcript is an incomplete trailing conjunction/hesitation with no actionable intent (e.g. \"所以我\", \"然后呢\", \"呃那个\", \"主要区别\") OR ambient side-talk/backchannel clearly spoken to another person or acknowledging something (\"好我知道了我知道了\", \"嗯对我们后面再统一规划\"), return `\"kind\":\"ignore\"`.\n", // i18n-allow
     "5. Mid-Execution Full-Duplex Routing (when `active_task` is non-null):\n",
@@ -342,6 +359,19 @@ The user said "呃帮我打开本创建十个随机的小球". In open_windows w
         assert!(is_pure_breath_filler("嗯"));
         assert!(!is_pure_breath_filler("所以我"));
         assert!(!is_pure_breath_filler("打开本"));
+    }
+
+    #[test]
+    fn immediate_work_only_accepts_an_independent_countdown() {
+        let mut turn = parse_router_json(
+            r#"{"kind":"execute","goal":"open editor","schedule":{"op":"create","kind":"remind","delay_seconds":300,"prompt":"fixture"}}"#,
+        )
+        .unwrap();
+        assert!(turn.has_mixed_reminder());
+        turn.kind = DuplexKind::Enqueue;
+        assert!(turn.has_mixed_reminder());
+        turn.schedule.as_mut().unwrap().kind = "execute".into();
+        assert!(!turn.has_mixed_reminder());
     }
 
     #[test]

@@ -283,3 +283,24 @@ test('splitIntoClauses and LocalVoiceSpeaker stream multi-clause replies sequent
   activeUtterance?.onend?.()
   assert.deepEqual(spoken, ['第一句先播报结果。', '第二句补充细节！'])
 })
+
+test('a muted reminder stays silent and is not replayed when unmuted', () => {
+  const calls = []
+  const speaker = new LocalVoiceSpeaker({
+    synth: { getVoices: () => [], speak: (u) => calls.push(u), cancel: () => {} },
+    createUtterance: (text) => ({ text }),
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  })
+  const options = { priority: 'high' }
+  speaker.setMuted(true)
+  assert.equal(speaker.speak('Reminder one', options), false)
+  speaker.setMuted(false)
+  assert.equal(calls.length, 0)
+  assert.equal(speaker.speak('Reminder two', options), true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].text, 'Reminder two')
+  calls[0].onstart()
+  calls[0].onend()
+  assert.equal(calls.length, 1)
+})
