@@ -32,6 +32,12 @@ The planner handshake listens to a dedicated cancellation channel. Muting the mi
 
 Model selection follows provider data. DCC SkyDive marks a known product recommendation in the model picker and sets low reasoning for a new standalone Codex profile. It does not infer visual capability from an arbitrary model name. A provider-supplied no-thinking effort is labeled as the fastest option only when that effort is actually listed for the selected runtime. Model choice remains separate from the local speech decoder and from the DCC-CUA permission contract.
 
+## Agent UI ownership
+
+The WebView keeps `window.receive` as the transport boundary and keeps persistence, cancellation, target identity and execution authority in Rust. The stream presentation is delegated to the pinned `@auroraview/agent-ui` 0.7.0 `AgentStreamingCard` through `hud/web/agentUiStream.tsx`. `agentUiStreamState.ts` is a pure reducer that translates the existing HUD events into the shared Agent UI state contract.
+
+This split avoids a second conversation transport and avoids giving a visual component control over DCC-CUA. Future Agent UI surfaces can consume the same reducer and model/effort option contracts. The SkyDive-specific code should remain a thin adapter for DCC target binding, voice controls and permission status.
+
 In [Computer Use mode](computer-use.md), a visual turn owns one window. DCC-CUA reads the actual pixels. The agent proposes a bounded input and checks the next frame. A named edit may use a separate, more restricted DCC-CUA task on that same window to verify the field identity, prior value and resulting value. The agent never supplies native control tokens. The older local command and document routes remain available when this mode is off.
 
 DCC-CUA discovers candidate windows from a named application, foreground metadata and registered GUI instances. Ambiguity requires clarification. A launch with `--target PID WINDOW_ID` passes both constraints to discovery and verifies the pair again at binding. Other windows cannot receive the request. Opening or switching apps is disabled while restricted. A user can also pin the current target in settings.

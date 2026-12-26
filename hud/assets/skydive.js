@@ -16,7 +16,22 @@ const icons={
  send:'<path d="M12 19V5M5 12l7-7 7 7"/>',refresh:'<path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/>',
  call:'<path d="M6 3h3l2 6-3 2q1 3 5 5l2-3 6 2v3q0 3-3 3A17 17 0 0 1 3 6q0-3 3-3Z"/>',
  hangup:'<path d="M3 16Q1 14 3 12q9-8 18 0 2 2 0 4l-4 1-1-4q-4-2-8 0l-1 4z"/>',
- break:'<path d="M5 10v4M10 5v14M15 8v8M20 10v4"/>'
+ break:'<path d="M5 10v4M10 5v14M15 8v8M20 10v4"/>',
+ keyboard:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M6 9h.01M9 9h.01M12 9h.01M15 9h.01M18 9h.01M6 13h.01M9 13h6M18 13h.01"/>',
+ bolt:'<path d="m13 2-8 11h6l-1 9 8-11h-6z"/>',
+ target:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/>',
+ list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+ spark:'<path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7zM19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7z"/>',
+ computer:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 21h8M12 16v5"/>',
+ server:'<rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01M7 17h.01M11 7h7M11 17h7"/>',
+ brain:'<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 5 2V5a3 3 0 0 0-2-1ZM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-5 2V5a3 3 0 0 1 2-1Z"/>',
+ speed:'<path d="M4 17a8 8 0 1 1 16 0M12 13l4-4M5 20h14"/>',
+ code:'<path d="m8 9-4 3 4 3m8-6 4 3-4 3m-3-9-2 12"/>',
+ magic:'<path d="m15 4 1 3 3 1-3 1-1 3-1-3-3-1 3-1zM6 14l.8 2.2L9 17l-2.2.8L6 20l-.8-2.2L3 17l2.2-.8zM18 15l.5 1.5L20 17l-1.5.5L18 19l-.5-1.5L16 17l1.5-.5z"/>',
+ help:'<circle cx="12" cy="12" r="9"/><path d="M9.7 9a2.4 2.4 0 1 1 4.2 1.6c-.9.9-1.9 1.1-1.9 2.4M12 17h.01"/>',
+ exit:'<path d="M10 17l5-5-5-5M15 12H3M21 19V5a2 2 0 0 0-2-2h-4"/>',
+ check:'<path d="m5 12 4 4L19 6"/>',
+ play:'<path d="m8 5 11 7-11 7z"/>'
 }
 function icon(button,name){
  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
@@ -33,10 +48,11 @@ const heliumAgent='dcc-skydive-helium'
 const speechName={local:'本机',codex:'Codex',helium:'原声'}
 let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true}, route='local', installed=false, armed=false, canArm=false
 let computer=false
+const buttonLabel=(id,text)=>{const node=$(id);const label=node?.querySelector('.button-label');if(label)label.textContent=text;else if(node)node.textContent=text}
 function computerChoice(enabled){
  computer=enabled
  $('computer').setAttribute('aria-pressed',String(computer))
- $('computer').textContent=computer?'电脑操作 · 开':'电脑操作'
+ buttonLabel('computer',computer?'电脑操作 · 开':'电脑操作')
  $('computerHint').textContent=computer?'语音开启时本机预读已限定窗口。收到指令后按需发送画面，自动操作键鼠。':'允许将指令和目标窗口画面发给所选模型，自动操作键鼠。'
  $('shareRow').hidden=route!=='local'||computer
  describeRoute()
@@ -72,7 +88,7 @@ function applySettings(patch){
 }
 function showArmed(){
  $('arm').hidden=!canArm||!prefs.direct
- $('arm').textContent=armed?'下一条已授权':busy&&prefs.computer?'授权补充录音':'授权下一条'
+ buttonLabel('arm',armed?'下一条已授权':busy&&prefs.computer?'授权补充录音':'授权下一条')
  $('arm').setAttribute('aria-pressed',String(armed))
  $('arm').disabled=(busy&&!prefs.computer)||pending||!!kind
 }
@@ -398,14 +414,15 @@ function live(e){
  switch(e.event){
    case 'live.transcript.done':log(v.text,'mine',false);responsePending=true;break
    case 'live.reply.delta':
-     if(!messagePart)messagePart=log(' ','',false)
-     messagePart.textContent+=v.delta||'';break
+     break
    case 'live.reply.done':
      messagePart?.remove();messagePart=null;responsePending=false
-     if(v.cancelled)break
-     log((v.failed?'回复失败 · ':'模型回复 · ')+(v.text||'未收到正文'),v.failed?'warn':'');break
-   case 'live.transcript.rejected':responsePending=false;notice('转写未获接收，请检查会话','warn');break
-   case 'live.interrupted':messagePart=null;responsePending=false;break
+     if(v.cancelled){window.resetAgentStream?.();break}
+     log((v.failed?'回复失败 · ':'模型回复 · ')+(v.text||'未收到正文'),v.failed?'warn':'')
+     setTimeout(()=>{if(!responsePending)window.resetAgentStream?.()},1200)
+     break
+   case 'live.transcript.rejected':responsePending=false;window.resetAgentStream?.();notice('转写未获接收，请检查会话','warn');break
+   case 'live.interrupted':messagePart=null;responsePending=false;window.resetAgentStream?.();break
    default:if(e.event.includes('approval')){log('请在 CueMesh 原会话核对待批准操作','warn');notice('请在原会话核对待批准操作','warn',0)}
  }
 }
@@ -444,6 +461,7 @@ function key(action){
  }
 }
 window.receive=e=>{
+ if(e.op==='live'||['starting','partial','user','result','status','rtc_caption'].includes(e.op))window.dispatchAgentStream?.(e)
  if(e.op==='rtc_caption'){showLiveCaption(e.text);return}
  if(e.op.startsWith('rtc_')){window.skyDivePeer(e);return}
  const msg=e.message||''
@@ -456,7 +474,7 @@ window.receive=e=>{
  }
  switch(e.op){
    case 'ready':
-     if(navigator.platform.startsWith('Mac'))$('preset').textContent='填入 F13–F20 组合'
+     if(navigator.platform.startsWith('Mac'))buttonLabel('preset','填入 F13–F20 组合')
      online=e.online;ready=e.inputs.length>0;localDecoder=e.available;exchange=e.exchange||''
      choice=e.choice;localOnly=e.localOnly;limit=e.only;hotkeys=e.hotkeys
      prefs=e.prefs;installed=e.heliumInstalled;canArm=e.canArm
@@ -465,19 +483,19 @@ window.receive=e=>{
      $('testFiles').hidden=!e.files.length
      e.files.forEach((name,index)=>{
        const btn=document.createElement('button')
-       btn.textContent='录音 · '+name.replace(/\.wav$/i,'')
+       btn.className='icon-label';btn.dataset.icon='play';btn.title='回放 '+name.replace(/\.wav$/i,'');btn.innerHTML='<span class="button-label">录音 · '+name.replace(/\.wav$/i,'')+'</span>';icon(btn,'play')
        btn.onclick=()=>dispatch('file',{index})
        $('recordings').append(btn)
      })
      if(e.files.length===1){
        const btn=document.createElement('button')
-       btn.textContent='试听本地样本'
+       btn.className='icon-label';btn.dataset.icon='play';btn.title='试听本地样本';btn.innerHTML='<span class="button-label">试听本地样本</span>';icon(btn,'play')
        btn.onclick=()=>{panel();dispatch('playback',{index:0})}
        $('recordings').append(btn)
      }
      if(e.files.length===1&&!localOnly){
        const btn=document.createElement('button')
-       btn.textContent='用样本测试 Codex 通话'
+       btn.className='icon-label';btn.dataset.icon='call';btn.title='用样本测试 Codex 通话';btn.innerHTML='<span class="button-label">测试 Codex 通话</span>';icon(btn,'call')
        btn.onclick=()=>dispatch('test_call',{index:0})
        $('recordings').append(btn)
      }

@@ -63,6 +63,29 @@ This pass reused the executable hash and Ghidra profile above. It followed paths
 
 The checks support separating readiness, preparation and work submission. They cannot establish a frame rate, queue policy, model response time or speech-to-action latency. No runtime comparison with Skydive was performed. DCC SkyDive uses these observations as design guidance for a local, revocable window preparation step. It keeps the live planner receipt and fresh control checks before dispatch.
 
+## Further parity pass from the existing REA evidence
+
+The next pass follows the original decision and operation paths beyond the RTC import list. It uses the same `Skydive.exe` digest from the earlier investigation. The original executable does not expose a client-side branch that selects a special model implementation in these paths. That supports using the official model and service contract directly. Provider-side model behavior remains outside static executable evidence.
+
+| Original path | Observed behavior | DCC SkyDive mapping |
+| --- | --- | --- |
+| `0x1401751f0` → `0x14016b8a0` | An async entry stores the full call context, allocates Swift tasks, and switches into the decision state machine. | Keep the call identity, target, cancellation receiver and decision context in one turn. Do not rebuild them per streamed delta. |
+| `0x14016b8a0` | It checks the weak owner and readiness callbacks, takes a short exclusive state lock, snapshots the state, then schedules the next async operation. | Use a single fresh state snapshot before a physical dispatch, while allowing speech and planner events to arrive on separate tasks. |
+| `0x140840280` | It validates two positive dimensions, creates an operation object and wraps the work in Swift's task cancellation handler with callback `0x1408440f0`. | Every visual operation needs an explicit cancellation scope, a bounded operation object and a callback that cannot outlive the turn. |
+| `0x140848600` | `skydive_rtc_opening_v1` produces an opening/readiness state. The routine packs peer, audio and opening flags into local state under a lock. | Keep peer, audio, video and computer-operation readiness as separate timing stages. Do not treat a connected peer as proof that a visual frame is ready. |
+| `0x140848b90` | Video admission checks `skydive_rtc_ready()` and calls `skydive_rtc_admit_video()` only after the peer is ready. Failure enters a cleanup path. | Admit target-window frames only after the exact target and planner gates pass. Audio can be measured independently from visual admission. |
+
+The new local marker `computer_model_reply` is emitted immediately after the visual planner returns. This separates model response time from local parse, fresh observation, DCC-CUA admission, dispatch and independent readback. It is intentionally absent from the trust boundary. A model reply remains a proposal until the local verifier accepts it.
+
+The main actionable parity rule is therefore a four-stage state machine.
+
+1. Connect and identify the voice session.
+2. Prepare the decision role and exact target independently.
+3. Admit a fresh visual frame only when peer, target and operation gates are ready.
+4. Submit one bounded action, then read back independently.
+
+This order preserves the original readiness separation while allowing local preparation to overlap with speech and remote planning. It also gives the performance harness a place to measure each millisecond budget without attributing provider or network time to the local executor.
+
 ## Design implications for DCC SkyDive
 
 These are recommendations for the [session design](architecture.md). Runtime behavior in Skydive remains unverified.

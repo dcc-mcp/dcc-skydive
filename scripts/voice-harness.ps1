@@ -68,7 +68,7 @@ if ($Mode -in @('offline', 'all')) {
         vx cargo clippy --locked --release --manifest-path hud/Cargo.toml --all-targets -- -D warnings
     }
     Invoke-HarnessStep 'web_tests' {
-        vx node@24.22.3 --test hud/web/sounds.test.mjs hud/web/responseGate.test.mjs hud/web/voicePeer.test.mjs
+        vx node@24.22.3 --test hud/web/agentUiStream.test.mjs hud/web/sounds.test.mjs hud/web/responseGate.test.mjs hud/web/voicePeer.test.mjs
     }
     Invoke-HarnessStep 'python_tests' {
         vx python@3.11.18 -m unittest discover -s scripts -p 'test_voice*.py'

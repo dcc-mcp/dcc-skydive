@@ -20,6 +20,7 @@
       <div id="timeline" role="log" aria-label="会话记录">
         <div id="intro"><strong>想让我做什么？</strong><span>可以说“把 PPT 这页标题改成微软雅黑”，也可以直接输入任务。</span></div>
       </div>
+      <div id="agent-stream" hidden aria-live="polite"></div>
       <div id="testFiles" hidden>
         <div class="row"><small class="grow">合成验收 · 麦克风已禁用</small><button id="arm" hidden>授权下一条</button></div>
         <div id="recordings"></div>
@@ -34,60 +35,64 @@
       </div>
     </div>
     <div id="settings" class="scroll" hidden>
-      <label for="device">麦克风</label><select id="device"></select>
-      <div class="row" id="remoteTools"><button id="call" class="grow" data-icon="call">Codex 实时通话</button><button id="interrupt" data-icon="break">打断回复</button></div>
-      <small id="audioHint">普通语音在本机转写。实时通话会把音频发送给 CueMesh 连接的服务。</small>
-      <div class="row"><button id="configure" class="grow">语音与执行</button><button id="keysButton">快捷键</button></div>
-      <div class="row"><button id="direct" class="grow" aria-pressed="true">直接执行</button><button id="sounds" aria-pressed="true">按钮音效</button></div>
-      <small id="applyHint">可回读的表单和文档操作直接执行。点击、键鼠与敏感操作仍需确认。</small>
-      <div class="row"><button id="limit" class="grow">只操作当前目标</button><button id="list">显示控件</button></div>
-      <small id="scope">自动定位应用，修改前会核对目标。</small>
-      <small id="session"></small>
+      <div class="settings-group">
+        <div class="settings-group-head"><span class="group-icon" data-icon="mic" aria-hidden="true"></span><strong>语音</strong><small id="audioHint">普通语音在本机转写。实时通话会把音频发送给 CueMesh 连接的服务。</small></div>
+        <label class="settings-field" for="device"><span>麦克风</span><select id="device"></select></label>
+        <div class="settings-actions" id="remoteTools"><button id="call" class="icon-label" data-icon="call" aria-label="Codex 实时通话" title="Codex 实时通话"><span class="button-label">通话</span></button><button id="interrupt" class="icon-label" data-icon="break" aria-label="打断回复" title="打断回复"><span class="button-label">打断</span></button></div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-head"><span class="group-icon" data-icon="tune" aria-hidden="true"></span><strong>执行</strong><small>选择模型、执行方式和目标范围。</small></div>
+        <div class="settings-actions"><button id="configure" class="icon-label" data-icon="tune" aria-label="语音与执行设置" title="语音与执行设置"><span class="button-label">模型与路由</span></button><button id="keysButton" class="icon-label" data-icon="keyboard" aria-label="快捷键设置" title="快捷键设置"><span class="button-label">快捷键</span></button></div>
+        <div class="settings-toggle-grid"><button id="direct" class="icon-label" data-icon="bolt" aria-pressed="true" title="直接执行"><span class="button-label">直接执行</span></button><button id="sounds" class="icon-label" data-icon="volume" aria-pressed="true" title="按钮音效"><span class="button-label">音效</span></button><button id="limit" class="icon-label" data-icon="target" title="只操作当前目标"><span class="button-label">当前目标</span></button><button id="list" class="icon-label" data-icon="list" title="显示当前窗口控件"><span class="button-label">控件</span></button></div>
+        <small id="applyHint">可回读的表单和文档操作直接执行。点击、键鼠与敏感操作仍需确认。</small>
+        <small id="scope">自动定位应用，修改前会核对目标。</small>
+        <small id="session"></small>
+      </div>
     </div>
-    <div id="settingsFooter" class="row" hidden><button id="help">指令示例</button><span class="grow"></span><button id="exit">退出 DCC SkyDive</button></div>
+    <div id="settingsFooter" class="row" hidden><button id="help" class="icon-label" data-icon="help" title="指令示例"><span class="button-label">示例</span></button><span class="grow"></span><button id="exit" class="icon-label" data-icon="exit" title="退出 DCC SkyDive"><span class="button-label">退出</span></button></div>
     <div id="modelsPanel" class="scroll" hidden>
       <div id="sources" class="segments" aria-label="语音来源">
-        <button id="inputLocal" data-route="local">本机识别</button>
-        <button id="inputCodex" data-route="codex">Codex 通话</button>
-        <button id="inputHelium" data-route="helium">Helium 原声</button>
+        <button id="inputLocal" class="icon-label" data-route="local" data-icon="mic" title="本机识别"><span class="button-label">本机</span></button>
+        <button id="inputCodex" class="icon-label" data-route="codex" data-icon="call" title="Codex 通话"><span class="button-label">Codex</span></button>
+        <button id="inputHelium" class="icon-label" data-route="helium" data-icon="spark" title="Helium 原声"><span class="button-label">Helium</span></button>
       </div>
       <div id="computerRow" class="row">
-        <button id="computer" aria-pressed="false">电脑操作</button>
+        <button id="computer" class="icon-label" data-icon="computer" aria-pressed="false" title="电脑操作"><span class="button-label">电脑操作</span></button>
         <small class="grow" id="computerHint">允许将指令和目标窗口画面发给所选模型，自动操作键鼠。</small>
       </div>
-      <div id="callEngine" class="row" hidden><label for="media">通话引擎</label><select id="media" class="grow"><option value="desktop">Desktop WebRTC</option><option value="rust">Rust WebRTC</option></select></div>
-      <div class="row"><label for="runtime">决策</label><select id="runtime" class="grow"></select><button class="icon" id="reload" title="刷新运行器" data-icon="refresh"></button></div>
+      <div id="callEngine" class="settings-field" hidden><span>通话引擎</span><select id="media"><option value="desktop">Desktop WebRTC</option><option value="rust">Rust WebRTC</option></select></div>
+      <div class="settings-field"><span><span class="field-icon" data-icon="server" aria-hidden="true"></span>决策运行器</span><div class="field-control"><select id="runtime" class="grow"></select><button class="icon" id="reload" title="刷新运行器" aria-label="刷新运行器" data-icon="refresh"></button></div></div>
       <div id="fastChoices" class="segments">
-        <button id="pickCodex">Codex</button><button id="pickHelium">Helium Low</button><button id="pickClaude">Claude Code</button>
+        <button id="pickCodex" class="icon-label" data-icon="call"><span class="button-label">Codex</span></button><button id="pickHelium" class="icon-label" data-icon="spark"><span class="button-label">Helium Low</span></button><button id="pickClaude" class="icon-label" data-icon="code"><span class="button-label">Claude Code</span></button>
       </div>
       <div id="models"></div>
-      <div class="row"><select id="effort" class="grow" aria-label="推理力度"></select><select id="tier" class="grow" aria-label="速度"></select></div>
-      <label id="shareRow" class="row"><input type="checkbox" id="shareText">复杂指令自动发送定稿文字</label>
+      <div class="settings-select-grid"><label class="settings-field"><span><span class="field-icon" data-icon="brain" aria-hidden="true"></span>推理力度</span><select id="effort" aria-label="推理力度"></select></label><label class="settings-field"><span><span class="field-icon" data-icon="speed" aria-hidden="true"></span>速度</span><select id="tier" aria-label="速度"></select></label></div>
+      <label id="shareRow" class="settings-check"><span class="field-icon" data-icon="send" aria-hidden="true"></span><input type="checkbox" id="shareText"><span>复杂指令自动发送定稿文字</span></label>
       <small id="catalogStatus" role="status"></small>
     </div>
-    <button id="done" class="primary" hidden>保存语音与执行</button>
+    <button id="done" class="primary icon-label" data-icon="check" title="应用语音与执行设置" hidden><span class="button-label">应用设置</span></button>
     <div id="keysPanel" hidden>
-      <small>输入组合键，如 Ctrl+Alt+J。硬件按钮可以直接映射 F13–F24。留空可取消绑定。</small>
+      <div class="settings-group-head"><span class="group-icon" data-icon="keyboard" aria-hidden="true"></span><strong>快捷键</strong><small>输入组合键，如 Ctrl+Alt+J。硬件按钮可以直接映射 F13–F24。</small></div>
       <div class="scroll" id="keys"></div>
       <small id="conflict" role="status"></small>
-      <div class="row"><button class="grow" id="preset">填入 F13–F24</button><button id="saveKeys" class="primary">保存快捷键</button></div>
+      <div class="row"><button class="grow icon-label" id="preset" data-icon="magic" title="填入 F13–F24"><span class="button-label">填入 F13–F24</span></button><button id="saveKeys" class="primary icon-label" data-icon="check" title="保存快捷键"><span class="button-label">保存</span></button></div>
     </div>
     <small id="route" hidden></small>
   </section>
   <section id="messages" aria-label="消息" hidden>
     <div id="history" role="log" aria-label="最近消息"></div>
-    <div class="row"><button id="resume">回到对话</button><button id="hideMessages">收起消息</button></div>
+    <div class="row"><button id="resume" class="icon-label" data-icon="back" title="回到对话"><span class="button-label">回到对话</span></button><button id="hideMessages" class="icon-label" data-icon="down" title="收起消息"><span class="button-label">收起</span></button></div>
   </section>
   <section id="consent" class="plate" hidden>
     <div id="goal" aria-label="待处理文字"></div>
     <small id="consentHint"></small>
-    <button id="allowComputer" class="primary" hidden>仅本次共享目标窗口并操作</button>
-    <div class="row"><button id="dismiss">放弃</button><button id="continue" class="primary grow">仅发送本次文字</button></div>
+    <button id="allowComputer" class="primary icon-label" data-icon="computer" title="仅本次共享目标窗口并操作" hidden><span class="button-label">共享目标并操作一次</span></button>
+    <div class="row"><button id="dismiss" class="icon-label" data-icon="close" title="放弃"><span class="button-label">放弃</span></button><button id="continue" class="primary grow icon-label" data-icon="send" title="仅发送本次文字"><span class="button-label">发送文字一次</span></button></div>
   </section>
   <section id="approval" class="plate" hidden>
     <strong id="pending"></strong>
     <small id="destination"></small>
-    <div class="row"><small id="countdown" class="grow"></small><button id="cancel">取消</button><button id="confirm" class="primary">确认</button></div>
+    <div class="row"><small id="countdown" class="grow"></small><button id="cancel" class="icon-label" data-icon="close" title="取消操作"><span class="button-label">取消</span></button><button id="confirm" class="primary icon-label" data-icon="check" title="确认操作"><span class="button-label">确认</span></button></div>
   </section>
   <section id="notice" class="plate row" hidden>
     <button id="summary" class="grow" role="status" aria-live="polite"></button>

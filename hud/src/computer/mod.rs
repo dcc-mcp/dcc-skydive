@@ -497,7 +497,18 @@ impl Turn<'_> {
             lease
                 .call("change_window_state", json!({"operation":"activate"}))
                 .await?;
-            sleep(Duration::from_millis(210)).await;
+            let deadline = Instant::now() + Duration::from_millis(210);
+            loop {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                sleep(Duration::from_millis(16)).await;
+                let state = lease.call("get_window_state", json!({})).await?;
+                if state["state"]["foreground"] == true {
+                    timing::mark("activation_ready");
+                    break;
+                }
+            }
         }
         running(self.mode)?;
         if !prepared {
@@ -648,6 +659,7 @@ impl Turn<'_> {
             };
             timing::mark("frame_ready");
             let reply = self.think(&prompt, Some(&jpeg)).await?;
+            timing::mark("computer_model_reply");
             let next: Next = compact::parse_next(&reply)?;
             running(self.mode)?;
             if self.updates.merge(&mut self.goal) {

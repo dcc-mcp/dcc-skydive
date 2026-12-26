@@ -1,4 +1,4 @@
-import { Check, Search } from 'lucide-react';
+import { Check, Search, Sparkles } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
 export interface AgentModelSelectorOption {
@@ -67,7 +67,7 @@ export function AgentModelSelector({
               title={model.recommendation}
             >
               <span className="min-w-0 flex-1 truncate">{model.label || model.value}</span>
-              {model.recommended && <span className="shrink-0 rounded-[4px] bg-[var(--dcc-active)] px-1.5 py-0.5 text-[9px] text-[var(--dcc-text)]">推荐</span>}
+              {model.recommended && <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--dcc-active)] text-[var(--dcc-action)]" title="推荐模型" aria-label="推荐模型"><Sparkles size={12} aria-hidden="true" /></span>}
               {model.provider && <span className="shrink-0 font-mono-tabular text-[9.5px] text-[var(--dcc-muted)]">{model.provider}</span>}
               {selected && <Check size={13} className="shrink-0 text-[var(--dcc-text)]" />}
             </button>

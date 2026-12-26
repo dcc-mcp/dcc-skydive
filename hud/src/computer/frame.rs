@@ -192,6 +192,10 @@ impl Frame {
     pub(super) async fn settled(lease: &mut Lease, before: Option<&Self>) -> Result<Self> {
         let started = std::time::Instant::now();
         let mut prior = Self::read(lease).await?;
+        if before.is_none() {
+            crate::timing::mark("first_frame_ready");
+            return Ok(prior);
+        }
         for _ in 0..4 {
             let waiting = before.is_some_and(|old| old.same_surface(&prior))
                 && started.elapsed() < std::time::Duration::from_millis(450);
