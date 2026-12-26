@@ -115,13 +115,13 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           npm test --prefix hud/web
           if ($LASTEXITCODE) { exit 1 }
-          node --check hud/assets/buddy.js
+          node --check hud/assets/skydive.js
           if ($LASTEXITCODE) { exit 1 }
           ./scripts/dependencies.ps1
           "SHERPA_ONNX_LIB_DIR=$env:SHERPA_ONNX_LIB_DIR" >> $env:GITHUB_ENV
           ./scripts/build-cuemesh.ps1
           if ($LASTEXITCODE) { exit 1 }
-          "DCC_BUDDY_CUEMESH_SHA256=$env:DCC_BUDDY_CUEMESH_SHA256" >> $env:GITHUB_ENV
+          "DCC_SKYDIVE_CUEMESH_SHA256=$env:DCC_SKYDIVE_CUEMESH_SHA256" >> $env:GITHUB_ENV
           ./scripts/build-office.ps1 ./target/release
           ./scripts/voice-fixtures.ps1 .work/voice
       - run: cargo +stable fmt --manifest-path hud/Cargo.toml -- --check
@@ -140,8 +140,8 @@ jobs:
       - run: cargo +stable clippy --manifest-path hud/Cargo.toml --all-targets --release --locked -- -D warnings
       - name: Verify two real WebRTC peers and speech recognition
         run: |
-          $env:BUDDY_TEST_MODEL=(Get-ChildItem .work/vendor/*x-asr* -Directory).FullName
-          $env:BUDDY_TEST_VOICE=(Resolve-Path .work/voice).Path
+          $env:DCC_SKYDIVE_TEST_MODEL=(Get-ChildItem .work/vendor/*x-asr* -Directory).FullName
+          $env:DCC_SKYDIVE_TEST_VOICE=(Resolve-Path .work/voice).Path
           ./scripts/test-client.ps1
       - name: Build and verify the exact MSI and ZIP
         shell: pwsh
@@ -201,7 +201,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
-          base="dcc-buddy-voice-${BASH_REMATCH[1]}-windows-x64"
+          base="dcc-skydive-voice-${BASH_REMATCH[1]}-windows-x64"
           test -s "$base.zip" && test -s "$base.msi"
           sha256sum -c SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
@@ -242,7 +242,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-[a-z0-9.]+$ ]]
-          name="dcc-buddy-voice-${BASH_REMATCH[1]}-linux-x64.tar.gz"
+          name="dcc-skydive-voice-${BASH_REMATCH[1]}-linux-x64.tar.gz"
           test "$(sha256sum "$name")" = "$(cat SHA256SUMS-linux-x64)"
           test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = true
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
@@ -270,7 +270,7 @@ jobs:
           set -euo pipefail
           [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
           version="${BASH_REMATCH[1]}"
-          base="dcc-buddy-voice-$version"
+          base="dcc-skydive-voice-$version"
           test -s "$base-windows-x64.msi" && test -s "$base-windows-x64.zip"
           test -s "$base-macos-arm64.zip" && test -s "$base-macos-x64.zip"
           test -s "$base-linux-x64.tar.gz"
