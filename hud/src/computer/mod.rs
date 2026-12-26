@@ -1244,6 +1244,7 @@ impl Turn<'_> {
             frame,
             self.mode,
             self.emit,
+            decision::planning_context("plan_only"),
             Some(|line: &str| compact::parse_plan(line).is_ok()),
         )
         .await
