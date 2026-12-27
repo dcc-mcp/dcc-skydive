@@ -717,10 +717,10 @@ impl Lease {
     /// Ask DCC-CUA to return the structured post-action observation together
     /// with the execute_action receipt. The caller still validates the target,
     /// observation identity and requested postcondition before accepting it.
-    pub async fn execute_action_with_post_snapshot(&mut self, mut params: Value) -> Result<Value> {
-        params["capture_after"] = json!(true);
-        params["post_snapshot_mode"] = json!("full");
-        params["post_snapshot_delay_ms"] = json!(0);
+    /// Fast semantic execute_action. The receipt is structured-only and does
+    /// not request an additional post-action capture. If a provider includes
+    /// a compatible post snapshot anyway, the caller may still validate it.
+    pub async fn execute_action_structured(&mut self, params: Value) -> Result<Value> {
         self.scoped("execute_action", params, false).await
     }
     async fn scoped(&mut self, method: &str, params: Value, pixels: bool) -> Result<Value> {

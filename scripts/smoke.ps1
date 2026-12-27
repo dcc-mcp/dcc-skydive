@@ -63,8 +63,8 @@ try {
     $installed=Join-Path $msi 'DccSkyDive/Voice'
     $expected = @(Get-ChildItem $packageRoot -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($packageRoot,$_.FullName) })
     $actual = @(Get-ChildItem $installed -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($installed,$_.FullName) })
-    if ((Compare-Object $expected $actual) -or $expected -notcontains 'dcc-skydive-powerpoint.exe') {
-        throw 'Package inventories differ or the document adapter is missing'
+    if ((Compare-Object $expected $actual) -or $expected -notcontains 'dcc-skydive.exe') {
+        throw 'Package inventories differ or the main client is missing'
     }
     foreach ($file in Get-ChildItem $packageRoot -Recurse -File) {
         $peer=Join-Path $installed ([IO.Path]::GetRelativePath($packageRoot, $file.FullName))
@@ -88,17 +88,24 @@ try {
         & "$bin/cuemesh.exe" --version
         if ($LASTEXITCODE -ne 0){throw 'CueMesh failed'}
         if (!(Test-Path "$bin/dccmcp.exe")) {throw "DCC MCP is missing from $bin"}
-        $cliVersion=& "$bin/dcc-skydive-cli.exe" --version
-        if ($LASTEXITCODE -ne 0 -or $cliVersion -ne "dcc-skydive-cli $version"){throw 'CLI version mismatch'}
-        Write-Host $cliVersion
-        $catalog = & "$bin/dcc-skydive-cli.exe" keyboard | ConvertFrom-Json
         $runtime = & "$bin/cua/dcc-cua.exe" manifest | ConvertFrom-Json -Depth 80
-        if ($catalog.schema -ne 'dcc-cua/windows-keyboard/v1' -or $catalog.keys.Count -ne 134) {throw 'Missing key catalog'}
-        foreach ($field in 'keys','modifiers') {
-            if (Compare-Object $catalog.$field.name $runtime.runtime.keyboard.$field.name) { throw "DCC-CUA $field differs from the client" }
+        if (Test-Path "$bin/dcc-skydive-cli.exe") {
+            $cliVersion=& "$bin/dcc-skydive-cli.exe" --version
+            if ($LASTEXITCODE -ne 0 -or $cliVersion -ne "dcc-skydive-cli $version"){throw 'CLI version mismatch'}
+            Write-Host $cliVersion
+            $catalog = & "$bin/dcc-skydive-cli.exe" keyboard | ConvertFrom-Json
+            if ($catalog.schema -ne 'dcc-cua/windows-keyboard/v1' -or $catalog.keys.Count -ne 134) {throw 'Missing key catalog'}
+            foreach ($field in 'keys','modifiers') {
+                if (Compare-Object $catalog.$field.name $runtime.runtime.keyboard.$field.name) { throw "DCC-CUA $field differs from the client" }
+            }
+            $chord = & "$bin/dcc-skydive-cli.exe" keyboard --chord 'Ctrl+Alt+Shift+Win+F24' | ConvertFrom-Json
+            if (($chord.keys -join '+') -ne 'Ctrl+Alt+Shift+Win+F24') {throw 'Four-modifier smoke test failed'}
+        } else {
+            Write-Host 'Optional dcc-skydive-cli omitted from this minimal package.'
         }
-        $chord = & "$bin/dcc-skydive-cli.exe" keyboard --chord 'Ctrl+Alt+Shift+Win+F24' | ConvertFrom-Json
-        if (($chord.keys -join '+') -ne 'Ctrl+Alt+Shift+Win+F24') {throw 'Four-modifier smoke test failed'}
+        if (Test-Path "$bin/dcc-skydive-powerpoint.exe") {
+            Write-Host 'Optional PowerPoint adapter included.'
+        }
     }
     Write-Host 'Both extracted packages passed the real speech decoder and executable checks.'
 } finally {

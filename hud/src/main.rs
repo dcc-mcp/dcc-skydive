@@ -54,7 +54,7 @@ use tao::{
     platform::windows::{IconExtWindows, WindowBuilderExtWindows},
     window::Icon,
 };
-use wry::{WebView, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
 #[cfg(target_os = "linux")]
 use {tao::platform::unix::WindowExtUnix, wry::WebViewBuilderExtUnix};
 
@@ -161,6 +161,7 @@ struct App {
     proxy: EventLoopProxy<EventMsg>,
     hud: WebView,
     overlay: WebView,
+    _web_context: WebContext,
     panel: Window,
     guide: Window,
     prior: Option<(u32, u64)>,
@@ -1747,7 +1748,8 @@ fn main() -> Result<()> {
             "__ICON__",
             &STANDARD.encode(include_bytes!("../assets/app-64.png")),
         );
-    let hud = WebViewBuilder::new()
+    let mut web_context = WebContext::new(Some(hotkeys::webview_dir()?));
+    let hud = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_html(html)
         .with_transparent(true)
         .with_devtools(false)
@@ -1765,7 +1767,7 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     let hud = hud.build_gtk(panel.default_vbox().context("缺少 GTK 窗口容器")?)?;
     timing::mark("voice_webview_created");
-    let overlay = WebViewBuilder::new()
+    let overlay = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_html(include_str!("../assets/overlay.html").replace("__TOKENS__", TOKENS))
         .with_transparent(true)
         .with_devtools(false);
@@ -1785,6 +1787,7 @@ fn main() -> Result<()> {
         proxy,
         hud,
         overlay,
+        _web_context: web_context,
         panel,
         guide,
         queued: None,

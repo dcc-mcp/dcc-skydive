@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory)][string]$Cua,
     [Parameter(Mandatory)][string]$CueMesh,
     [string]$Directory = "$PSScriptRoot/../.work/vendor",
-    [string]$Output = "$PSScriptRoot/../dist"
+    [string]$Output = "$PSScriptRoot/../dist",
+    [switch]$IncludePowerPoint,
+    [switch]$IncludeCli
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,12 +20,17 @@ New-Item -ItemType Directory -Path $folder | Out-Null
 New-Item -ItemType Directory -Path "$folder/model" | Out-Null
 New-Item -ItemType Directory -Path "$folder/cua" | Out-Null
 
-Copy-Item -LiteralPath "$Bin/dcc-skydive.exe","$Bin/dcc-skydive-powerpoint.exe","$Bin/dcc-skydive-cli.exe","$Bin/dccmcp.exe" -Destination $folder
+$core = @("$Bin/dcc-skydive.exe", "$Bin/dccmcp.exe")
+if ($IncludePowerPoint) { $core += "$Bin/dcc-skydive-powerpoint.exe" }
+if ($IncludeCli) { $core += "$Bin/dcc-skydive-cli.exe" }
+Copy-Item -LiteralPath $core -Destination $folder
 Copy-Item -LiteralPath "$Bin/onnxruntime.dll","$Bin/onnxruntime_providers_shared.dll","$Bin/sherpa-onnx-c-api.dll" -Destination $folder
 Copy-Item -LiteralPath $CueMesh -Destination "$folder/cuemesh.exe"
 $model = Get-ChildItem -LiteralPath $Directory -Directory -Filter '*x-asr*' | Select-Object -First 1
 if (!$model) { throw 'Pinned X-ASR model directory is missing' }
-Get-ChildItem -LiteralPath $model.FullName -File | Copy-Item -Destination "$folder/model" -Force
+foreach ($file in 'tokens.txt','encoder.int8.onnx','decoder.onnx','joiner.int8.onnx') {
+    Copy-Item -LiteralPath (Join-Path $model.FullName $file) -Destination "$folder/model" -Force
+}
 
 $driver = Split-Path -Parent (Resolve-Path -LiteralPath $Cua).Path
 foreach ($leaf in 'dcc-cua.exe','dcc-cua-uia.exe','dcc_cua_sdk.dll') {

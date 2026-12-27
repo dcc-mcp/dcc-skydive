@@ -128,6 +128,13 @@ pub(crate) fn settings_dir() -> Result<PathBuf> {
     let base = crate::host::xdg_home("XDG_CONFIG_HOME", ".config")?;
     Ok(base.join("DccSkyDive/Voice/Settings"))
 }
+pub(crate) fn webview_dir() -> Result<PathBuf> {
+    let settings = settings_dir()?;
+    let parent = settings.parent().context("未找到应用数据目录")?;
+    let dir = parent.join("WebView2");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
 fn file() -> Result<PathBuf> {
     Ok(settings_dir()?.join("hotkeys.json"))
 }

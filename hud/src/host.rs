@@ -5,6 +5,7 @@ use dcc_skydive::cuemesh::{Client, checked_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    fs,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -285,7 +286,7 @@ impl Host {
                 Some(json!({"id":agent,"name":entry["name"],"provider":entry["provider"],"status":status}))
             })
             .collect();
-        runtimes.retain(|v| v["id"] != helium::AGENT);
+        runtimes.retain(|v| v["id"] != helium::AGENT && !hidden_runtime(v));
         runtimes.push(json!({"id":helium::AGENT,"name":"Antigravity · Gemini Helium","status":if helium::installed(){"ready"}else{"unavailable"}}));
         if helium::selected(chosen) {
             return Ok(json!({"op":"catalog","runtimes":runtimes,
@@ -294,6 +295,12 @@ impl Host {
         }
         let mut models = vec![json!({"value":"","label":"使用运行器默认模型"})];
         let mut response_choice = chosen.clone();
+        if hidden_runtime(&json!({"id": chosen.agent, "name": chosen.agent})) {
+            response_choice.agent = "codex".into();
+            response_choice.model.clear();
+            response_choice.effort.clear();
+            response_choice.tier.clear();
+        }
         if let Some(desktop) = &self.desktop
             && desktop.choice.agent == chosen.agent
         {
@@ -369,9 +376,21 @@ fn availability(agents: &Value, id: &str) -> Availability {
     }
 }
 
+fn hidden_runtime(value: &Value) -> bool {
+    let id = value["id"].as_str().unwrap_or_default().to_ascii_lowercase();
+    let name = value["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+    [id, name]
+        .iter()
+        .any(|text| text.contains("schedule") || text.contains("coroutine"))
+}
+
 /// Only poll the read-only discovery endpoint. Session creation is never retried.
 pub async fn wait_for_agent(c: &Client, id: &str, emit: &crate::Emit) -> Result<()> {
     checked_id(id)?;
+    ensure!(
+        !hidden_runtime(&json!({"id": id, "name": id})),
+        "该运行器不属于 DCC SkyDive 语音执行链路"
+    );
     let mut first = true;
     tokio::time::timeout(Duration::from_secs(25), async {
         loop {
@@ -438,6 +457,15 @@ async fn owned(native: bool) -> Result<Client> {
         let profile = voice_profile::Profile::create(&home)?;
         command.arg("--dir").arg(&profile.dir);
         crate::timing::mark("native_call_profile");
+    }
+    // CueMesh leaves a zero-byte single-instance lock after a crash. Remove it
+    // only when the matching endpoint is absent, which proves there is no
+    // owned service to preserve.
+    let run_dir = home.join("run");
+    let lock = run_dir.join("cuemesh.service.lock");
+    let endpoint = run_dir.join("cuemesh.endpoint.json");
+    if lock.is_file() && !endpoint.exists() {
+        let _ = fs::remove_file(lock);
     }
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let owner = std::process::id();

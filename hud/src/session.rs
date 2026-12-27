@@ -745,7 +745,7 @@ impl Machine {
                 self.live_envelope_id.as_deref(),
             );
             let receipt = lease
-                .execute_action_with_post_snapshot(body)
+                .execute_action_structured(body)
                 .await
                 .context(TransportError)?;
             ensure!(

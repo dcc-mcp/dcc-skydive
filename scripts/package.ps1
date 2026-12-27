@@ -4,7 +4,9 @@ param(
     [string]$Output = "$PSScriptRoot/../dist",
     [string]$Version,
     [Parameter(Mandatory)][string]$Cua,
-    [string]$CueMesh
+    [string]$CueMesh,
+    [switch]$IncludePowerPoint,
+    [switch]$IncludeCli
 )
 $ErrorActionPreference = 'Stop'
 $manifest = Get-Content -LiteralPath "$PSScriptRoot/../hud/Cargo.toml"
@@ -18,7 +20,10 @@ $vendor = (Resolve-Path $Directory).Path
 $files = (New-Item -ItemType Directory -Path (Join-Path $root ([Guid]::NewGuid().ToString('N')))).FullName
 try {
     foreach ($sub in @('model','cua','notices')) { New-Item -ItemType Directory (Join-Path $files $sub) | Out-Null }
-    Copy-Item -LiteralPath "$Bin/dcc-skydive.exe","$Bin/dcc-skydive-powerpoint.exe","$Bin/dcc-skydive-cli.exe" -Destination $files
+    $core = @("$Bin/dcc-skydive.exe")
+    if ($IncludePowerPoint) { $core += "$Bin/dcc-skydive-powerpoint.exe" }
+    if ($IncludeCli) { $core += "$Bin/dcc-skydive-cli.exe" }
+    Copy-Item -LiteralPath $core -Destination $files
     Copy-Item -LiteralPath "$Bin/onnxruntime.dll","$Bin/onnxruntime_providers_shared.dll","$Bin/sherpa-onnx-c-api.dll" -Destination $files
     if (!$CueMesh) { $CueMesh = "$vendor/tools/cuemesh.exe" }
     if (!$env:DCC_SKYDIVE_CUEMESH_SHA256 -or (Get-FileHash -LiteralPath $CueMesh).Hash -ne $env:DCC_SKYDIVE_CUEMESH_SHA256) {
