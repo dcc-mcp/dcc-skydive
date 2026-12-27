@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-pub const VERSION: &str = "1.35.0";
+pub const VERSION: &str = "1.36.1";
 mod native;
 mod window_identity;
 pub(crate) use native::{NATIVE, check_driver};
@@ -713,6 +713,15 @@ impl Lease {
             true,
         )
         .await
+    }
+    /// Ask DCC-CUA to return the structured post-action observation together
+    /// with the execute_action receipt. The caller still validates the target,
+    /// observation identity and requested postcondition before accepting it.
+    pub async fn execute_action_with_post_snapshot(&mut self, mut params: Value) -> Result<Value> {
+        params["capture_after"] = json!(true);
+        params["post_snapshot_mode"] = json!("full");
+        params["post_snapshot_delay_ms"] = json!(0);
+        self.scoped("execute_action", params, false).await
     }
     async fn scoped(&mut self, method: &str, params: Value, pixels: bool) -> Result<Value> {
         let mut args = json!({"task_id":self.id,"method":method,"params":params});

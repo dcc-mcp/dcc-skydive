@@ -190,6 +190,7 @@ struct App {
     voice_epoch: u64,
     desktop_events: Option<tokio::sync::mpsc::Sender<desktop_peer::Event>>,
     live_utterance: Option<String>,
+    live_envelope_id: Option<String>,
     bound: bool,
     busy: bool,
     remote: bool,
@@ -297,6 +298,7 @@ impl App {
             self.show(json!({"op":"rtc_close","id":self.voice_epoch}))
         }
         self.live_utterance = None;
+        self.live_envelope_id = None;
         self.live_goal.clear();
         self.cut_early = false;
         self.voice_epoch += 1;
@@ -410,6 +412,7 @@ impl App {
         self.computer_updates = None;
         self.live_goal.clear();
         self.live_utterance = None;
+        self.live_envelope_id = None;
         self.armed_fixture = false;
         self.run_direct = false;
         let uncertain = self.executing;
@@ -561,6 +564,7 @@ impl App {
         let mut agent = self.agent.clone();
         agent.computer = self.prefs.controls_call();
         self.live_utterance = None;
+        self.live_envelope_id = None;
         if self.prefs.media == preferences::Media::Rust && sample.is_none() {
             return self.start(Source::Live(agent, target, device));
         }
@@ -890,6 +894,7 @@ impl App {
                     scope,
                     self.callback(Lane::Window(self.window_epoch)),
                     read,
+                    self.live_envelope_id.take(),
                 ));
             }
             other => {
@@ -1130,6 +1135,10 @@ impl App {
                 self.armed_fixture = false;
                 self.agent.choose(prefs.choice.clone());
                 self.prefs = prefs;
+                self.output_muted.store(
+                    !self.prefs.voice_output,
+                    std::sync::atomic::Ordering::Release,
+                );
                 self.show(json!({"op":"configured","choice":self.agent.choice,"prefs":self.prefs}));
             }
             Command::Continue { id, computer } => self.resume(id, computer)?,
@@ -1371,6 +1380,21 @@ impl App {
                             timing::mark("stale_live_reply_dropped");
                             return Ok(());
                         }
+                        let live_envelope_id = value["runId"]
+                            .as_str()
+                            .filter(|id| dcc_skydive::cuemesh::checked_id(id).is_ok())
+                            .map(|id| format!("live_{id}"));
+                        if let Some(id) = &live_envelope_id {
+                            self.live_envelope_id = Some(id.clone());
+                            self.show(json!({
+                                "op":"live_action_envelope",
+                                "phase":"proposal",
+                                "id":id,
+                                "provider":"dcc-cua",
+                                "run_id":value["runId"],
+                                "utterance_id":value["utterance"]
+                            }));
+                        }
                         timing::mark("live_plan_accepted");
                         self.show(json!({"op":"live_plan"}));
                         if let Some(extra) = &self.computer_updates
@@ -1399,6 +1423,7 @@ impl App {
                             decision::Goal::VisualCall {
                                 text: std::mem::take(&mut self.live_goal),
                                 route: proposal,
+                                live_envelope_id,
                             }
                         } else {
                             decision::Goal::Live(proposal)
@@ -1473,6 +1498,7 @@ impl App {
             "ended" => {
                 self.preview = None;
                 self.disarm_fixture();
+                self.live_envelope_id = None;
                 if self.voice_kind == "rtc" {
                     self.live_goal.clear();
                     timing::mark("rtc_stream_ended");
@@ -1752,6 +1778,7 @@ fn main() -> Result<()> {
     let mut agent = live_call::Conversation::default();
     let start_listening = desktop.as_ref().is_some_and(|d| d.listen);
     let prefs = preferences::Preferences::load(desktop.as_deref(), host::local_only());
+    let voice_output = prefs.voice_output;
     agent.choose(prefs.choice.clone());
     agent.host.desktop = desktop;
     let mut app = App {
@@ -1777,7 +1804,7 @@ fn main() -> Result<()> {
         live_goal: String::new(),
         start_listening,
         hidden_for_input: false,
-        output_muted: Default::default(),
+        output_muted: Arc::new(std::sync::atomic::AtomicBool::new(!voice_output)),
         consent: consent::Gate::new(host::local_only()),
         target: None,
         session: None,
@@ -1787,6 +1814,7 @@ fn main() -> Result<()> {
         voice_epoch: 0,
         desktop_events: None,
         live_utterance: None,
+        live_envelope_id: None,
         bound: false,
         busy: false,
         remote: false,

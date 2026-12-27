@@ -250,7 +250,11 @@ mod tests {
             assert_eq!(hint, Action::Fill("标题".into(), "白云".into()));
             if cfg!(windows) {
                 let route=json!({"app":"","goal":"把标题填成白云","edit":{"label":"标题","value":"白云","complete":true}}).to_string();
-                let query = crate::decision::Goal::VisualCall { text, route };
+                let query = crate::decision::Goal::VisualCall {
+                    text,
+                    route,
+                    live_envelope_id: None,
+                };
                 let (_, decision, _) = super::super::spoken_edit(&query).unwrap();
                 assert_eq!(decision, Intent::Act(hint));
             }

@@ -399,7 +399,7 @@ impl Conversation {
             "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-skydive"});
         if self.computer {
             body["context"] = json!(
-                "DCC SkyDive Computer Use. The local client alone controls the authorized window. Acknowledge speech briefly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
+            "DCC SkyDive Computer Use. Prefer concise visible text status for progress and results. Speak only when voice output is explicitly enabled. The local client alone controls the authorized window. Acknowledge speech briefly when needed. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
             );
         }
         if let Some(tag) = target {
@@ -642,6 +642,80 @@ fn valid_live_run(run: &Value, session: &str, call: &str, run_id: &str, agent: &
     run["status"] == "completed" && belongs_to_call(run, session, call, run_id, agent)
 }
 
+/// Newer CueMesh servers may include the complete terminal run envelope in
+/// `live.reply.done`. Accept it only when every identity, permission and
+/// output field needed by the existing GET verification is present. Older
+/// servers return `None` and keep the compatibility GET path.
+fn inline_live_run(
+    data: &Value,
+    session: &str,
+    call: &str,
+    run_id: &str,
+    choice: &crate::host::Choice,
+) -> Result<Option<Value>> {
+    let string = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| data[*key].as_str().filter(|value| !value.is_empty()))
+    };
+    let Some(session_id) = string(&["sessionId", "session_id"])
+        .or_else(|| data["run"]["session_id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(call_id) = string(&["callId", "call_id"])
+        .or_else(|| data["run"]["context"]["attrs"]["call_id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(agent_id) = string(&["agentId", "agent_id"])
+        .or_else(|| data["run"]["agent_id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(utterance) = string(&["utteranceId", "utterance_id"])
+        .or_else(|| data["run"]["context"]["attrs"]["speech"]["utterance_id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(output) = data["text"].as_str().or_else(|| data["output"].as_str()) else {
+        return Ok(None);
+    };
+    let options = data
+        .get("options")
+        .filter(|value| value.is_object())
+        .cloned()
+        .or_else(|| {
+            data["run"]
+                .get("options")
+                .filter(|value| value.is_object())
+                .cloned()
+        });
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    let run = json!({
+        "session_id":session_id,
+        "agent_id":agent_id,
+        "id":run_id,
+        "source":"live",
+        "needs_reconciliation":false,
+        "status":"completed",
+        "options":options,
+        "output":output,
+        "context":{"attrs":{
+            "call_id":call_id,
+            "input_modality":"voice_live_call",
+            "speech":{"utterance_id":utterance}
+        }}
+    });
+    ensure!(
+        valid_live_run(&run, session, call, run_id, &choice.agent),
+        "实时任务内联回执归属异常"
+    );
+    check_live_options(&run, choice)?;
+    Ok(Some(run))
+}
+
 // A local stop can beat the final transcript. If CueMesh then enqueues the
 // stop phrase itself as another task, it has no desktop work to plan.
 fn stop_utterance(data: &Value) -> Option<String> {
@@ -840,7 +914,19 @@ pub(super) async fn follow(
                                 bytes.clear();
                                 continue;
                             }
-                            let run: Value = get_run_with_retry(&client, &run_id).await?;
+                            let run: Value = match inline_live_run(
+                                &event["data"],
+                                &session,
+                                &id,
+                                &run_id,
+                                &choice,
+                            )? {
+                                Some(run) => {
+                                    crate::timing::mark("live_run_inline_verified");
+                                    run
+                                }
+                                None => get_run_with_retry(&client, &run_id).await?,
+                            };
                             ensure!(
                                 valid_live_run(&run, &session, &id, &run_id, &choice.agent),
                                 "实时任务归属异常，未执行"

@@ -479,7 +479,12 @@ pub(crate) async fn run(
         routing.only.is_none() && !crate::host::local_only() && agent.host.desktop.is_none(),
         "已限定单个实例，不能切换"
     );
-    let Goal::VisualCall { text, route } = goal else {
+    let Goal::VisualCall {
+        text,
+        route,
+        live_envelope_id,
+    } = goal
+    else {
         bail!("传输需要已核验的实时语音任务")
     };
     let dest: Destination = parse(&route)?;
@@ -500,6 +505,7 @@ pub(crate) async fn run(
         budget: super::budget::Budget::new(true),
         goal: text,
         exchange: None,
+        live_envelope_id,
     };
     let mut total = 0;
     let mut report = Vec::new();

@@ -53,7 +53,13 @@ impl Drop for Session {
     }
 }
 impl Session {
-    pub fn start(target: Target, scope: Scope, emit: Emit, prepared: Option<Prepared>) -> Self {
+    pub fn start(
+        target: Target,
+        scope: Scope,
+        emit: Emit,
+        prepared: Option<Prepared>,
+        live_envelope_id: Option<String>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<(Intent, String)>(1);
         let gate = Arc::new(Mutex::new(SessionGate::default()));
         let local = gate.clone();
@@ -103,6 +109,7 @@ impl Session {
                 seq: 0,
                 pending: None,
                 grid: None,
+                live_envelope_id,
             };
             while let Some((intent, caption)) = rx.recv().await {
                 if rx.is_closed() {
@@ -169,6 +176,7 @@ struct Machine {
     seq: u64,
     pending: Option<Pending>,
     grid: Option<Grid>,
+    live_envelope_id: Option<String>,
 }
 #[derive(Clone, Copy, Debug)]
 struct Grid {
@@ -588,6 +596,59 @@ impl Machine {
         );
         Ok((v, obs))
     }
+    fn receipt_post_snapshot(
+        &mut self,
+        receipt: &Value,
+        before: &Value,
+        target: &Target,
+    ) -> Result<Option<Value>> {
+        let Some(post) = receipt.get("post_snapshot") else {
+            return Ok(None);
+        };
+        if !post.is_object() {
+            return Ok(None);
+        }
+        let observation = post
+            .get("observation")
+            .filter(|value| value.is_object())
+            .unwrap_or(post);
+        let observation_id = post
+            .get("observation_id")
+            .filter(|value| value.is_string())
+            .or_else(|| {
+                observation
+                    .get("observation_id")
+                    .filter(|value| value.is_string())
+            });
+        if observation_id.is_none() {
+            return Ok(None);
+        }
+        if !target.matches(&observation["target"])
+            || observation["target"]["window_title"] != target.title
+        {
+            crate::timing::mark("post_snapshot_rejected");
+            return Ok(None);
+        }
+        if observation_id == before.get("observation_id") {
+            crate::timing::mark("post_snapshot_rejected");
+            return Ok(None);
+        }
+        // A structured post snapshot is useful only when it contains the
+        // same semantic surface that the verifier would read independently.
+        // Missing roots fall back to a fresh DCC-CUA observation.
+        if !observation["root"].is_object() {
+            return Ok(None);
+        }
+        let generation = self.gate.lock().unwrap().generation();
+        self.seq += 1;
+        let obs = Observation {
+            generation,
+            sequence: self.seq,
+        };
+        ensure!(self.gate.lock().unwrap().observe(obs), "已停止");
+        crate::timing::mark("post_snapshot_readback");
+        Ok(Some(observation.clone()))
+    }
     async fn run(&mut self, lease: &mut Lease, cmd: Intent, caption: &str) -> Result<Value> {
         let pending = self.pending.take();
         if let Some(read) = self.read.take() {
@@ -676,9 +737,15 @@ impl Machine {
             ensure!(self.gate.lock().unwrap().admit(obs), "已停止，操作未发送");
             let start = Instant::now();
             crate::timing::mark("dispatch_requested");
-            let envelope_id = envelope::dispatch(&self.emit, &lease.target, &s, &body["action"]);
+            let envelope_id = envelope::dispatch(
+                &self.emit,
+                &lease.target,
+                &s,
+                &body["action"],
+                self.live_envelope_id.as_deref(),
+            );
             let receipt = lease
-                .call("execute_action", body)
+                .execute_action_with_post_snapshot(body)
                 .await
                 .context(TransportError)?;
             ensure!(
@@ -691,7 +758,10 @@ impl Machine {
             let read = Instant::now();
             let after = match verifier {
                 Some(ready) => ready.observe().await,
-                None => self.observe(lease).await.map(|(tree, _)| tree),
+                None => match self.receipt_post_snapshot(&receipt, &s, &lease.target)? {
+                    Some(tree) => Ok(tree),
+                    None => self.observe(lease).await.map(|(tree, _)| tree),
+                },
             }
             .context("已发出操作，回读失败。请手动核对")?;
             fence.check()?;

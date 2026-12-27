@@ -34,7 +34,11 @@ pub enum Goal {
     Text(String),
     Audio { wave: String, transcript: String },
     Live(String),
-    VisualCall { text: String, route: String },
+    VisualCall {
+        text: String,
+        route: String,
+        live_envelope_id: Option<String>,
+    },
 }
 fn decode(raw: &str) -> Result<Proposal> {
     ensure!(raw.len() <= 16384, "计划超过限制");

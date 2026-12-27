@@ -20,11 +20,12 @@ pub(crate) fn dispatch(
     target: &Target,
     observation: &Value,
     action: &Value,
+    parent_id: Option<&str>,
 ) -> String {
     let id = format!("env_{}", uuid::Uuid::new_v4().simple());
     let (kind, input_kind) = action_kind(action);
     timing::mark("action_envelope_created");
-    emit(json!({
+    let mut event = json!({
         "op":"computer_envelope",
         "phase":"dispatch",
         "id":id,
@@ -35,7 +36,11 @@ pub(crate) fn dispatch(
         "observation_id":observation["observation_id"],
         "action":kind,
         "input_kind":input_kind
-    }));
+    });
+    if let Some(parent_id) = parent_id.filter(|id| !id.is_empty()) {
+        event["parent_id"] = json!(parent_id);
+    }
+    emit(event);
     id
 }
 

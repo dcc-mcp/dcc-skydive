@@ -35,6 +35,9 @@ pub struct Preferences {
     pub call_control: bool,
     pub share_text: bool,
     pub sounds: bool,
+    /// Assistant voice playback is opt-in. Text and visible status remain the
+    /// default feedback path for low-latency desktop work.
+    pub voice_output: bool,
     pub choice: Choice,
 }
 impl Default for Preferences {
@@ -47,6 +50,7 @@ impl Default for Preferences {
             call_control: false,
             share_text: false,
             sounds: true,
+            voice_output: false,
             choice: Choice::initial(),
         }
     }

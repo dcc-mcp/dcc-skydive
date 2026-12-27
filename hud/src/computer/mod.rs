@@ -80,7 +80,7 @@ struct SpokenEdit {
 /// Require agreement with the verified live run before choosing the control route.
 pub fn spoken_edit(input: &Goal) -> Option<(String, crate::intent::Intent, String)> {
     use crate::intent::{Action, Intent};
-    let Goal::VisualCall { text, route } = input else {
+    let Goal::VisualCall { text, route, .. } = input else {
         return None;
     };
     let dest: Destination = parse(route).ok()?;
@@ -315,6 +315,7 @@ struct Turn<'a> {
     budget: budget::Budget,
     goal: String,
     exchange: Option<exchange::Stage>,
+    live_envelope_id: Option<String>,
 }
 impl Turn<'_> {
     fn begin_input(&mut self) -> Result<()> {
@@ -369,7 +370,7 @@ impl Turn<'_> {
                 self.goal = desired.goal.clone();
                 desired
             }
-            Goal::VisualCall { text, route } => {
+            Goal::VisualCall { text, route, .. } => {
                 let dest: Destination = parse(&route)?;
                 ensure!(
                     !dest.goal.trim().is_empty() || !dest.ask.trim().is_empty(),
@@ -839,6 +840,7 @@ impl Turn<'_> {
                 &lease.target,
                 &json!({"observation_id":fresh.id}),
                 &action,
+                self.live_envelope_id.as_deref(),
             );
             let receipt = if self.exchange.is_some() {
                 lease
@@ -921,6 +923,12 @@ pub async fn run(
     mut preview: Option<Preview>,
 ) -> Result<Outcome> {
     ensure!(!crate::host::local_only(), "仅限本机，不发送窗口画面");
+    let live_envelope_id = match &goal {
+        Goal::VisualCall {
+            live_envelope_id, ..
+        } => live_envelope_id.clone(),
+        _ => None,
+    };
     let mut turn = Turn {
         agent,
         emit,
@@ -932,6 +940,7 @@ pub async fn run(
         budget: budget::Budget::new(false),
         goal: String::new(),
         exchange: None,
+        live_envelope_id,
     };
     status(emit, "正在确定应用和完整目标");
     let (mut target, mut started) = turn.select(goal, routing).await?;
@@ -1007,6 +1016,7 @@ mod tests {
                 "app":"","goal":query,"edit":{"label":label,"value":value,"complete":true}
             })
             .to_string(),
+            live_envelope_id: None,
         };
         assert_eq!(
             spoken_edit(&input("把项目名称改为晚霞", "项目名称", "晚霞")).is_some(),

@@ -41,12 +41,12 @@ function icon(button,name){
 document.querySelectorAll('[data-icon]').forEach(b=>{if(!b.textContent.trim())b.ariaLabel=b.title;icon(b,b.dataset.icon)})
 const dispatch=(op,fields={})=>window.ipc.postMessage(JSON.stringify({op,...fields}))
 
-let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=false, exchange=''
+let page='', kind='', ready=false, localDecoder=false, listening=false, muted=false, silent=true, exchange=''
 let busy=false, pending=false, online=false, localOnly=false, speaking=false
 let draft=null, localHint=false, reviewId=0
 const heliumAgent='dcc-skydive-helium'
 const speechName={local:'本机',codex:'Codex',helium:'原声'}
-let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true}, route='local', installed=false, armed=false, canArm=false
+let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true,voice_output:false}, route='local', installed=false, armed=false, canArm=false
 let computer=false
 const buttonLabel=(id,text)=>{const node=$(id);const label=node?.querySelector('.button-label');if(label)label.textContent=text;else if(node)node.textContent=text}
 function computerChoice(enabled){
@@ -513,6 +513,8 @@ function key(action){
    case 'configured':{
      const changed=e.prefs.sounds!==prefs.sounds
      choice=e.choice;prefs=e.prefs;armed=false
+     silent=!prefs.voice_output
+     icon($('speaker'),silent?'silent':'volume')
      if(changed&&prefs.sounds)sound('mic-on')
      if(page==='modelsPanel'){panel('chat');notice('语音与执行设置已更新')}
      break
