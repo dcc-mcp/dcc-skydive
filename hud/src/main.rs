@@ -922,9 +922,9 @@ impl App {
         // which left Field/Form confirmations covering the exact target and
         // caused DCC-CUA visible-window proof to fail after confirmation.
         let hide = intent == Intent::Confirm
-            && self
-                .scope
-                .is_some_and(|scope| !matches!(scope, Scope::Guide | Scope::Document | Scope::Controls));
+            && self.scope.is_some_and(|scope| {
+                !matches!(scope, Scope::Guide | Scope::Document | Scope::Controls)
+            });
         self.session
             .as_ref()
             .context("请重新连接目标窗口")?
@@ -1445,7 +1445,18 @@ impl App {
                     timing::mark("preview_ready")
                 }
                 if value["verified"] == true {
-                    timing::mark("readback_verified")
+                    timing::mark("readback_verified");
+                    // Fixture/file turns are single bounded edits. Drop the
+                    // exact-window Session immediately after independent
+                    // readback instead of carrying its Lease into the next
+                    // turn. This prevents a delayed task-jsonl cleanup from
+                    // occupying the next DCC-CUA queue slot.
+                    if self.voice_kind == "file" {
+                        self.session = None;
+                        self.bound = false;
+                        self.scope = None;
+                        timing::mark("session_terminal_reaped");
+                    }
                 }
                 self.restore_panel();
                 self.busy = false;
