@@ -39,7 +39,7 @@ Use the [Blender adapter](https://github.com/dcc-mcp/dcc-mcp-blender) with the `
 
 ## Models and conversations
 
-The bundled CueMesh service builds from [the realtime capability fix](https://github.com/dcc-mcp/cuemesh/pull/177) and starts on demand on a private loopback port. It still reports 0.14.1. Runtime, model, reasoning effort and speed choices come from the service. A runtime without a published model list exposes its default. The execution model and audio provider are separate.
+Builds from this revision bundle [CueMesh b13c422](https://github.com/dcc-mcp/cuemesh/commit/b13c42210418dcec5dc4228bede1a384c0084158), which includes the user schedules API and event stream. The service starts on demand on a private loopback port. For an installed release, check the source revision pinned by that release’s build scripts. The service version alone does not identify these changes. Runtime, model, reasoning effort and speed choices come from the service. A runtime without a published model list exposes its default. The execution model and audio provider are separate.
 
 **本机识别** uses local X-ASR. **Codex 通话** uses the signed-in Codex voice provider through CueMesh, with Desktop WebRTC as the default media engine. Its final transcript goes to the selected agent. **Helium 原声** sends a completed WAV utterance via the local Antigravity ACP runtime. This option requires a signed-in `agy` CLI and registers a dedicated planner with the local CueMesh service on first use. It cannot provide a continuous two-way call. The client never sends a second copy of a live utterance to the WAV route.
 
