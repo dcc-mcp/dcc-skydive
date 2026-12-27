@@ -1134,7 +1134,7 @@ window.receive=e=>{
      {const status=(e.paused?t('ui.stop.paused'):t('ui.stop.stopped'))+(e.uncertain?t('ui.stop.uncertain'):'')
       const spokenStop=window.buddySpeechStyle?window.buddySpeechStyle.stopped(!!e.paused,!!e.uncertain):status
       setMood(e.uncertain?'error':'done',status,3000)
-      say(spokenStop,{priority:'high'})
+      if(!e.closing)say(spokenStop,{priority:'high'})
       if(e.uncertain)log(status,'warn')
       notice(status,e.uncertain?'warn':'',e.uncertain?6200:2400)}
      break

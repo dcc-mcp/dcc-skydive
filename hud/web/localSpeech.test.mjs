@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { transformSync } from 'esbuild'
 
 const source = readFileSync(new URL('./localSpeech.ts', import.meta.url), 'utf8')
@@ -303,4 +304,27 @@ test('a muted reminder stays silent and is not replayed when unmuted', () => {
   calls[0].onstart()
   calls[0].onend()
   assert.equal(calls.length, 1)
+})
+
+test('HUD shutdown cancels speech without queuing a stop acknowledgement', () => {
+  // Exercise the shipped stopped handler without a WebView or an audio device.
+  const hud = readFileSync(new URL('../assets/buddy.js', import.meta.url), 'utf8')
+  const handler = hud.match(/case 'stopped':[\s\S]*?\bbreak\b/)
+  assert.ok(handler)
+  for (const flags of [{}, { closing: false }, { paused: true }, { uncertain: true },
+    { closing: true }, { closing: true, uncertain: true }]) {
+    const calls = []
+    const noop = () => {}
+    runInNewContext('switch (e.op) { ' + handler[0] + ' }', {
+      e: { op: 'stopped', ...flags },
+      stopLocalSpeech: () => calls.push('cancel'),
+      say: (_text, options) => calls.push(options.priority),
+      busy: false, pending: false, draft: false, responsePending: false, transcript: null,
+      window: {}, $: () => ({}), t: key => key,
+      clearPartialPreview: noop, clearTransientLog: noop, stopRing: noop,
+      consent: noop, resetOrb: noop, formatRouteText: noop, approval: noop,
+      setMood: noop, log: noop, notice: noop,
+    })
+    assert.deepEqual(calls, flags.closing ? ['cancel'] : ['cancel', 'high'], JSON.stringify(flags))
+  }
 })
