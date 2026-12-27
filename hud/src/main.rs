@@ -819,7 +819,7 @@ impl App {
             _ => self.stop_voice(Mode::Stop),
         }
         self.clear();
-        self.show(json!({"op":"stopped","uncertain":uncertain,"paused":paused}));
+        self.show(json!({"op":"stopped","uncertain":uncertain,"paused":paused,"closing":self.closing.is_some()}));
     }
     fn start(&mut self, input: Source) -> Result<()> {
         ensure!(
@@ -2044,9 +2044,9 @@ impl App {
             }
             Command::Stop => self.reset(),
             Command::Close => {
+                self.closing = Some(Instant::now() + Duration::from_secs(12));
                 self.stop_voice(Mode::Stop);
                 self.reset();
-                self.closing = Some(Instant::now() + Duration::from_secs(12));
                 self.panel.set_visible(false);
             }
             Command::Submit { text } => self.submit(&text, false)?,
