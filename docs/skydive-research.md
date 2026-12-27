@@ -86,6 +86,29 @@ The main actionable parity rule is therefore a four-stage state machine.
 
 This order preserves the original readiness separation while allowing local preparation to overlap with speech and remote planning. It also gives the performance harness a place to measure each millisecond budget without attributing provider or network time to the local executor.
 
+### Action-envelope parity boundary
+
+REA evidence does not show a client-side semantic action planner. It shows a
+native client that admits a ready RTC/visual path, owns cancellation and passes
+the resulting work to another execution boundary. DCC SkyDive now makes that
+boundary explicit with a local metadata-only action envelope.
+
+~~~
+remote proposal
+  -> local literal/schema verifier
+  -> envelope(id, target PID/HWND, observation ID, action kind, input kind)
+  -> dcc-cua execute_action
+  -> receipt(success/status)
+  -> independent readback
+  -> terminal(verified)
+~~~
+
+The envelope excludes field values, screenshots and credentials. It gives
+REA/App Server replay evidence a stable correlation key without turning UI
+telemetry into another authority path. A CUA task cleanup failure also kills
+the owned task-jsonl child after the bounded stop wait, preventing stale
+cursor/task workers from occupying the next exact-window queue slot.
+
 ### Independent Ghidra MCP revalidation
 
 The original Codex MCP process had captured an old environment and reported Ghidra as unconfigured. An independent REA 6.7.0 process was started with `GHIDRA_INSTALL_DIR=C:\tools\ghidra_12.1.4_PUBLIC`, Java 21 and the following large-binary profile overrides.

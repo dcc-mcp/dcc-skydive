@@ -3,6 +3,7 @@
 //! not evidence that the rest of a user's goal was completed.
 mod budget;
 mod compact;
+pub(crate) mod envelope;
 pub(crate) mod exchange;
 mod field;
 mod focus;
@@ -833,6 +834,12 @@ impl Turn<'_> {
                 timing::mark("hover_requested");
             }
             timing::mark("dispatch_requested");
+            let envelope_id = envelope::dispatch(
+                self.emit,
+                &lease.target,
+                &json!({"observation_id":fresh.id}),
+                &action,
+            );
             let receipt = if self.exchange.is_some() {
                 lease
                     .call(
@@ -854,6 +861,7 @@ impl Turn<'_> {
                 receipt["success"] == true && receipt["status"] == "succeeded",
                 "此次输入未获确认，已停止"
             );
+            envelope::receipt(self.emit, &envelope_id, &receipt);
             if self.exchange.is_some() {
                 timing::mark("dispatch_ack")
             } else {

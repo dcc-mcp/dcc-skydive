@@ -1,6 +1,7 @@
 //! A worker owns the exact-window lease. No screen contents leave this module.
 use crate::{
     Emit,
+    computer::envelope,
     cua::{Lease, Scope, Target, VERSION},
     intent::{Action, Intent, normalize},
 };
@@ -94,6 +95,7 @@ impl Session {
                 );
             }
             let mut machine = Machine {
+                emit: emit.clone(),
                 scope,
                 gate: local,
                 reader,
@@ -159,6 +161,7 @@ struct Pending {
     verifier: Option<verifier::Readback>,
 }
 struct Machine {
+    emit: Emit,
     gate: Arc<Mutex<SessionGate>>,
     scope: Scope,
     reader: Option<Standby>,
@@ -380,7 +383,8 @@ fn params(action: &Action, s: &Value, grid: Option<Grid>) -> Result<Value> {
     }
     let coord = |index| grid.context("请先显示网格")?.pixel(index, s);
     let mut body = json!({"observation_id":s["observation_id"]});
-    let mut a = json!({"action":action.name(),"intent":"DCC SkyDive · user-confirmed voice command"});
+    let mut a =
+        json!({"action":action.name(),"intent":"DCC SkyDive · user-confirmed voice command"});
     if let Some(label) = action.label() {
         let e = pick(s, label)?;
         body["accessibility_state_id"] = s["accessibility_state_id"].clone();
@@ -672,6 +676,7 @@ impl Machine {
             ensure!(self.gate.lock().unwrap().admit(obs), "已停止，操作未发送");
             let start = Instant::now();
             crate::timing::mark("dispatch_requested");
+            let envelope_id = envelope::dispatch(&self.emit, &lease.target, &s, &body["action"]);
             let receipt = lease
                 .call("execute_action", body)
                 .await
@@ -681,6 +686,7 @@ impl Machine {
                 "执行结果不确定，请手动核对"
             );
             crate::timing::mark("dispatch_ack");
+            envelope::receipt(&self.emit, &envelope_id, &receipt);
             let dispatch = start.elapsed();
             let read = Instant::now();
             let after = match verifier {
@@ -696,6 +702,7 @@ impl Machine {
             if verified {
                 crate::timing::mark("control_readback_verified");
             }
+            envelope::terminal(&self.emit, &envelope_id, verified);
             return Ok(
                 json!({"message":message,"verified":verified,"warning":!verified,"action":plan.caption,
                 "timing":[observed.as_millis(),dispatch.as_millis(),read.elapsed().as_millis()]}),
