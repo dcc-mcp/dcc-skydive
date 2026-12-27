@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.5](https://github.com/dcc-mcp/dcc-skydive/compare/v0.1.4...v0.1.5) (2026-12-27)
+
+
+### Features
+
+* **hud:** opt-in reply-only Jev clarification for ambiguous app categories ([#21](https://github.com/dcc-mcp/dcc-skydive/issues/21)) ([dd5a4e8](https://github.com/dcc-mcp/dcc-skydive/commit/dd5a4e8896f569b8535534cdd9bd33f60b9c019b))
+
+
+### Bug Fixes
+
+* **hud:** mark internal voice classification and planning runs ([#20](https://github.com/dcc-mcp/dcc-skydive/issues/20)) ([a43eed5](https://github.com/dcc-mcp/dcc-skydive/commit/a43eed5d77333ec17fd955adf4ea97044dde2eaf))
+* **hud:** preserve mixed reminders and require confirmation for delayed actions ([#19](https://github.com/dcc-mcp/dcc-skydive/issues/19)) ([3af3fa2](https://github.com/dcc-mcp/dcc-skydive/commit/3af3fa25df8d5e2b9266951cfcf7f8a0f7ed053d))
+* **hud:** skip the spoken stop acknowledgement during shutdown ([#27](https://github.com/dcc-mcp/dcc-skydive/issues/27)) ([6b07f24](https://github.com/dcc-mcp/dcc-skydive/commit/6b07f2491c9e193a95650057c737249c74571d33))
+
 ## [0.1.4](https://github.com/dcc-mcp/dcc-skydive/compare/v0.1.3...v0.1.4) (2026-12-25)
 
 
