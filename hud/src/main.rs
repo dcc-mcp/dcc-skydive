@@ -1153,6 +1153,7 @@ impl App {
                     &utterance,
                     &windows,
                     active_brief,
+                    None,
                     &mut rx,
                     &emit,
                 )
@@ -2556,6 +2557,7 @@ impl App {
                                                 &goal,
                                                 &windows,
                                                 active_brief,
+                                                None,
                                                 &mut rx,
                                                 &emit,
                                             )

@@ -868,6 +868,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "opus",
+ "reqwest",
  "rtc",
  "serde",
  "serde_json",
