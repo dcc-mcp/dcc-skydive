@@ -2,6 +2,30 @@
 
 ## Build
 
+### CueMesh source compatibility gate
+
+The source revision is the identity of the bundled service; the semantic
+version alone is insufficient. Build the pinned unmodified checkout using
+the platform script and embed the resulting binary hash into the client;
+never replace the service executable in a previously built package.
+
+Before accepting a pin change, run the upstream MCP compatibility test
+against that exact checkout and the client HTTP/session contract tests:
+
+```sh
+cargo test --manifest-path .work/cuemesh-source/Cargo.toml --locked -p cuemesh-server --test super_agent_mcp mcp_2026_07_28_discover_negotiation_and_validation
+cargo test --locked old_and_extended_v1_peer_preserve_the_exact_session
+cargo test --locked --manifest-path hud/Cargo.toml unique_gui_dcc_resolution_rejects_ambiguous_pid_and_ignores_other_instances
+```
+
+The first test covers the new and legacy negotiation in CueMesh. The second
+is a local HTTP fixture for the standalone client, not a real provider or
+MCP roundtrip. The third rejects ambiguous/incorrect GUI-instance binding.
+On the extracted candidate, separately verify authenticated service discovery,
+exact session reopen, a scoped native DCC readback, and interruption. The
+standalone client must not impersonate the trusted embedded Desktop channel.
+
+
 ### Linux x64
 
 The Linux preview targets Ubuntu 24.04, GTK 3, WebKitGTK 4.1 and ALSA. The workflow builds the client, CueMesh and DCC-CUA from pinned sources, checks the X11 capability manifest and tests the extracted archive without opening a microphone. Use the same source checkouts as Windows below, then run `bash scripts/linux.sh fetch` and `bash scripts/linux.sh build` on Linux. The fetch step uses an authenticated local GitHub CLI. The exact-window input backend requires local, uncomposited X11. It refuses Wayland, XWayland and unverified targets. The GTK surface building on Wayland does not imply that desktop input is supported there.
@@ -20,7 +44,7 @@ $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
 $env:SHERPA_ONNX_ARCHIVE_DIR = (Resolve-Path .work/vendor).Path
 ./scripts/verify-artwork.ps1
 git clone --no-checkout https://github.com/dcc-mcp/cuemesh.git .work/cuemesh-source
-git -C .work/cuemesh-source checkout --detach b13c42210418dcec5dc4228bede1a384c0084158
+git -C .work/cuemesh-source checkout --detach 631f2ccc83cd1057639a06d11aceb548bc458797
 ./scripts/build-cuemesh.ps1
 git clone --no-checkout https://github.com/dcc-mcp/dcc-cua.git .work/cua-source
 git -C .work/cua-source checkout --detach 00e77920c9673b92c2eab593cbc46f0ae82f8e13
