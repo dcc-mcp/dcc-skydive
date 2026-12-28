@@ -1,6 +1,6 @@
 DCC Buddy Voice
 The MIT licenses for CueMesh, DCC-CUA, DCC MCP CLI and Desktop components accompany this package.
-CueMesh is built from b13c42210418dcec5dc4228bede1a384c0084158, including the Codex CLI live call compatibility change in PR 177, user schedules API and guards in PR 208, and planning-turn exclusion in PR 210.
+CueMesh is built from 631f2ccc83cd1057639a06d11aceb548bc458797, including the Codex CLI live call compatibility change in PR 177, user schedules API and guards in PR 208, planning-turn exclusion in PR 210, trusted embedded management in PR 268, and backward-compatible MCP negotiation in PR 277.
 Desktop call peer and UI sounds, dcc-mcp/dcc-mcp-desktop 72e7c1375d5248afd868dfc94d4a6d7b72e5fd18.
 X-ASR Chinese-English streaming model, Gilgamesh-J/X-ASR, 480 ms INT8 ONNX export dated 2026-06-05, Apache-2.0.
 sherpa-onnx 2.0.4, k2-fsa/sherpa-onnx, Apache-2.0.

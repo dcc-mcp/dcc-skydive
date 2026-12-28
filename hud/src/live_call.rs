@@ -1464,6 +1464,24 @@ mod tests {
         assert!(validate_answer(&resp, "abc", &None, "id").is_ok());
     }
     #[test]
+    fn unique_gui_dcc_resolution_rejects_ambiguous_pid_and_ignores_other_instances() {
+        let mut data = json!({"instances":[
+            {"id":"chosen","app":"blender","host_pid":72,"instance_type":"gui"},
+            {"id":"other-window","app":"blender","host_pid":73,"instance_type":"gui"},
+            {"id":"headless","app":"blender","host_pid":72,"instance_type":"headless"}
+        ]});
+        assert_eq!(
+            one_instance(&data, 72).unwrap(),
+            json!({"app":"blender","instanceId":"chosen","pid":72})
+        );
+        data["instances"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"duplicate","app":"blender","host_pid":72,"instance_type":"gui"}));
+        assert!(one_instance(&data, 72).is_err());
+    }
+
+    #[test]
     fn discard_duplicate_and_reject_gap() {
         let mut n = 0;
         let frame = "id: 1\nevent: live.connected\ndata: {}";
