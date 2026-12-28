@@ -831,7 +831,77 @@ mod tests {
     fn compatible_versions() {
         assert!(check_version("0.14.0").is_ok());
         assert!(check_version("0.14.1").is_ok());
+        assert!(check_version("0.17.0").is_ok());
+        assert!(check_version("0.18.0").is_ok());
         assert!(check_version("0.20.3").is_ok());
+    }
+
+    #[tokio::test]
+    async fn old_and_extended_v1_peer_preserve_the_exact_session() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        // Loopback HTTP fixtures, not a real newer MCP server negotiation.
+        for version in ["0.17.0", "0.18.0"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                for (path, body) in [
+                    (
+                        "/api/v1/runtime",
+                        json!({"product":"CueMesh","version":version,"api_version":"v1","mode":"local","bind":"127.0.0.1","instance_id":"instance-a","database":"sqlite","profile":"desktop","extraCapabilityRevision":3}),
+                    ),
+                    (
+                        "/api/v1/accounts/me",
+                        json!({"account_id":"demo","subject_id":"owner","auth_method":"static_token"}),
+                    ),
+                    (
+                        "/api/v1/providers",
+                        json!({"providers":[{"id":"codex","configuration_status":"configured","health_status":"ready"}]}),
+                    ),
+                    (
+                        "/api/v1/sessions/existing-a",
+                        json!({"id":"existing-a","agent_id":"codex","title":"demo","extraRevision":7}),
+                    ),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim_end(), format!("GET {path} HTTP/1.1"));
+                    let mut authorized = false;
+                    loop {
+                        line.clear();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        if line.trim_end().is_empty() {
+                            break;
+                        }
+                        if line
+                            .trim_end()
+                            .eq_ignore_ascii_case("authorization: Bearer fixture-only-token")
+                        {
+                            authorized = true;
+                        }
+                    }
+                    assert!(authorized);
+                    drop(reader);
+                    let payload = body.to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload).unwrap();
+                }
+            });
+            let client =
+                Client::new(format!("http://127.0.0.1:{port}"), "fixture-only-token").unwrap();
+            let h = client.handshake().await.unwrap();
+            assert_eq!(h.runtime.version, version);
+            let session = client
+                .open_session(Some("existing-a"), "unused-agent")
+                .await
+                .unwrap();
+            assert_eq!(session.id, "existing-a");
+            assert_eq!(session.agent_id, "codex");
+            server.join().unwrap();
+        }
+        assert!(Client::hosted_loopback(8500).unwrap().is_loopback());
+        assert!(Client::hosted_loopback(0).is_err());
     }
 
     #[test]

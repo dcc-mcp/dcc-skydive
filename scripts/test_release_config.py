@@ -94,6 +94,27 @@ class ReleaseConfigTests(unittest.TestCase):
             self.assertEqual(external_packages(root / "Cargo.lock"), root_external_before)
             self.assertEqual(external_packages(root / "hud/Cargo.lock"), hud_external_before)
 
+    def test_cuemesh_release_pins_are_consistent(self) -> None:
+        import re
+
+        script = (REPO_ROOT / "scripts/build-cuemesh.ps1").read_text(encoding="utf-8")
+        pin = re.search(r"\$revision='([0-9a-f]{40})'", script)
+        self.assertIsNotNone(pin)
+        revision = pin.group(1)
+        for filename in (
+            ".github/workflows/checks.yml",
+            ".github/workflows/native-linux.yml",
+            ".github/workflows/native-mac.yml",
+            "scripts/linux.sh",
+            "scripts/macos.sh",
+            "docs/release.md",
+            "README.md",
+            "notices/Sources.txt",
+        ):
+            with self.subTest(filename=filename):
+                text = (REPO_ROOT / filename).read_text(encoding="utf-8")
+                self.assertIn(revision, text)
+
     def test_publish_workflow_uses_release_inputs_not_workflow_call_event_name(self) -> None:
         checks = (REPO_ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
         self.assertNotIn("github.event_name == 'workflow_call'", checks)

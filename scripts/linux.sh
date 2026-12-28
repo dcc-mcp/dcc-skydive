@@ -30,7 +30,7 @@ dependency k2-fsa/sherpa-onnx asr-models "$model.tar.bz2" 14919f03b74d9001fc8f26
 dependency dcc-mcp/dcc-mcp-cli v0.23.4 dccmcp-linux-x86_64 f87896a40bc60987238e18549a56c0422cf2cfabe2c0e5ae07c82829b903dc1e
 if [[ $mode == fetch ]]; then exit 0; fi
 test "$(git -C .work/cua-source rev-parse HEAD)" = 00e77920c9673b92c2eab593cbc46f0ae82f8e13
-test "$(git -C .work/cuemesh-source rev-parse HEAD)" = b13c42210418dcec5dc4228bede1a384c0084158
+test "$(git -C .work/cuemesh-source rev-parse HEAD)" = 631f2ccc83cd1057639a06d11aceb548bc458797
 for source in .work/cua-source .work/cuemesh-source; do
   test -z "$(git -C "$source" status --porcelain --untracked-files=no)"
 done
