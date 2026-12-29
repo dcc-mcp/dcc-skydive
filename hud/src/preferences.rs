@@ -72,17 +72,7 @@ impl Preferences {
                 .map(|_| Choice::initial())
         });
         let saved = Self::path().ok().map(fs::read);
-        let standalone = choice.is_none() && std::env::var_os("DCC_BUDDY_SESSION").is_none();
-        let fresh = matches!(&saved, Some(Err(e)) if e.kind()==std::io::ErrorKind::NotFound);
-        let mut prefs = Self::resolve(saved, choice, locked);
-        if fresh && standalone && prefs.call_control && prefs.choice.model.is_empty() {
-            let models = crate::host::local_models();
-            prefs.prefer_terra(&models);
-        }
-        prefs
-    }
-    fn prefer_terra(&mut self, models: &[crate::host::Model]) {
-        apply_default_codex_model(&mut self.choice, models);
+        Self::resolve(saved, choice, locked)
     }
 
     fn resolve(
@@ -182,41 +172,6 @@ impl Preferences {
     }
 }
 
-pub(crate) fn apply_default_codex_model(choice: &mut Choice, models: &[crate::host::Model]) {
-    const TERRA: &str = "gpt-6.1-terra";
-    if choice.agent == "codex"
-        && choice.model.is_empty()
-        && models.iter().any(|item| item.value == TERRA)
-    {
-        choice.model = TERRA.into();
-        if choice.effort.is_empty() {
-            choice.effort = "low".into();
-        }
-    }
-}
-
-/// Apply the Terra / low switch default against a resolved `host::catalog`
-/// response payload so desktop/gateway catalogs work without `models_cache.json`.
-/// Existing explicit model or effort selections are preserved untouched.
-pub(crate) fn apply_default_codex_model_to_catalog(
-    choice: &mut Choice,
-    catalog: &serde_json::Value,
-) {
-    let models: Vec<crate::host::Model> = catalog["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let value = item["value"].as_str().or_else(|| item.as_str())?;
-            Some(crate::host::Model {
-                value: value.to_owned(),
-                label: item["label"].as_str().unwrap_or(value).to_owned(),
-            })
-        })
-        .collect();
-    apply_default_codex_model(choice, &models);
-}
-
 // Only operations with an explicit postcondition and a fresh host readback
 // are eligible. A model cannot promote a click or a shortcut into this set.
 fn direct_action(a: &Action) -> bool {
@@ -283,63 +238,94 @@ pub fn direct(intent: &Intent, enabled: bool, recorded: bool, fixture_authorized
 mod tests {
     use super::*;
     #[test]
-    fn terra_default_requires_a_catalog_entry_and_preserves_explicit_models() {
-        let mut p = Preferences {
-            choice: Choice {
+    fn fresh_profile_does_not_infer_a_model_from_local_catalog() {
+        const CHILD: &str = "DCC_SKYDIVE_MODEL_DEFAULT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // Exercise the actual startup entry with an isolated environment.
+            let prefs = Preferences::load(None, false);
+            assert_eq!(prefs.choice.agent, "codex");
+            assert!(prefs.call_control);
+            assert!(
+                prefs.choice.model.is_empty(),
+                "runtime default was overridden: {:?}",
+                prefs.choice
+            );
+            assert!(prefs.choice.effort.is_empty());
+            assert!(prefs.choice.run_options().get("model").is_none());
+            return;
+        }
+        let home =
+            std::env::temp_dir().join(format!("dcc-skydive-default-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        let catalog = home.join("models_cache.json");
+        fs::write(
+            &catalog,
+            serde_json::json!({"models":[
+                {"slug":"gpt-6.1-terra","display_name":"Terra","visibility":"list"},
+                {"slug":"arbitrary-next-model","display_name":"Next","visibility":"list"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "preferences::tests::fresh_profile_does_not_infer_a_model_from_local_catalog",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CODEX_HOME", &home)
+            .env("LOCALAPPDATA", &home)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env_remove("DCC_BUDDY_AGENT")
+            .env_remove("DCC_BUDDY_MODEL")
+            .env_remove("DCC_BUDDY_EFFORT")
+            .env_remove("DCC_BUDDY_TIER")
+            .env_remove("DCC_BUDDY_SESSION")
+            .output()
+            .unwrap();
+        fs::remove_file(catalog).unwrap();
+        fs::remove_dir(home).unwrap();
+        assert!(
+            result.status.success(),
+            "isolated startup failed: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn fresh_and_saved_choices_leave_defaults_to_the_runtime() {
+        let missing = || Some(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        for choice in [
+            Choice {
                 agent: "codex".into(),
                 ..Default::default()
             },
-            ..Default::default()
-        };
-        p.prefer_terra(&[]);
-        assert!(p.choice.model.is_empty());
-        let catalog = [crate::host::Model {
-            value: "gpt-6.1-terra".into(),
-            label: "Terra".into(),
-        }];
-        p.prefer_terra(&catalog);
-        assert_eq!(p.choice.model, "gpt-6.1-terra");
-        assert_eq!(p.choice.effort, "low");
-        p.choice.model = "explicit".into();
-        p.prefer_terra(&catalog);
-        assert_eq!(p.choice.model, "explicit");
-    }
-    #[test]
-    fn terra_default_applies_to_resolved_catalog_payload() {
-        let mut choice = Choice {
-            agent: "codex".into(),
-            ..Default::default()
-        };
-        let catalog = serde_json::json!({
-            "models": [
-                { "value": "", "label": "Default" },
-                { "value": "gpt-6.1-terra", "label": "Terra" }
-            ]
-        });
-        apply_default_codex_model_to_catalog(&mut choice, &catalog);
-        assert_eq!(choice.model, "gpt-6.1-terra");
-        assert_eq!(choice.effort, "low");
-
-        // Explicit effort must be preserved even when model is filled.
-        let mut with_effort = Choice {
-            agent: "codex".into(),
-            effort: "high".into(),
-            ..Default::default()
-        };
-        apply_default_codex_model_to_catalog(&mut with_effort, &catalog);
-        assert_eq!(with_effort.model, "gpt-6.1-terra");
-        assert_eq!(with_effort.effort, "high");
-
-        // Explicit model must be preserved untouched.
-        let mut explicit = Choice {
-            agent: "codex".into(),
-            model: "custom-model".into(),
-            effort: String::new(),
-            tier: String::new(),
-        };
-        apply_default_codex_model_to_catalog(&mut explicit, &catalog);
-        assert_eq!(explicit.model, "custom-model");
-        assert!(explicit.effort.is_empty());
+            Choice {
+                agent: "codex".into(),
+                effort: "high".into(),
+                ..Default::default()
+            },
+            Choice {
+                agent: "codex".into(),
+                model: "user-choice".into(),
+                ..Default::default()
+            },
+            Choice {
+                agent: "another-runtime".into(),
+                model: "explicit-model".into(),
+                effort: "custom-effort".into(),
+                tier: "custom-tier".into(),
+            },
+        ] {
+            let fresh = Preferences::resolve(missing(), Some(choice.clone()), false);
+            assert_eq!(fresh.choice, choice);
+            let saved =
+                Preferences::resolve(Some(Ok(serde_json::to_vec(&fresh).unwrap())), None, false);
+            assert_eq!(saved.choice, choice);
+        }
     }
     #[test]
     fn native_first_use_is_call_only_and_keeps_the_selected_model() {

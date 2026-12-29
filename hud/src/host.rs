@@ -726,6 +726,123 @@ mod tests {
         assert_eq!(models[3]["provider"], "claude-code");
     }
 
+    #[tokio::test]
+    async fn catalog_keeps_runtime_defaults_and_explicit_dispatch_identity() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        // The runtime's supported catalog is not a frontend-selected default.
+        // An explicit unsupported choice remains explicit for backend validation.
+        for (advertised, choice) in [
+            (
+                vec!["gpt-6.1-terra", "new-runtime-model"],
+                Choice {
+                    agent: "codex".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                vec!["other-model"],
+                Choice {
+                    agent: "codex".into(),
+                    effort: "high".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                vec![],
+                Choice {
+                    agent: "codex".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                vec!["arbitrary-supported"],
+                Choice {
+                    agent: "another-runtime".into(),
+                    model: "arbitrary-supported".into(),
+                    effort: "medium".into(),
+                    tier: "standard".into(),
+                },
+            ),
+            (
+                vec!["available-but-not-selected"],
+                Choice {
+                    agent: "another-runtime".into(),
+                    model: "explicit-unlisted".into(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let agent = choice.agent.clone();
+            let offered = advertised.clone();
+            let server = std::thread::spawn(move || {
+                for _ in 0..5 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                    loop {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                    }
+                    drop(reader);
+                    let body = match path.as_str() {
+                        "/api/v1/runtimes" => json!({"runtimes":[{"agent_id":agent,"name":"Fixture Runtime","provider":"fixture-provider"}]}),
+                        "/api/v1/agents" => json!({"agents":[{"id":agent,"can_chat":true,"available":true}]}),
+                        "/api/v1/capabilities" => json!({}),
+                        p if p == format!("/api/v1/agents/{agent}/run-options") => json!({"models":offered,"efforts":["medium","high"],"tiers":["standard"]}),
+                        p if p == format!("/api/v1/models/catalog?agent={agent}") => json!({"models":offered.iter().map(|name| json!({"value":name,"label":name,"provider":"fixture-provider"})).collect::<Vec<_>>() }),
+                        _ => panic!("unexpected fixture route: {path}"),
+                    }.to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let desktop = Desktop {
+                version: 1,
+                port,
+                choice: choice.clone(),
+                session: Some("fixture-session".into()),
+                models: vec![],
+                listen: false,
+                dcc_target: None,
+                window: None,
+            };
+            let host = Host {
+                client: Arc::new(Mutex::new(Some(Client::hosted_loopback(port).unwrap()))),
+                desktop: Some(Arc::new(desktop)),
+                ..Default::default()
+            };
+            let catalog = host.catalog(&choice).await.unwrap();
+            server.join().unwrap();
+            assert_eq!(catalog["choice"], json!(choice));
+            assert_eq!(catalog["models"][0]["value"], "");
+            assert_eq!(catalog["runtimes"][0]["id"], choice.agent);
+            assert_eq!(catalog["runtimes"][0]["provider"], "fixture-provider");
+            for name in advertised {
+                assert!(catalog["models"].as_array().unwrap().iter().any(|item| item["value"] == name && item["provider"] == "fixture-provider"));
+            }
+            let options = choice.run_options();
+            for (key, value) in [
+                ("model", &choice.model),
+                ("effort", &choice.effort),
+                ("tier", &choice.tier),
+            ] {
+                if value.is_empty() {
+                    assert!(options.get(key).is_none());
+                } else {
+                    assert_eq!(options[key], *value);
+                }
+            }
+        }
+    }
+
     #[test]
     fn changing_desktop_target_can_never_reuse_an_old_window() {
         let make = |pid| {
