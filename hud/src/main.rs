@@ -1802,29 +1802,17 @@ impl App {
                     choice = if agent == helium::AGENT {
                         helium::choice()
                     } else {
-                        let mut next = host::Choice {
+                        host::Choice {
                             agent,
                             ..Default::default()
-                        };
-                        if next.agent == "codex" {
-                            preferences::apply_default_codex_model(
-                                &mut next,
-                                &host::local_models(),
-                            );
                         }
-                        next
                     }
                 }
                 let host = self.agent.host.clone();
                 let emit = self.callback(Lane::View);
                 tokio::spawn(async move {
                     match host.catalog(&choice).await {
-                        Ok(mut data) => {
-                            let mut resolved = choice;
-                            preferences::apply_default_codex_model_to_catalog(&mut resolved, &data);
-                            data["choice"] = json!(resolved);
-                            emit(data);
-                        }
+                        Ok(data) => emit(data),
                         Err(err) => emit(json!({"op":"warning","message":err.to_string()})),
                     }
                 });
