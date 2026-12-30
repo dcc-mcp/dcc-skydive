@@ -48,7 +48,7 @@
 
 ## Skydive 与现有订阅通话的区别
 
-[ChatGPT Learn](https://learn.chatgpt.com/docs/features/skydive)确认 Skydive 能在用户仍然讲话时开始执行。官方没有在上述说明中公布完整的客户端分层、视频帧率、每个动作的模型调用次数或服务端排队策略。[本地 REA 记录](skydive-research.md)独立确认 SkydiveRTC 具有音频就绪、视频接纳、关键帧和缓冲统计等接口名。静态导出无法证明具体的运行策略。
+[ChatGPT Learn](https://learn.chatgpt.com/docs/features/skydive)确认 Skydive 能在用户仍然讲话时开始执行。官方没有在上述说明中公布完整的客户端分层、视频帧率、每个动作的模型调用次数或服务端排队策略。
 
 当前测试环境使用 Codex CLI 0.179.0 和包含 [CueMesh #177](https://github.com/dcc-mcp/cuemesh/pull/177) 的本机版本。导出的公开 App Server 协议描述音频与事件通道。CueMesh [协商和转写交接](https://github.com/dcc-mcp/cuemesh/blob/fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf/crates/cuemesh-server/src/live_call.rs#L741-L770)走 Codex WebRTC，定稿后[提交会话任务](https://github.com/dcc-mcp/cuemesh/blob/fd3a3ee3121f7aba6e696f540ba7f0beeccfeeaf/crates/cuemesh-server/src/live_call.rs#L2683-L2748)。小模在用户授权下按需发送单个窗口画面。此次未验证订阅入口能把连续视频送入同一模型。
 
