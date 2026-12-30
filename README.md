@@ -2,7 +2,7 @@
 
 Speak a complete goal or type it in DCC Buddy. The client resolves the app, checks its window and asks when the target is ambiguous. Say **停止** or **stop** to stop further actions. The optional [Computer Use mode](docs/computer-use.md) uses the active window image, keyboard and mouse. It requires no application plugin.
 
-**Windows x64 · Apple Silicon and Intel Mac previews** · [Releases](https://github.com/dcc-mcp/dcc-skydive/releases) · [Build and verification](docs/release.md) · [Reference research](docs/skydive-research.md) · [Skydive 架构和实测时延](docs/skydive-latency.zh-CN.md)
+**Windows x64 · Apple Silicon and Intel Mac previews** · [Releases](https://github.com/dcc-mcp/dcc-skydive/releases) · [Build and verification](docs/release.md) · [Skydive 架构和实测时延](docs/skydive-latency.zh-CN.md)
 
 ## Setup
 
