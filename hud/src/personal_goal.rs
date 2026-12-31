@@ -15,6 +15,7 @@
 //! 4. Completed tasks use explicit `UserTaskIntent::Reopen` rather than `Resume`, and a
 //!    completed task's `alias` cannot be reused for a different goal task.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use dcc_skydive::cuemesh::Client;
@@ -25,6 +26,7 @@ use personal_agent_core::http_adapter::{
 use personal_agent_core::policy::{self, Decision, Goal, PolicyOutcome, Trigger};
 use personal_agent_core::service::ServiceError;
 use serde::Serialize;
+use serde_json::{Value, json};
 
 /// Errors surfaced by the durable goal bridge.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -202,11 +204,20 @@ pub struct GoalSubmitRequest {
     pub user_task: Option<UserTaskHint>,
 }
 
+/// In-memory session record linking a user-task alias to its authoritative
+/// CueMesh `user_task_id` and originating `goal_id`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedAlias {
+    pub user_task_id: String,
+    pub goal_id: String,
+}
+
 /// Thin async-safe adapter over `personal_agent_core::http_adapter::CueMeshHttpAuthority`
 /// reusing SkyDive's authenticated loopback `Client`.
 #[derive(Clone)]
 pub struct GoalAuthority {
     config: HttpAdapterConfig,
+    client: Client,
 }
 
 impl fmt::Debug for GoalAuthority {
@@ -230,21 +241,153 @@ impl GoalAuthority {
         let config = HttpAdapterConfig::loopback(client.base_url(), agent_id, token);
         // Validate fail-closed eagerly so invalid configs never reach spawn_blocking.
         let _ = CueMeshHttpAuthority::new(config.clone())?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            client: client.clone(),
+        })
     }
 
     fn authority(&self) -> Result<CueMeshHttpAuthority, GoalError> {
         CueMeshHttpAuthority::new(self.config.clone()).map_err(GoalError::from)
     }
 
-    /// Evaluate policy first, then submit the run to CueMesh and preserve `user_task_id`.
-    pub async fn submit_goal(&self, req: GoalSubmitRequest) -> Result<GoalReceipt, GoalError> {
+    fn schedules_path(&self) -> String {
+        let base = self.config.agent_id.trim();
+        format!(
+            "/api/v1/personal/{}/schedules",
+            percent_encode_segment(base)
+        )
+    }
+
+    async fn resolve_schedule_target_dcc(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<String>, GoalError> {
+        let path = self.schedules_path();
+        let value: Value = self
+            .client
+            .get(&path)
+            .await
+            .map_err(|e| GoalError::Runtime(e.to_string()))?;
+        let target = value["schedules"].as_array().and_then(|items| {
+            items.iter().find_map(|item| {
+                if item["id"].as_str() == Some(schedule_id) {
+                    item["target_dcc"].as_str().map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        });
+        Ok(target)
+    }
+
+    async fn ensure_schedule_revision_capability(&self) -> Result<(), GoalError> {
+        let runtime: Value = self
+            .client
+            .get("/api/v1/runtime")
+            .await
+            .map_err(|e| GoalError::Runtime(e.to_string()))?;
+        match runtime["features"]["schedule_expected_revision"].as_bool() {
+            Some(true) => Ok(()),
+            Some(false) | None => Err(GoalError::Upstream(ServiceError::UnsupportedCapability {
+                capability: "schedule_expected_revision",
+                reason: "authority does not advertise schedule_expected_revision".into(),
+                applied_id: None,
+            })),
+        }
+    }
+
+    async fn resolve_submit_hint(
+        &self,
+        goal_id: &str,
+        requested: Option<&UserTaskHint>,
+        known_aliases: &HashMap<String, ObservedAlias>,
+    ) -> Result<Option<UserTaskHint>, GoalError> {
+        let Some(hint) = requested else {
+            return Ok(None);
+        };
+        let mut resolved = hint.clone();
+        let Some(alias_raw) = hint.alias.as_deref() else {
+            return Ok(Some(resolved));
+        };
+        let alias = alias_raw.trim();
+        if alias.is_empty() {
+            return Ok(Some(resolved));
+        }
+
+        // 1. Check any in-session alias ownership against authoritative CueMesh task status.
+        let key = alias.to_ascii_lowercase();
+        if let Some(observed) = known_aliases.get(&key).cloned() {
+            let this = self.clone();
+            let task_id = observed.user_task_id.clone();
+            let status = tokio::task::spawn_blocking(move || {
+                let auth = this.authority()?;
+                auth.get_user_task_status(&task_id).map_err(GoalError::from)
+            })
+            .await
+            .map_err(|e| GoalError::Runtime(e.to_string()))??;
+            let is_different_goal = observed.goal_id != goal_id;
+            let intent = select_user_task_intent(
+                status.as_deref(),
+                Some(alias),
+                Some(alias),
+                is_different_goal,
+            )?;
+            if matches!(intent, UserTaskIntent::Reopen | UserTaskIntent::Resume)
+                && !is_different_goal
+            {
+                resolved.intent = intent;
+                if resolved.target_id.is_none() {
+                    resolved.target_id = Some(observed.user_task_id);
+                }
+            }
+        }
+
+        // 2. Also inspect CueMesh's user-task list if it exposes alias fields.
+        if let Ok(list) = self.client.get::<Value>("/api/v1/user-tasks").await
+            && let Some(items) = list["items"].as_array()
+        {
+            for item in items {
+                let item_alias = item["alias"].as_str().map(str::trim);
+                if let Some(existing_alias) = item_alias
+                    && existing_alias.eq_ignore_ascii_case(alias)
+                {
+                    let item_id = item["id"].as_str();
+                    let status = item["status"].as_str();
+                    let is_different_goal = match (resolved.target_id.as_deref(), item_id) {
+                        (Some(target), Some(id)) => target != id,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    let _ = select_user_task_intent(
+                        status,
+                        Some(existing_alias),
+                        Some(alias),
+                        is_different_goal,
+                    )?;
+                }
+            }
+        }
+
+        Ok(Some(resolved))
+    }
+
+    /// Evaluate policy first, enforce completed-alias ownership, then submit
+    /// the run to CueMesh and preserve `user_task_id`.
+    pub async fn submit_goal_checked(
+        &self,
+        req: GoalSubmitRequest,
+        known_aliases: &HashMap<String, ObservedAlias>,
+    ) -> Result<GoalReceipt, GoalError> {
         let outcome = evaluate_goal_policy(&req.goal, &req.trigger);
         if outcome.decision != Decision::ProposeDelegation {
             return Err(GoalError::PolicyDenied {
                 reason: outcome.reason,
             });
         }
+        let user_task = self
+            .resolve_submit_hint(&req.goal.id, req.user_task.as_ref(), known_aliases)
+            .await?;
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
             let auth = this.authority()?;
@@ -252,12 +395,18 @@ impl GoalAuthority {
                 &req.content,
                 &req.trigger.idempotency_key,
                 Some(req.notification),
-                req.user_task.as_ref(),
+                user_task.as_ref(),
             )?;
             Ok(GoalReceipt::from_run_receipt(receipt, None))
         })
         .await
         .map_err(|e| GoalError::Runtime(e.to_string()))?
+    }
+
+    /// Evaluate policy first, then submit the run to CueMesh and preserve `user_task_id`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn submit_goal(&self, req: GoalSubmitRequest) -> Result<GoalReceipt, GoalError> {
+        self.submit_goal_checked(req, &HashMap::new()).await
     }
 
     /// Poll `GET /api/v1/runs/{run_id}` while preserving the `user_task_id`
@@ -305,16 +454,83 @@ impl GoalAuthority {
         .map_err(|e| GoalError::Runtime(e.to_string()))?
     }
 
-    /// Explicitly pause an authorized durable schedule using optimistic concurrency.
+    /// Explicitly pause an authorized durable schedule using optimistic concurrency
+    /// while preserving any existing `target_dcc` metadata that the pinned
+    /// `personal-agent-core` `ScheduleRequest` omits.
     /// Call hangup / local stop never invokes this.
     pub async fn pause_schedule(
         &self,
         mut schedule: ScheduleRequest,
         expected_revision: u64,
     ) -> Result<ScheduleRecord, GoalError> {
+        let expr = validate_cron_5_fields(&schedule.schedule_expr)?.to_string();
+        let expected = resolve_expected_revision(false, Some(expected_revision))?
+            .ok_or(GoalError::MissingExpectedRevision)?;
+        schedule.schedule_expr = expr;
         schedule.enabled = false;
-        self.save_schedule(schedule, false, Some(expected_revision))
+
+        let existing_target_dcc = self.resolve_schedule_target_dcc(&schedule.id).await?;
+        if existing_target_dcc.is_none() {
+            return self.save_schedule(schedule, false, Some(expected)).await;
+        }
+
+        // Preserve `target_dcc` while keeping CueMesh's `expected_revision` guard
+        // and fail-closed capability preflight.
+        self.ensure_schedule_revision_capability().await?;
+        let url = format!(
+            "{}{}",
+            self.config.base_url.trim_end_matches('/'),
+            self.schedules_path()
+        );
+        let body = json!({
+            "id": schedule.id,
+            "name": schedule.name,
+            "schedule_expr": schedule.schedule_expr,
+            "prompt": schedule.prompt,
+            "enabled": false,
+            "expected_revision": expected,
+            "target_dcc": existing_target_dcc,
+        });
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(self.config.timeout)
+            .build()
+            .map_err(|e| GoalError::Runtime(e.to_string()))?;
+        let resp = http
+            .post(&url)
+            .bearer_auth(&self.config.bearer_token)
+            .json(&body)
+            .send()
             .await
+            .map_err(|e| GoalError::Runtime(e.to_string()))?;
+        let status = resp.status();
+        let payload: Value = resp.json().await.unwrap_or(Value::Null);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(GoalError::Upstream(ServiceError::Unauthorized {
+                reason: payload["error"]
+                    .as_str()
+                    .unwrap_or("unauthorized")
+                    .to_string(),
+            }));
+        }
+        if status == reqwest::StatusCode::CONFLICT {
+            let current = payload["revision"].as_u64().unwrap_or(0);
+            let reason = payload["error"]
+                .as_str()
+                .unwrap_or("revision conflict")
+                .to_string();
+            return Err(GoalError::Upstream(ServiceError::RevisionConflict {
+                expected,
+                current,
+                reason,
+            }));
+        }
+        if !status.is_success() {
+            return Err(GoalError::Runtime(format!(
+                "schedule pause failed with HTTP {status}"
+            )));
+        }
+        parse_schedule_record(&payload, &schedule.id)
     }
 
     /// Manually trigger a durable schedule with an explicit `expected_revision`.
@@ -336,7 +552,8 @@ impl GoalAuthority {
     }
 
     /// Explicitly cancel an authorized durable run via CueMesh `steer_stop`
-    /// (falling back to `cancel_run`). Call hangup never invokes this.
+    /// (falling back to `cancel_run` only on transport/endpoint error, never
+    /// when CueMesh explicitly refuses the stop). Call hangup never invokes this.
     pub async fn cancel_run(
         &self,
         run_id: String,
@@ -346,7 +563,19 @@ impl GoalAuthority {
         tokio::task::spawn_blocking(move || {
             let auth = this.authority()?;
             match auth.steer_stop(&run_id, idempotency_key.as_deref()) {
-                Ok(receipt) => Ok(receipt.control.and_then(|c| c.status).or(receipt.outcome)),
+                Ok(receipt) => {
+                    if receipt.outcome.as_deref() == Some("refused") {
+                        let reason = receipt
+                            .control
+                            .as_ref()
+                            .and_then(|c| c.reason.as_deref())
+                            .unwrap_or("steer stop refused");
+                        return Err(GoalError::Upstream(ServiceError::Conflict {
+                            reason: format!("cannot cancel `{run_id}`: {reason}"),
+                        }));
+                    }
+                    Ok(receipt.control.and_then(|c| c.status).or(receipt.outcome))
+                }
                 Err(_) => {
                     let receipt = auth.cancel_run(&run_id)?;
                     Ok(receipt.status)
@@ -366,7 +595,31 @@ impl GoalAuthority {
         existing_status: &str,
         alias: Option<String>,
     ) -> Result<GoalReceipt, GoalError> {
-        let intent = select_user_task_intent(Some(existing_status), None, alias.as_deref(), false)?;
+        let task_path = format!(
+            "/api/v1/user-tasks/{}",
+            percent_encode_segment(&user_task_id)
+        );
+        let task_detail = self.client.get::<Value>(&task_path).await.ok();
+        let auth_status = task_detail.as_ref().and_then(|v| {
+            v["task"]["status"]
+                .as_str()
+                .or_else(|| v["status"].as_str())
+        });
+        let auth_alias = task_detail
+            .as_ref()
+            .and_then(|v| v["task"]["alias"].as_str().or_else(|| v["alias"].as_str()));
+        let is_different_goal = match (auth_alias, alias.as_deref()) {
+            (Some(existing), Some(requested)) => {
+                !existing.trim().eq_ignore_ascii_case(requested.trim())
+            }
+            _ => false,
+        };
+        let intent = select_user_task_intent(
+            auth_status.or(Some(existing_status)),
+            auth_alias,
+            alias.as_deref(),
+            is_different_goal,
+        )?;
         let hint = UserTaskHint {
             intent,
             alias,
@@ -411,6 +664,42 @@ impl GoalAuthority {
         .await
         .map_err(|e| GoalError::Runtime(e.to_string()))?
     }
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_schedule_record(payload: &Value, schedule_id: &str) -> Result<ScheduleRecord, GoalError> {
+    let item = payload["schedules"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["id"].as_str() == Some(schedule_id)))
+        .ok_or_else(|| {
+            GoalError::Runtime(format!(
+                "paused schedule `{schedule_id}` missing from response"
+            ))
+        })?;
+    Ok(ScheduleRecord {
+        id: item["id"].as_str().unwrap_or(schedule_id).to_string(),
+        name: item["name"].as_str().unwrap_or_default().to_string(),
+        schedule_expr: item["schedule_expr"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        prompt: item["prompt"].as_str().unwrap_or_default().to_string(),
+        enabled: item["enabled"].as_bool().unwrap_or(false),
+        revision: item["revision"].as_u64(),
+        last_run_id: item["last_run_id"].as_str().map(str::to_string),
+        run_count: item["run_count"].as_u64(),
+    })
 }
 
 #[cfg(test)]
@@ -568,8 +857,11 @@ mod tests {
         struct State {
             revision: u64,
             enabled: bool,
+            target_dcc: Option<String>,
             run_seq: u64,
             inbox: usize,
+            refuse_next_stop: bool,
+            fallback_cancels: usize,
             runs: std::collections::HashMap<String, (String, String)>,
             idem: std::collections::HashMap<String, String>,
         }
@@ -578,6 +870,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(State {
             enabled: true,
+            target_dcc: Some("blender".into()),
             ..Default::default()
         }));
         let server_state = Arc::clone(&state);
@@ -670,7 +963,7 @@ mod tests {
                                     .to_string();
                                 let silent = parsed["notification"].as_str() == Some("silent");
                                 if !silent {
-                                    // Non-silent completions remain tracked without growing silent inbox.
+                                    st.inbox += 1;
                                 }
                                 st.runs.insert(run_id.clone(), (intent, "completed".into()));
                                 if !idem_key.is_empty() {
@@ -704,10 +997,34 @@ mod tests {
                                 }),
                             )
                         }
+                        ("GET", "/api/v1/user-tasks") => (
+                            "200 OK",
+                            serde_json::json!({
+                                "items": [{
+                                    "id": "ut-1",
+                                    "status": "completed"
+                                }],
+                                "limit": 30,
+                                "offset": 0
+                            }),
+                        ),
                         ("GET", "/api/v1/user-tasks/ut-1") => (
                             "200 OK",
                             serde_json::json!({"task": {"id": "ut-1", "status": "completed"}}),
                         ),
+                        ("POST", p) if p.starts_with("/api/v1/runs/") && p.ends_with("/cancel") => {
+                            st.fallback_cancels += 1;
+                            let run_id = p
+                                .trim_start_matches("/api/v1/runs/")
+                                .trim_end_matches("/cancel");
+                            if let Some(entry) = st.runs.get_mut(run_id) {
+                                entry.1 = "cancelled".into();
+                            }
+                            (
+                                "200 OK",
+                                serde_json::json!({"run_id": run_id, "status": "cancelled"}),
+                            )
+                        }
                         ("POST", p)
                             if p.starts_with("/api/v1/personal/codex/runs/")
                                 && p.ends_with("/steer") =>
@@ -715,17 +1032,34 @@ mod tests {
                             let run_id = p
                                 .trim_start_matches("/api/v1/personal/codex/runs/")
                                 .trim_end_matches("/steer");
-                            if let Some(entry) = st.runs.get_mut(run_id) {
-                                entry.1 = "cancelled".into();
+                            if st.refuse_next_stop {
+                                st.refuse_next_stop = false;
+                                (
+                                    "202 Accepted",
+                                    serde_json::json!({
+                                        "outcome": "refused",
+                                        "cancelled_previous": false,
+                                        "control": {
+                                            "action": "stop",
+                                            "status": "refused",
+                                            "run_id": run_id,
+                                            "reason": "run already completed"
+                                        }
+                                    }),
+                                )
+                            } else {
+                                if let Some(entry) = st.runs.get_mut(run_id) {
+                                    entry.1 = "cancelled".into();
+                                }
+                                (
+                                    "200 OK",
+                                    serde_json::json!({
+                                        "outcome": "stopped",
+                                        "cancelled_previous": true,
+                                        "control": { "action": "stop", "status": "cancelled", "run_id": run_id }
+                                    }),
+                                )
                             }
-                            (
-                                "200 OK",
-                                serde_json::json!({
-                                    "outcome": "stopped",
-                                    "cancelled_previous": true,
-                                    "control": { "action": "stop", "status": "cancelled", "run_id": run_id }
-                                }),
-                            )
                         }
                         ("GET", "/api/v1/personal/codex/schedules") => {
                             let list = if st.revision == 0 {
@@ -736,6 +1070,7 @@ mod tests {
                                     "name": "Daily Check",
                                     "schedule_expr": "0 9 * * 1-5",
                                     "prompt": "Check scene",
+                                    "target_dcc": st.target_dcc,
                                     "enabled": st.enabled,
                                     "revision": st.revision
                                 })]
@@ -756,6 +1091,8 @@ mod tests {
                             } else {
                                 st.revision += 1;
                                 st.enabled = parsed["enabled"].as_bool().unwrap_or(true);
+                                // Match CueMesh aad6388d: omitted target_dcc clears stored value.
+                                st.target_dcc = parsed["target_dcc"].as_str().map(str::to_string);
                                 (
                                     "200 OK",
                                     serde_json::json!({
@@ -764,6 +1101,7 @@ mod tests {
                                             "name": parsed["name"],
                                             "schedule_expr": parsed["schedule_expr"],
                                             "prompt": parsed["prompt"],
+                                            "target_dcc": st.target_dcc,
                                             "enabled": st.enabled,
                                             "revision": st.revision
                                         }]
@@ -821,7 +1159,23 @@ mod tests {
         let client_a = Client::new(&url, "owner-token-a").unwrap();
         let auth_a = GoalAuthority::from_client(&client_a, "codex").unwrap();
 
-        // 1. Submit goal -> real receipt + Idempotency-Key dedup + silent inbox unchanged.
+        // 1a. Positive control: non-silent completion produces exactly 1 inbox item.
+        let mut non_silent_trigger = sample_trigger();
+        non_silent_trigger.idempotency_key = "idem-nonsilent".into();
+        let r_ctrl = auth_a
+            .submit_goal(GoalSubmitRequest {
+                goal: sample_goal(),
+                trigger: non_silent_trigger,
+                content: "initial non-silent check".into(),
+                notification: notification_mode_for_evidence(false),
+                user_task: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_ctrl.run_id, "run-1");
+        assert_eq!(auth_a.inbox_count().await.unwrap(), 1);
+
+        // 1b. Submit silent goal -> real receipt + Idempotency-Key dedup + inbox stays at 1.
         let r1 = auth_a
             .submit_goal(GoalSubmitRequest {
                 goal: sample_goal(),
@@ -832,7 +1186,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(r1.run_id, "run-1");
+        assert_eq!(r1.run_id, "run-2");
         assert_eq!(r1.user_task_id.as_deref(), Some("ut-1"));
         assert_eq!(r1.session_id.as_deref(), Some("sess-1"));
         let r1_dup = auth_a
@@ -846,7 +1200,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r1_dup.run_id, r1.run_id);
-        assert_eq!(auth_a.inbox_count().await.unwrap(), 0);
+        assert_eq!(auth_a.inbox_count().await.unwrap(), 1);
 
         // 2. Refresh preserves POST user_task_id even when GET /api/v1/runs/{id} omits it.
         let refreshed = auth_a.refresh_receipt(&r1).await.unwrap();
@@ -866,9 +1220,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created.revision, Some(1));
+        // Seed target_dcc directly on the server (simulating an existing DCC-bound schedule).
+        state.lock().unwrap().target_dcc = Some("blender".into());
         let paused = auth_a.pause_schedule(sched.clone(), 1).await.unwrap();
         assert_eq!(paused.revision, Some(2));
         assert!(!paused.enabled);
+        assert_eq!(
+            state.lock().unwrap().target_dcc.as_deref(),
+            Some("blender"),
+            "pause_schedule must preserve existing target_dcc"
+        );
 
         assert!(matches!(
             auth_a.save_schedule(sched, false, Some(1)).await,
@@ -887,7 +1248,58 @@ mod tests {
         assert_eq!(list[0].revision, Some(2));
         assert!(!list[0].enabled);
 
-        // 5. Explicit cancel + reopen generates a new run_id.
+        // 5a. Refused stop returns Conflict error with reason and never falls back to cancel_run.
+        state.lock().unwrap().refuse_next_stop = true;
+        let refused = auth_b
+            .cancel_run(r1.run_id.clone(), Some("stop-refused".into()))
+            .await;
+        match refused {
+            Err(GoalError::Upstream(ServiceError::Conflict { reason })) => {
+                assert!(
+                    reason.contains("run already completed"),
+                    "expected control.reason in error, got: {reason}"
+                );
+            }
+            other => panic!("expected Conflict error for refused stop, got: {other:?}"),
+        }
+        assert_eq!(state.lock().unwrap().fallback_cancels, 0);
+
+        // 5b. Completed-alias guard blocks a different goal at the submit boundary.
+        let mut known_aliases = HashMap::new();
+        known_aliases.insert(
+            "daily".to_string(),
+            ObservedAlias {
+                user_task_id: "ut-1".into(),
+                goal_id: "goal-1".into(),
+            },
+        );
+        let mut other_goal = sample_goal();
+        other_goal.id = "goal-2".into();
+        let mut other_trigger = sample_trigger();
+        other_trigger.goal_id = "goal-2".into();
+        other_trigger.idempotency_key = "idem-alias-reuse".into();
+        assert!(matches!(
+            auth_b
+                .submit_goal_checked(
+                    GoalSubmitRequest {
+                        goal: other_goal,
+                        trigger: other_trigger,
+                        content: "unrelated goal".into(),
+                        notification: NotificationMode::Default,
+                        user_task: Some(UserTaskHint {
+                            intent: UserTaskIntent::New,
+                            alias: Some("DAILY".into()),
+                            target_id: None,
+                            summary: None,
+                        }),
+                    },
+                    &known_aliases,
+                )
+                .await,
+            Err(GoalError::CompletedAliasReuse(_))
+        ));
+
+        // 5c. Explicit cancel + reopen generates a new run_id.
         let cancelled = auth_b
             .cancel_run(r1.run_id.clone(), Some("stop-1".into()))
             .await

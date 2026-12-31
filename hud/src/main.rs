@@ -388,6 +388,8 @@ struct App {
     schedules: Vec<dcc_skydive::cuemesh::ScheduleItem>,
     pending_fired_schedules: std::collections::HashMap<String, dcc_skydive::cuemesh::ScheduleItem>,
     schedule_listener_started: bool,
+    goal_aliases:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, personal_goal::ObservedAlias>>>,
     desktop_guide: Option<guide_overlay::DesktopGuideWriter>,
     desktop_guide_clear_at: Option<Instant>,
     screen_note_until: Option<Instant>,
@@ -2500,8 +2502,13 @@ impl App {
                 } else {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
+                    let goal_aliases = Arc::clone(&self.goal_aliases);
                     let emit = self.callback(Lane::Schedule);
                     tokio::spawn(async move {
+                        let observed_alias = alias.clone();
+                        let observed_goal_id = goal_id.clone();
+                        let known_aliases =
+                            goal_aliases.lock().map(|m| m.clone()).unwrap_or_default();
                         let result = async {
                             let client = host.connect().await?;
                             let authority =
@@ -2526,24 +2533,44 @@ impl App {
                                 summary: None,
                             });
                             authority
-                                .submit_goal(personal_goal::GoalSubmitRequest {
-                                    goal,
-                                    trigger,
-                                    content,
-                                    notification: personal_goal::notification_mode_for_evidence(
-                                        silent,
-                                    ),
-                                    user_task,
-                                })
+                                .submit_goal_checked(
+                                    personal_goal::GoalSubmitRequest {
+                                        goal,
+                                        trigger,
+                                        content,
+                                        notification: personal_goal::notification_mode_for_evidence(
+                                            silent,
+                                        ),
+                                        user_task,
+                                    },
+                                    &known_aliases,
+                                )
                                 .await
                                 .map_err(anyhow::Error::from)
                         }
                         .await;
                         match result {
-                            Ok(receipt) => emit(json!({
-                                "op": "goal_receipt",
-                                "receipt": receipt,
-                            })),
+                            Ok(receipt) => {
+                                if let (Some(a), Some(task_id)) =
+                                    (observed_alias.as_deref(), receipt.user_task_id.as_deref())
+                                {
+                                    let key = a.trim().to_ascii_lowercase();
+                                    if !key.is_empty()
+                                        && let Ok(mut map) = goal_aliases.lock()
+                                    {
+                                        map.entry(key).or_insert_with(|| {
+                                            personal_goal::ObservedAlias {
+                                                user_task_id: task_id.to_string(),
+                                                goal_id: observed_goal_id,
+                                            }
+                                        });
+                                    }
+                                }
+                                emit(json!({
+                                    "op": "goal_receipt",
+                                    "receipt": receipt,
+                                }))
+                            }
                             Err(err) => emit(json!({
                                 "op": "warning",
                                 "message": format!("{err:#}"),
@@ -4552,6 +4579,7 @@ fn main() -> Result<()> {
         schedules: Vec::new(),
         pending_fired_schedules: std::collections::HashMap::new(),
         schedule_listener_started: false,
+        goal_aliases: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         desktop_guide: None,
         desktop_guide_clear_at: None,
         screen_note_until: None,
