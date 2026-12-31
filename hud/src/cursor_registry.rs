@@ -202,7 +202,11 @@ impl CursorRegistry {
     }
 
     /// Resolve a profile key and logical state without loading asset bytes.
-    pub fn resolve_state(&self, profile_key: &str, logical_state: &str) -> Option<ResolvedCursorState> {
+    pub fn resolve_state(
+        &self,
+        profile_key: &str,
+        logical_state: &str,
+    ) -> Option<ResolvedCursorState> {
         let role = self.contract.roles.get(profile_key)?;
         let slot = role.states.get(logical_state)?;
 
@@ -266,7 +270,12 @@ impl CursorRegistry {
     pub fn build_overlay_payload(&self, requested_profile: Option<&str>) -> Option<Value> {
         let profile_key = requested_profile
             .filter(|k| self.contract.roles.contains_key(*k))
-            .or_else(|| self.contract.roles.contains_key("classic").then_some("classic"))
+            .or_else(|| {
+                self.contract
+                    .roles
+                    .contains_key("classic")
+                    .then_some("classic")
+            })
             .or_else(|| self.contract.roles.keys().next().map(String::as_str))?;
         let role = self.contract.roles.get(profile_key)?;
 
@@ -276,11 +285,11 @@ impl CursorRegistry {
         let takeover_data_url = png_data_url(&takeover_bytes);
 
         let mut assets = serde_json::Map::new();
-        assets.insert("takeover".to_owned(), Value::String(takeover_data_url));
         for (slot, asset_ref) in role.asset_map() {
             let bytes = self.load_verified_png(asset_ref).ok()?;
             assets.insert(slot.clone(), Value::String(png_data_url(&bytes)));
         }
+        assets.insert("takeover".to_owned(), Value::String(takeover_data_url));
 
         let states: serde_json::Map<String, Value> = role
             .states
@@ -320,6 +329,7 @@ pub fn initial_overlay_payload_json() -> String {
     CursorRegistry::load_from_env()
         .and_then(|registry| registry.build_overlay_payload(requested.as_deref()))
         .and_then(|value| serde_json::to_string(&value).ok())
+        .map(|json| json.replace('<', "\\u003c"))
         .unwrap_or_else(|| "null".to_owned())
 }
 
@@ -393,7 +403,11 @@ fn validate_contract(contract: &CursorContract) -> Result<()> {
     );
     for required in REQUIRED_RUNTIME_ACTIONS {
         ensure!(
-            contract.state_contract.runtime_actions.iter().any(|s| s == required),
+            contract
+                .state_contract
+                .runtime_actions
+                .iter()
+                .any(|s| s == required),
             "missing required runtime action in contract: {required}"
         );
     }
@@ -614,11 +628,18 @@ mod tests {
         assert_eq!(takeover.slot, "takeover");
         assert_eq!(takeover.logical_anchor, [4, 4]);
 
-        let payload = registry.build_overlay_payload(Some("future-custom")).unwrap();
+        let payload = registry
+            .build_overlay_payload(Some("future-custom"))
+            .unwrap();
         assert_eq!(payload["profile"]["key"], "future-custom");
         assert_eq!(payload["logicalAnchor"], json!([4, 4]));
         assert_eq!(payload["clickPoseMs"], 150);
-        assert!(payload["assets"]["takeover"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(
+            payload["assets"]["takeover"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
 
         let _ = fs::remove_dir_all(root);
     }
@@ -669,14 +690,29 @@ mod tests {
 
     #[test]
     fn maps_overlay_phases_without_faking_done_or_failed() {
-        assert_eq!(map_overlay_phase_to_cursor_state("thinking", None), "observe");
-        assert_eq!(map_overlay_phase_to_cursor_state("preview", None), "waiting");
-        assert_eq!(map_overlay_phase_to_cursor_state("acting", Some("drag")), "drag");
-        assert_eq!(map_overlay_phase_to_cursor_state("acting", Some("click")), "click");
+        assert_eq!(
+            map_overlay_phase_to_cursor_state("thinking", None),
+            "observe"
+        );
+        assert_eq!(
+            map_overlay_phase_to_cursor_state("preview", None),
+            "waiting"
+        );
+        assert_eq!(
+            map_overlay_phase_to_cursor_state("acting", Some("drag")),
+            "drag"
+        );
+        assert_eq!(
+            map_overlay_phase_to_cursor_state("acting", Some("click")),
+            "click"
+        );
         assert_eq!(map_overlay_phase_to_cursor_state("acting", None), "app");
         assert_eq!(map_overlay_phase_to_cursor_state("step_done", None), "done");
         assert_eq!(map_overlay_phase_to_cursor_state("done", None), "done");
         assert_eq!(map_overlay_phase_to_cursor_state("error", None), "failed");
-        assert_eq!(map_overlay_phase_to_cursor_state("takeover", Some("drag")), "takeover");
+        assert_eq!(
+            map_overlay_phase_to_cursor_state("takeover", Some("drag")),
+            "takeover"
+        );
     }
 }
