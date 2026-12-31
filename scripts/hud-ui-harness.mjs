@@ -436,6 +436,33 @@ const EVENT_REPLAY_SCENARIOS = [
       return null;
     })()`,
   },
+  {
+    id: '07-human-takeover-pause-and-resume',
+    label: 'Human Mouse Takeover Shows Amber Dynamic Island & Inline Follow-Up Resume Card',
+    steps: [
+      { recv: { op: 'computer_bound', name: 'notepad.exe', pid: 4040, binding: 'provider=dcc-cua runtime=0.4.3 pid=4040 hwnd=9910' } },
+      { recv: { op: 'exec_island', active: true } },
+      { recv: { op: 'human_takeover_paused', id: 'tk-101', app: 'notepad.exe', step: '输入第 2 行审核项', message: '检测到你手动移动鼠标，已自动暂停，避免抢控' } },
+      { js: `(() => {
+        const card = document.getElementById('takeoverCard');
+        const island = document.getElementById('execIsland');
+        const inp = document.getElementById('takeoverInput');
+        window.__takeoverCheck = {
+          cardVisible: !!card && !card.hidden,
+          islandState: island?.dataset?.state || '',
+          resumeVisible: !document.getElementById('execResume')?.hidden,
+        };
+        if (inp) inp.value = '保留我刚加的第 2.5 行';
+      })()` },
+    ],
+    verifyJs: `(() => {
+      const c = window.__takeoverCheck || {};
+      if (!c.cardVisible) return 'Expected #takeoverCard to be visible during human_takeover_paused';
+      if (c.islandState !== 'paused') return 'Expected #execIsland[data-state=paused], got ' + c.islandState;
+      if (!c.resumeVisible) return 'Expected #execResume quick button to be visible';
+      return null;
+    })()`,
+  },
 ];
 
 async function main() {

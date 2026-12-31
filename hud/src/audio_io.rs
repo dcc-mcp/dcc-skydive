@@ -76,6 +76,7 @@ pub(crate) struct Conditioner {
     hp_prev_in: f32,
     hp_prev_out: f32,
     mode: DownmixMode,
+    voice: personal_agent_core::voice::VoiceAudioConditioner,
 }
 
 impl Conditioner {
@@ -97,6 +98,7 @@ impl Conditioner {
             } else {
                 DownmixMode::StereoAverage
             },
+            voice: personal_agent_core::voice::VoiceAudioConditioner::default(),
         }
     }
 
@@ -144,6 +146,12 @@ impl Conditioner {
         self.hp_prev_in = sample;
         self.hp_prev_out = if out.is_finite() { out } else { 0.0 };
         self.hp_prev_out.clamp(-1.0, 1.0)
+    }
+
+    /// Apply gentle speech-band AGC + silence noise gate to one 20 ms frame via
+    /// the shared `personal-agent-core::voice::VoiceAudioConditioner`.
+    pub fn condition_speech_frame(&mut self, block: &mut [f32]) {
+        self.voice.condition_frame(block);
     }
 }
 
@@ -310,7 +318,8 @@ where
                     chunk.push(conditioner.highpass(resampled));
                     if chunk.len() == FRAME {
                         downmix.store(conditioner.mode().as_u8(), Ordering::Relaxed);
-                        let block = std::mem::replace(&mut chunk, Vec::with_capacity(FRAME));
+                        let mut block = std::mem::replace(&mut chunk, Vec::with_capacity(FRAME));
+                        conditioner.condition_speech_frame(&mut block);
                         // A gap might change the meaning of a command. Discard the whole turn.
                         match tx.try_send(block) {
                             Ok(()) => (),
@@ -501,6 +510,29 @@ mod tests {
             }
         }
         assert!(peak > 0.42, "speech tone over-attenuated: {peak}");
+    }
+
+    #[test]
+    fn conditioner_noise_gate_silences_hum_and_agc_boosts_quiet_speech() {
+        let mut cond = Conditioner::new(1);
+        let mut noise = vec![0.0008_f32; FRAME];
+        cond.condition_speech_frame(&mut noise);
+        assert!(rms(&noise) < 1e-6, "low-level hum must be gated to silence");
+
+        // Quiet RDP speech (~0.008 RMS) should be smoothly boosted without clipping
+        let mut boosted_rms = 0.0f32;
+        for _ in 0..16 {
+            let mut quiet: Vec<f32> = (0..FRAME)
+                .map(|i| (i as f32 * 0.08).sin() * 0.011)
+                .collect();
+            cond.condition_speech_frame(&mut quiet);
+            boosted_rms = rms(&quiet);
+            assert!(quiet.iter().all(|&s| s.abs() <= 1.0));
+        }
+        assert!(
+            boosted_rms > 0.025,
+            "quiet remote speech should be boosted by AGC: {boosted_rms}"
+        );
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 opus = "0.3.1"
+openh264 = "0.9.10"
 webrtc = "=0.21.4"
 rtc = "=0.21.4"
 async-trait = "0.1"
@@ -31,11 +32,17 @@ bytes = "1"
 anyhow = "1"
 global-hotkey = "=0.11.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+guidekit = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
+guidekit-client = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
+guidekit-overlay = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
+cuemesh-sdk = { git = "https://github.com/dcc-mcp/cuemesh.git", rev = "540757794446e4a11c8a2730ef56b5acbb106511" }
+personal-agent-core = { git = "https://github.com/dcc-mcp/personal-agent.git", rev = "7c1e2d4181be4139f2e1b6c78b5182dbac7633ec", default-features = false, features = ["voice"] }
 
 [build-dependencies]
 winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+dcc-cua-sdk = { git = "https://github.com/dcc-mcp/dcc-cua.git", rev = "f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac" }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

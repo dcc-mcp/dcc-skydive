@@ -92,6 +92,10 @@ pub struct DesktopTarget {
 pub struct Model {
     pub(crate) value: String,
     pub(crate) label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) default_effort: String,
 }
 /// Only public catalog fields are deserialized. Do not open credential or config files.
 fn load_model_catalog_file(path: &std::path::Path) -> Vec<Model> {
@@ -106,6 +110,10 @@ fn load_model_catalog_file(path: &std::path::Path) -> Vec<Model> {
         display_name: String,
         #[serde(default)]
         visibility: String,
+        #[serde(default)]
+        default_reasoning_level: String,
+        #[serde(default)]
+        supported_reasoning_levels: Vec<Value>,
     }
     let Ok(file) = std::fs::File::open(path) else {
         return vec![];
@@ -123,15 +131,102 @@ fn load_model_catalog_file(path: &std::path::Path) -> Vec<Model> {
                 && m.slug.len() <= 200
         })
         .take(128)
-        .map(|m| Model {
-            label: if m.display_name.is_empty() {
-                m.slug.clone()
+        .map(|m| {
+            let mut efforts = Vec::new();
+            for item in &m.supported_reasoning_levels {
+                let Some(raw) = item.as_str().or_else(|| item["effort"].as_str()) else {
+                    continue;
+                };
+                let effort = raw.trim();
+                if !effort.is_empty()
+                    && effort.len() <= 64
+                    && !efforts.iter().any(|existing: &String| existing == effort)
+                {
+                    efforts.push(effort.to_owned());
+                }
+            }
+            let default_effort = m.default_reasoning_level.trim();
+            let default_effort = if default_effort.len() <= 64 {
+                default_effort.to_owned()
             } else {
-                m.display_name
-            },
-            value: m.slug,
+                String::new()
+            };
+            Model {
+                label: if m.display_name.is_empty() {
+                    m.slug.clone()
+                } else {
+                    m.display_name
+                },
+                value: m.slug,
+                efforts,
+                default_effort,
+            }
         })
         .collect()
+}
+
+pub(crate) fn sanitize_codex_effort_with_models(
+    model: &str,
+    effort: &str,
+    models: &[Model],
+) -> String {
+    if model.is_empty() || effort.is_empty() {
+        return effort.to_owned();
+    }
+    if let Some(entry) = models.iter().find(|m| m.value == model)
+        && !entry.efforts.is_empty()
+        && !entry.efforts.iter().any(|supported| supported == effort)
+    {
+        return String::new();
+    }
+    effort.to_owned()
+}
+
+pub(crate) fn sanitize_codex_effort(model: &str, effort: &str) -> String {
+    if model.is_empty() || effort.is_empty() {
+        return effort.to_owned();
+    }
+    sanitize_codex_effort_with_models(model, effort, &local_models())
+}
+
+fn configured_model_catalog_path(codex_home: &std::path::Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
+    let mut in_table = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_table = true;
+            continue;
+        }
+        if in_table {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("model_catalog_json") else {
+            continue;
+        };
+        let Some(rhs) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let val = rhs.trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.split('"').next())
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.split('\'').next()))?;
+        let cleaned = unquoted.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(cleaned);
+        return Some(if path.is_absolute() {
+            path
+        } else {
+            codex_home.join(path)
+        });
+    }
+    None
 }
 
 pub(crate) fn local_models() -> Vec<Model> {
@@ -146,10 +241,13 @@ pub(crate) fn local_models() -> Vec<Model> {
     };
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    // Prefer custom/gateway desktop catalog (e.g. magpie-desktop-models.json)
-    // alongside Codex's default models_cache.json, deduplicating by slug.
-    for filename in ["magpie-desktop-models.json", "models_cache.json"] {
-        for model in load_model_catalog_file(&home.join(filename)) {
+    let mut candidates = Vec::new();
+    if let Some(custom) = configured_model_catalog_path(&home) {
+        candidates.push(custom);
+    }
+    candidates.push(home.join("models_cache.json"));
+    for path in candidates {
+        for model in load_model_catalog_file(&path) {
             if seen.insert(model.value.clone()) {
                 out.push(model);
             }
@@ -351,14 +449,33 @@ impl Host {
         {
             for model in &desktop.models {
                 if !model.value.is_empty() && model.value != "default" && model.value.len() <= 200 {
-                    models.push(json!({"value":model.value,"label":model.label,"provider":id}));
+                    let mut entry = json!({"value":model.value,"label":model.label,"provider":id});
+                    if !model.efforts.is_empty() {
+                        entry["efforts"] = json!(model.efforts);
+                    }
+                    if !model.default_effort.is_empty() {
+                        entry["default_effort"] = json!(model.default_effort);
+                    }
+                    models.push(entry);
                 }
             }
         }
+        let local_codex = if id == "codex" {
+            local_models()
+        } else {
+            Vec::new()
+        };
         if self.desktop.is_none() && id == "codex" {
-            for item in local_models() {
+            for item in &local_codex {
                 if !models.iter().any(|m| m["value"] == item.value) {
-                    models.push(json!({"value":item.value,"label":item.label,"provider":id}));
+                    let mut entry = json!({"value":item.value,"label":item.label,"provider":id});
+                    if !item.efforts.is_empty() {
+                        entry["efforts"] = json!(item.efforts);
+                    }
+                    if !item.default_effort.is_empty() {
+                        entry["default_effort"] = json!(item.default_effort);
+                    }
+                    models.push(entry);
                 }
             }
         }
@@ -377,6 +494,27 @@ impl Host {
         }
         if !chosen.model.is_empty() && !models.iter().any(|m| m["value"] == chosen.model) {
             models.push(json!({"value":chosen.model,"label":chosen.model,"provider":id}));
+        }
+        if !local_codex.is_empty() {
+            for entry in &mut models {
+                let Some(val) = entry["value"].as_str() else {
+                    continue;
+                };
+                if let Some(meta) = local_codex.iter().find(|m| m.value == val) {
+                    if entry["efforts"]
+                        .as_array()
+                        .is_none_or(|items| items.is_empty())
+                        && !meta.efforts.is_empty()
+                    {
+                        entry["efforts"] = json!(meta.efforts);
+                    }
+                    if entry["default_effort"].as_str().is_none_or(str::is_empty)
+                        && !meta.default_effort.is_empty()
+                    {
+                        entry["default_effort"] = json!(meta.default_effort);
+                    }
+                }
+            }
         }
         let pick = |key: &str| -> Value {
             let from_options = &o[key];
@@ -399,6 +537,205 @@ impl Host {
             "catalog_source": if unified.is_some() { "cuemesh_catalog" } else { "run_options" },
         }))
     }
+
+    /// Tier-0 CueMesh App Registry alias lookup (`cuemesh.app-registry.v1`).
+    /// Returns prioritized canonical name + aliases when an authenticated
+    /// registration matches `query`, or empty when offline / unregistered.
+    pub async fn resolve_registered_app(&self, query: &str) -> Vec<String> {
+        let trimmed = query.trim();
+        if local_only() || trimmed.is_empty() || trimmed.len() > 128 {
+            return Vec::new();
+        }
+        let Ok(Ok(client)) =
+            tokio::time::timeout(Duration::from_millis(1200), self.connect()).await
+        else {
+            return Vec::new();
+        };
+        let path = format!(
+            "/api/v1/app-registry/apps?alias={}",
+            percent_encode_query(trimmed)
+        );
+        let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_millis(1200), client.get::<Value>(&path)).await
+        else {
+            return Vec::new();
+        };
+        let Some(resolved) = resp.get("resolved").filter(|v| v.is_object()) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        let mut push_name = |raw: &str| {
+            let s = raw.trim();
+            if !s.is_empty()
+                && s.len() <= 128
+                && !s.chars().any(char::is_control)
+                && !names
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(s))
+            {
+                names.push(s.to_owned());
+            }
+        };
+        if let Some(name) = resolved["name"].as_str() {
+            push_name(name);
+        }
+        if let Some(aliases) = resolved["aliases"].as_array() {
+            for alias in aliases {
+                if let Some(s) = alias.as_str() {
+                    push_name(s);
+                }
+            }
+        }
+        if !names.is_empty() {
+            crate::diag::record(
+                "app.cuemesh_registry_resolved",
+                json!({
+                    "query": crate::diag::preview(trimmed, 80),
+                    "app_id": resolved["id"],
+                    "resolved_name": names.first(),
+                    "candidates": names.len(),
+                }),
+            );
+        }
+        names
+    }
+
+    /// Query CueMesh's live DCC instance registry (`/api/v1/dcc/instances`)
+    /// for an already-running GUI host matching any candidate name so we
+    /// activate it directly instead of spawning a redundant copy.
+    pub async fn live_dcc_instance_pid(&self, candidates: &[String]) -> Option<u32> {
+        if local_only() || candidates.is_empty() {
+            return None;
+        }
+        let Ok(Ok(client)) = tokio::time::timeout(Duration::from_millis(900), self.connect()).await
+        else {
+            return None;
+        };
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_millis(900),
+            client.get::<Value>("/api/v1/dcc/instances"),
+        )
+        .await
+        else {
+            return None;
+        };
+        let targets: Vec<String> = candidates
+            .iter()
+            .map(|c| crate::decision::process(c))
+            .filter(|p| !p.is_empty())
+            .collect();
+        for inst in resp["instances"].as_array().into_iter().flatten() {
+            let is_gui = inst["instance_type"]
+                .as_str()
+                .is_none_or(|t| t.eq_ignore_ascii_case("gui"));
+            if !is_gui {
+                continue;
+            }
+            let Some(pid) = inst["host_pid"]
+                .as_u64()
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p != 0)
+            else {
+                continue;
+            };
+            let app_key = inst["app"]
+                .as_str()
+                .map(crate::decision::process)
+                .unwrap_or_default();
+            let label_key = inst["label"]
+                .as_str()
+                .map(crate::decision::process)
+                .unwrap_or_default();
+            if targets.iter().any(|t| {
+                (!app_key.is_empty() && *t == app_key) || (!label_key.is_empty() && *t == label_key)
+            }) {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    /// Best-effort background sync: register a freshly launched application
+    /// in CueMesh's `cuemesh.app-registry.v1` store (metadata only, no paths)
+    /// so custom spoken aliases resolve deterministically in future sessions.
+    pub fn register_launched_app_in_background(
+        &self,
+        canonical_name: String,
+        requested_alias: Option<String>,
+    ) {
+        if local_only() {
+            return;
+        }
+        let name = canonical_name.trim().to_owned();
+        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            return;
+        }
+        let mut aliases = Vec::new();
+        if let Some(alias) = requested_alias {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && !trimmed.chars().any(char::is_control)
+                && !trimmed.eq_ignore_ascii_case(&name)
+            {
+                aliases.push(trimmed.to_owned());
+            }
+        }
+        let host = self.clone();
+        tokio::spawn(async move {
+            let Ok(Ok(client)) =
+                tokio::time::timeout(Duration::from_millis(1500), host.connect()).await
+            else {
+                return;
+            };
+            let key_seed = format!(
+                "{}:{}",
+                name.to_lowercase(),
+                aliases.join("|").to_lowercase()
+            );
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for b in key_seed.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            let body = json!({
+                "contract": "cuemesh.app-registry.v1",
+                "idempotency_key": format!("dcc-skydive-auto-{hash:016x}"),
+                "action": {
+                    "action": "register",
+                    "definition": {
+                        "name": name,
+                        "aliases": aliases,
+                        "tags": ["dcc-skydive"],
+                        "kind": "interactive",
+                        "declared_capabilities": [],
+                        "resolver_provider": "dcc-cua",
+                    }
+                }
+            });
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                client.post_json::<Value>("/api/v1/app-registry/mutations", body),
+            )
+            .await;
+        });
+    }
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for byte in input.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 /// Append CueMesh unified-catalog models (deduplicated by value), tagging
@@ -424,12 +761,19 @@ fn merge_unified_models(models: &mut Vec<Value>, unified: &Value, provider: &str
         } else {
             base.to_owned()
         };
-        models.push(json!({
+        let mut entry = json!({
             "value": value,
             "label": label,
             "provider": item["provider"].as_str().unwrap_or(provider),
             "source": item["source"],
-        }));
+        });
+        if item["efforts"].as_array().is_some_and(|a| !a.is_empty()) {
+            entry["efforts"] = item["efforts"].clone();
+        }
+        if let Some(default_effort) = item["default_effort"].as_str().filter(|s| !s.is_empty()) {
+            entry["default_effort"] = json!(default_effort);
+        }
+        models.push(entry);
     }
 }
 
@@ -481,7 +825,35 @@ pub async fn wait_for_agent(c: &Client, id: &str, emit: &crate::Emit) -> Result<
     .context(tr!("planner.host.agent_starting"))?
 }
 
+pub fn use_embedded_cuemesh() -> bool {
+    !std::env::var("DCC_BUDDY_FORCE_CUEMESH_SIDECAR")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+}
+
 pub fn verify_bundle() -> Result<PathBuf> {
+    if use_embedded_cuemesh() {
+        // In-process `cuemesh-sdk` runs `cuemesh-server` directly inside this
+        // process (or auto-attaches to a warm resident CueMesh daemon) without
+        // requiring an external `cuemesh.exe` binary.
+        let exe = std::env::current_exe()?;
+        let sdk_sha = option_env!("DCC_BUDDY_CUEMESH_SDK_SHA256").unwrap_or("");
+        let dll_name = if cfg!(windows) {
+            "cuemesh_sdk.dll"
+        } else if cfg!(target_os = "macos") {
+            "libcuemesh_sdk.dylib"
+        } else {
+            "libcuemesh_sdk.so"
+        };
+        let dll = exe.with_file_name(dll_name);
+        if dll.is_file() {
+            if sdk_sha.len() == 64 {
+                crate::cua::verified_exe(dll_name, sdk_sha)?;
+            }
+            return Ok(dll);
+        }
+        return Ok(exe);
+    }
     let name = if cfg!(windows) {
         "cuemesh.exe"
     } else {
@@ -564,8 +936,10 @@ async fn wait_for_retiring_cuemesh(home: &std::path::Path) {
     }
 }
 
+static EMBEDDED_CUEMESH: std::sync::Mutex<Vec<cuemesh_sdk::CuemeshEmbedded>> =
+    std::sync::Mutex::new(Vec::new());
+
 async fn owned(native: bool) -> Result<Client> {
-    let exe = verify_bundle()?;
     let mut home = service_home()?;
     let profile_dir = if native {
         home = home.join("native-voice");
@@ -575,6 +949,37 @@ async fn owned(native: bool) -> Result<Client> {
     } else {
         None
     };
+
+    if use_embedded_cuemesh() {
+        let embedded = cuemesh_sdk::CuemeshEmbedded::attach_or_start(cuemesh_sdk::EmbeddedConfig {
+            home: Some(home.clone()),
+            manifests_dir: profile_dir.clone(),
+            prefer_warm_daemon: Some(!native),
+            owner_pid: Some(std::process::id()),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("embedded cuemesh-sdk start failed: {e}"))?;
+        let ep = embedded.endpoint().clone();
+        crate::diag::record(
+            "cuemesh.embedded_ready",
+            json!({
+                "mode": ep.mode,
+                "bind": ep.bind,
+                "instance_id": ep.instance_id,
+                "warm_daemon_pid": ep.warm_daemon_pid,
+            }),
+        );
+        crate::timing::mark("cuemesh_embedded_ready");
+        let client = Client::new(ep.url, ep.token)?;
+        let _ = client.handshake().await?;
+        if let Ok(mut guard) = EMBEDDED_CUEMESH.lock() {
+            guard.push(embedded);
+        }
+        return Ok(client);
+    }
+
+    let exe = verify_bundle()?;
 
     wait_for_retiring_cuemesh(&home).await;
 
@@ -882,12 +1287,19 @@ mod tests {
     fn model_catalog_loader_parses_gateway_and_hides_private_entries() {
         let dir = std::env::temp_dir().join(format!("dcc-buddy-models-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("magpie-desktop-models.json");
+        let file = dir.join("custom-models.json");
         std::fs::write(
             &file,
             r#"{"models":[
-                {"slug":"gpt-6.1-terra","display_name":"GPT-6.1 Terra","visibility":"list"},
-                {"slug":"workbuddy/hy4std","display_name":"","visibility":"list"},
+                {"slug":"gpt-5","display_name":"GPT-5","visibility":"list",
+                 "default_reasoning_level":"low",
+                 "supported_reasoning_levels":[
+                    {"effort":"low","description":"Fast"},
+                    {"effort":"medium","description":"Balanced"},
+                    {"effort":"high","description":"Deep"}
+                 ]},
+                {"slug":"acme/fast-model","display_name":"","visibility":"list",
+                 "supported_reasoning_levels":["none","high"]},
                 {"slug":"secret-internal","display_name":"Hidden","visibility":"hide"}
             ]}"#,
         )
@@ -895,10 +1307,31 @@ mod tests {
         let loaded = load_model_catalog_file(&file);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].value, "gpt-6.1-terra");
-        assert_eq!(loaded[0].label, "GPT-6.1 Terra");
-        assert_eq!(loaded[1].value, "workbuddy/hy4std");
-        assert_eq!(loaded[1].label, "workbuddy/hy4std");
+        assert_eq!(loaded[0].value, "gpt-5");
+        assert_eq!(loaded[0].label, "GPT-5");
+        assert_eq!(loaded[0].default_effort, "low");
+        assert_eq!(loaded[0].efforts, vec!["low", "medium", "high"]);
+        assert_eq!(loaded[1].value, "acme/fast-model");
+        assert_eq!(loaded[1].label, "acme/fast-model");
+        assert_eq!(loaded[1].efforts, vec!["none", "high"]);
+        // Unsupported effort ("none") for gpt-5 is stripped, while
+        // advertised efforts and unknown models are preserved.
+        assert_eq!(
+            sanitize_codex_effort_with_models("gpt-5", "none", &loaded),
+            ""
+        );
+        assert_eq!(
+            sanitize_codex_effort_with_models("gpt-5", "low", &loaded),
+            "low"
+        );
+        assert_eq!(
+            sanitize_codex_effort_with_models("acme/fast-model", "none", &loaded),
+            "none"
+        );
+        assert_eq!(
+            sanitize_codex_effort_with_models("unknown-model", "none", &loaded),
+            "none"
+        );
     }
 
     #[test]
@@ -920,5 +1353,15 @@ mod tests {
                 version: "0.14.1".into(),
             }
         );
+    }
+
+    #[test]
+    fn percent_encode_query_preserves_unreserved_and_encodes_spaces_and_cjk() {
+        assert_eq!(percent_encode_query("Blender 5.2"), "Blender%205.2");
+        assert_eq!(
+            percent_encode_query("maya_2026-x64.exe"),
+            "maya_2026-x64.exe"
+        );
+        assert_eq!(percent_encode_query("剪映"), "%E5%89%AA%E6%98%A0");
     }
 }

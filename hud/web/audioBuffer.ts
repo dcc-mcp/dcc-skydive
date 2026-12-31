@@ -53,13 +53,11 @@ export class PcmPlayoutPlanner {
 
     // Never treat a single low-energy frame (e.g. quiet speech at 0.003 RMS right
     // after a delivery burst) as silence. Require digital zero or sustained
-    // floor-level pauses far below recent speech peaks.
+    // floor-level noise (<= SILENCE_RMS_THRESHOLD and near the tracked floor),
+    // without requiring a fresh speech peak that decays during long AI replies.
     const floorSilence =
       micRms === 0 ||
-      (micRms <= SILENCE_RMS_THRESHOLD &&
-        micRms <= this.noiseFloor * 1.35 &&
-        this.peakRms > 0 &&
-        micRms <= this.peakRms * 0.08);
+      (micRms <= SILENCE_RMS_THRESHOLD && micRms <= this.noiseFloor * 1.35);
     if (floorSilence) {
       this.quietStreak += 1;
     } else {

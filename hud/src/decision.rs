@@ -65,6 +65,9 @@ pub enum Decision {
         Option<Box<crate::session::FieldRead>>,
     ),
     Reply(String),
+    ScreenWrite(String),
+    ClearScreen,
+    CloseApp(String),
     Ignored,
     Hangup,
     Schedule {
@@ -286,7 +289,6 @@ pub(crate) fn process(name: &str) -> String {
         "谷歌浏览器" | "谷歌" | "googlechrome" | "chrome" => "chrome", // i18n-allow
         "edge" | "microsoftedge" | "微软浏览器" | "msedge" => "msedge", // i18n-allow
         "微信" | "weixin" | "wechat" => "wechat",      // i18n-allow
-        "企业微信" | "wxwork" | "wecom" => "wxwork",   // i18n-allow
         "飞书" | "feishu" | "lark" => "feishu",        // i18n-allow
         "vscode" | "visualstudiocode" | "code" => "visualstudiocode",
         "ue" | "ue4" | "ue5" | "unreal" | "unrealengine" => "unrealengine",
@@ -348,40 +350,79 @@ pub(crate) fn choose<'a>(
     bail!("{}", tr!("planner.error.multiple_windows", name = name))
 }
 
-fn launch_name(text: &str) -> Option<String> {
+fn strip_spaced_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut chars = text.char_indices();
+    let mut matched_end = 0;
+    for want in prefix.chars() {
+        loop {
+            let (idx, ch) = chars.next()?;
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch != want {
+                return None;
+            }
+            matched_end = idx + ch.len_utf8();
+            break;
+        }
+    }
+    Some(text[matched_end..].trim())
+}
+
+pub(crate) fn launch_name(text: &str) -> Option<String> {
     let lower = text
         .trim()
-        .trim_end_matches(['。', '!', '！']) // i18n-allow
+        .trim_end_matches(['。', '!', '！', '·', '.']) // i18n-allow
         .to_lowercase();
-    [
-        "windows 搜索 ",  // i18n-allow
-        "windows搜索",    // i18n-allow
-        "用开始菜单打开", // i18n-allow
-        "开始菜单搜索",   // i18n-allow
-        "spotlight ",
-        "用聚焦打开",        // i18n-allow
-        "用搜索打开",        // i18n-allow
-        "在开始菜单搜索",    // i18n-allow
-        "用开始菜单搜索",    // i18n-allow
-        "用聚焦搜索打开",    // i18n-allow
-        "聚焦搜索",          // i18n-allow
-        "用 spotlight 打开", // i18n-allow
-        "用windows搜索打开", // i18n-allow
-        "帮我打开",          // i18n-allow
-        "请打开",            // i18n-allow
-        "打开",              // i18n-allow
-        "启动",              // i18n-allow
-        "帮我启动",          // i18n-allow
-        "open ",
-        "launch ",
-        "start ",
-    ]
-    .iter()
-    .find_map(|p| {
-        lower
-            .strip_prefix(p)
+    let zh_prefixes = [
+        "帮我从开始菜单打开",   // i18n-allow
+        "帮我从开始菜单启动",   // i18n-allow
+        "帮我通过开始菜单打开", // i18n-allow
+        "帮我通过开始菜单启动", // i18n-allow
+        "帮我在开始菜单打开",   // i18n-allow
+        "帮我在开始菜单启动",   // i18n-allow
+        "帮我用开始菜单打开",   // i18n-allow
+        "帮我用开始菜单启动",   // i18n-allow
+        "从开始菜单打开",       // i18n-allow
+        "从开始菜单启动",       // i18n-allow
+        "通过开始菜单打开",     // i18n-allow
+        "通过开始菜单启动",     // i18n-allow
+        "在开始菜单打开",       // i18n-allow
+        "在开始菜单启动",       // i18n-allow
+        "用开始菜单打开",       // i18n-allow
+        "用开始菜单启动",       // i18n-allow
+        "在开始菜单搜索",       // i18n-allow
+        "用开始菜单搜索",       // i18n-allow
+        "开始菜单搜索",         // i18n-allow
+        "用windows搜索打开",    // i18n-allow
+        "windows搜索",          // i18n-allow
+        "用spotlight打开",      // i18n-allow
+        "用聚焦搜索打开",       // i18n-allow
+        "用聚焦打开",           // i18n-allow
+        "用搜索打开",           // i18n-allow
+        "聚焦搜索",             // i18n-allow
+        "帮我打开",             // i18n-allow
+        "帮我启动",             // i18n-allow
+        "请打开",               // i18n-allow
+        "请启动",               // i18n-allow
+        "打开",                 // i18n-allow
+        "启动",                 // i18n-allow
+    ];
+    if let Some(rest) = ["spotlight ", "open ", "launch ", "start "]
+        .iter()
+        .find_map(|p| {
+            lower
+                .strip_prefix(p)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim().to_owned())
+        })
+    {
+        return Some(rest);
+    }
+    zh_prefixes.iter().find_map(|p| {
+        strip_spaced_prefix(&lower, p)
             .filter(|s| !s.is_empty())
-            .map(|s| s.trim().to_owned())
+            .map(str::to_owned)
     })
 }
 
@@ -464,18 +505,50 @@ async fn launch_exact(name: &str, stop: &watch::Receiver<Mode>) -> Result<Option
     ))))
 }
 fn exact_application(item: &Value, name: &str) -> bool {
-    item["name"]
-        .as_str()
-        .is_some_and(|s| process(s) == process(name))
+    let target = process(name);
+    let entry_name = item["name"].as_str().unwrap_or_default();
+    let raw_path = item["launch_path"].as_str().unwrap_or_default();
+    if is_uninstaller_or_helper(entry_name, raw_path, name) {
+        return false;
+    }
+    process(entry_name) == target
+        || entry_exe_stem(item).is_some_and(|stem| process(&stem) == target)
 }
-pub(crate) async fn installed(name: &str) -> Result<Value> {
-    allowed_application(name)?;
+pub(crate) async fn installed_any(candidates: &[String]) -> Result<Value> {
+    let valid: Vec<&str> = candidates
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    ensure!(
+        !valid.is_empty(),
+        "{}",
+        tr!("planner.error.missing_app_name")
+    );
+    for cand in &valid {
+        allowed_application(cand)?;
+    }
     let apps = cua::apps().await?;
-    if let Ok(found) = select_installed(&apps, name) {
-        return Ok(found);
+    for cand in &valid {
+        if let Ok(found) = select_installed(&apps, cand) {
+            return Ok(found);
+        }
     }
     let fresh = cua::apps_fresh().await?;
-    select_installed(&fresh, name)
+    let mut last_err = None;
+    for cand in &valid {
+        match select_installed(&fresh, cand) {
+            Ok(found) => return Ok(found),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            tr!("planner.error.installed_app_not_found", name = valid[0])
+        )
+    }))
 }
 
 fn is_uninstaller_or_helper(entry_name: &str, raw_path: &str, requested: &str) -> bool {
@@ -500,17 +573,8 @@ fn is_uninstaller_or_helper(entry_name: &str, raw_path: &str, requested: &str) -
 fn entry_exe_stem(entry: &Value) -> Option<String> {
     let raw = entry["launch_path"].as_str()?;
     let exe = cua::extract_windows_exe(raw)?;
-    let stem = std::path::Path::new(&exe)
-        .file_stem()
-        .and_then(|s| s.to_str())?;
-    let trimmed = if stem.len() > "-launcher".len()
-        && stem[stem.len() - "-launcher".len()..].eq_ignore_ascii_case("-launcher")
-    {
-        &stem[..stem.len() - "-launcher".len()]
-    } else {
-        stem
-    };
-    Some(trimmed.to_owned())
+    let stem = cua::windows_exe_stem(&exe)?;
+    Some(cua::strip_launcher_suffix(stem).to_owned())
 }
 
 fn canonical_launch_key(entry: &Value, launcher: &str) -> Option<String> {
@@ -582,7 +646,7 @@ fn select_installed(apps: &[Value], name: &str) -> Result<Value> {
     let mut matched: Vec<&Value> = candidates
         .iter()
         .copied()
-        .filter(|a| exact_application(a, name))
+        .filter(|a| a["name"].as_str().is_some_and(|s| process(s) == proc_name))
         .collect();
     // Tier 2: exact executable stem (stripping `-launcher`).
     if matched.is_empty() {
@@ -764,11 +828,11 @@ pub(crate) fn poll_delay(elapsed: Duration, consecutive_errors: u32) -> Duration
         return Duration::from_millis(500 << shift);
     }
     if elapsed < Duration::from_secs(2) {
-        Duration::from_millis(120)
+        Duration::from_millis(45)
     } else if elapsed < Duration::from_secs(10) {
-        Duration::from_millis(220)
+        Duration::from_millis(95)
     } else {
-        Duration::from_millis(350)
+        Duration::from_millis(180)
     }
 }
 
@@ -782,7 +846,7 @@ pub(crate) fn is_transient_poll_error(err: &dcc_skydive::cuemesh::Error) -> bool
 const RUN_CONFLICT_BUDGET: Duration = Duration::from_secs(8);
 
 fn conflict_backoff(attempt: u32) -> Duration {
-    Duration::from_millis((200u64 << attempt.min(3)).min(1200))
+    Duration::from_millis((45u64 << attempt.min(4)).min(720))
 }
 
 /// Submit a run, waiting out a still-active or cancelling previous run on the
@@ -889,28 +953,42 @@ pub(crate) async fn ask(
 
 /// Fast full-duplex router query running on `Conversation::router_session` so
 /// mid-execution speech classification never queues behind an active VLM turn.
+///
+/// Sends `opening_prefix` ONLY on the first turn of a fresh router session (or
+/// after a 409 session reset), and sends ONLY `turn_input` on subsequent turns
+/// in the same bounded window — matching Skydive/Codex session-once instructions
+/// across Codex, Claude, Antigravity, and other runtimes.
 pub(crate) async fn ask_router(
     agent: &Conversation,
-    prompt: &str,
+    opening_prefix: &str,
+    turn_input: &str,
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
 ) -> Result<String> {
-    let (client, session) = tokio::select! {
+    let (client, session, needs_opening) = tokio::select! {
         biased;
         _=mode.changed()=>bail!("{}", tr!("planner.error.stopped_before_router")),
-        res=agent.attach_router(emit)=>res.map_err(|err| {
+        res=agent.attach_router_turn(emit)=>res.map_err(|err| {
             let short = crate::diag::preview(&format!("{err:#}"), 120);
             anyhow::anyhow!("{}", tr!("planner.error.router_connect_failed", detail = short))
         })?,
     };
     let mut opts = agent.choice.run_options();
-    if opts["effort"].as_str() != Some("none") {
+    let keep_none = opts["effort"].as_str() == Some("none")
+        && (agent.choice.agent != "codex"
+            || !crate::host::sanitize_codex_effort(&agent.choice.model, "none").is_empty());
+    if !keep_none {
         opts["effort"] = json!("low");
     }
+    let prompt = if needs_opening {
+        format!("{opening_prefix}\n{turn_input}")
+    } else {
+        turn_input.to_owned()
+    };
     let run = match submit_run(
         &client,
         &session,
-        prompt,
+        &prompt,
         Some(planning_context("classify")),
         opts.clone(),
         mode,
@@ -918,13 +996,14 @@ pub(crate) async fn ask_router(
     .await?
     {
         Err(err) if err.is_conflict() => {
-            // The router session is still fenced; classify on a fresh one.
+            // The router session is still fenced; classify on a fresh one with Opening.
             agent.drop_router_session().await;
-            let (client2, session2) = agent.attach_router(emit).await?;
+            let (client2, session2, _) = agent.attach_router_turn(emit).await?;
+            let fresh_prompt = format!("{opening_prefix}\n{turn_input}");
             let run = submit_run(
                 &client2,
                 &session2,
-                prompt,
+                &fresh_prompt,
                 Some(planning_context("classify")),
                 opts,
                 mode,
@@ -986,7 +1065,24 @@ pub(crate) async fn ask_stream<F>(
     image: Option<&str>,
     mode: &mut watch::Receiver<Mode>,
     emit: &Emit,
+    context: Value,
+    early_line: Option<F>,
+) -> Result<String>
+where
+    F: FnMut(&str) -> bool,
+{
+    ask_stream_lane(agent, prompt, image, mode, emit, context, 0, early_line).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_stream_lane<F>(
+    agent: &Conversation,
+    prompt: &str,
+    image: Option<&str>,
+    mode: &mut watch::Receiver<Mode>,
+    emit: &Emit,
     mut context: Value,
+    visual_lane: usize,
     early_line: Option<F>,
 ) -> Result<String>
 where
@@ -997,7 +1093,7 @@ where
         _=mode.changed()=>bail!("{}", tr!("planner.error.stopped_before_plan")),
         result = async {
             if image.is_some() {
-                let (c, id) = agent.attach_visual(emit).await?;
+                let (c, id) = agent.attach_visual_lane(visual_lane, emit).await?;
                 Ok((c, id, None))
             } else {
                 agent.attach(None, emit).await
@@ -1033,7 +1129,23 @@ where
         "{}",
         tr!("planner.error.stopped")
     );
-    let options = agent.choice.run_options();
+    let mut options = agent.choice.run_options();
+    if agent.choice.agent == "codex"
+        && let Some(effort) = options["effort"].as_str()
+        && crate::host::sanitize_codex_effort(&agent.choice.model, effort).is_empty()
+        && let Some(obj) = options.as_object_mut()
+    {
+        obj.remove("effort");
+    }
+    // Visual CUA planning turns should default to fast `low` reasoning effort
+    // when the user did not explicitly pin an effort, preventing `~/.codex/config.toml`
+    // defaults like `ultra` from stalling real-time interactive control.
+    if context.pointer("/attrs/purpose").and_then(Value::as_str) == Some("plan_only")
+        && options.get("effort").is_none()
+        && !crate::helium::selected(&agent.choice)
+    {
+        options["effort"] = json!("low");
+    }
     let run = submit_run(&client, &session, prompt, Some(context), options, mode)
         .await?
         .map_err(|err| {
@@ -1149,6 +1261,8 @@ where
         let mut streamed = String::new();
         let mut first_delta = false;
         let mut first_line_marked = false;
+        let mut early_ready_at: Option<Instant> = None;
+        const EARLY_DISPATCH_SILENCE: Duration = Duration::from_millis(180);
         'sse: loop {
             let cap = if first_delta {
                 total_timeout
@@ -1170,14 +1284,36 @@ where
                 }
                 bail!("{}", tr!("planner.error.plan_timeout"));
             }
+            let chunk_wait = if let Some(ready_at) = early_ready_at {
+                let settle_rem = EARLY_DISPATCH_SILENCE.saturating_sub(ready_at.elapsed());
+                if settle_rem.is_zero() {
+                    let trimmed = streamed.trim();
+                    if !trimmed.is_empty() && trimmed.len() <= 32768 {
+                        crate::timing::mark("stream_early_dispatch");
+                        crate::timing::mark("agent_plan_received");
+                        return Ok(trimmed.to_owned());
+                    }
+                }
+                remaining.min(settle_rem)
+            } else {
+                remaining
+            };
             tokio::select! {
                 biased;
                 _=mode.changed()=>{
                     cancel_with_receipt(client, id, emit).await;
                     bail!("{}", tr!("planner.error.stopped"))
                 }
-                chunk=tokio::time::timeout(remaining, response.chunk())=>{
+                chunk=tokio::time::timeout(chunk_wait, response.chunk())=>{
                     let Ok(chunk_res) = chunk else {
+                        if early_ready_at.is_some() {
+                            let trimmed = streamed.trim();
+                            if !trimmed.is_empty() && trimmed.len() <= 32768 {
+                                crate::timing::mark("stream_early_dispatch");
+                                crate::timing::mark("agent_plan_received");
+                                return Ok(trimmed.to_owned());
+                            }
+                        }
                         let _ = client.cancel_run(id).await;
                         if !first_delta {
                             bail!(
@@ -1199,6 +1335,7 @@ where
                         match ev_type.as_str() {
                             "prompt.reply.promote_to_thought" => {
                                 streamed.clear();
+                                early_ready_at = None;
                             }
                             "prompt.delta" => {
                                 if let Some(delta) = data["delta"].as_str()
@@ -1213,16 +1350,39 @@ where
                                         let _ = client.cancel_run(id).await;
                                         bail!("{}", tr!("planner.error.plan_too_long"));
                                     }
-                                    if !first_line_marked
-                                        && let Some(accept) = early_line.as_mut()
-                                        && let Some(line) =
-                                            crate::computer::compact::complete_first_line(&streamed)
-                                        && accept(line)
-                                    {
-                                        // Record readiness timing only; never dispatch or return
-                                        // before `prompt.completed` confirms finality.
-                                        first_line_marked = true;
-                                        crate::timing::mark("stream_first_line_ready");
+                                    if let Some(accept) = early_line.as_mut() {
+                                        let trimmed = streamed.trim();
+                                        let terminated = trimmed.ends_with('"')
+                                            || streamed.ends_with('\n')
+                                            || trimmed.ends_with("roi_clear");
+                                        if terminated
+                                            && !trimmed.ends_with(';')
+                                            && accept(trimmed)
+                                        {
+                                            if !first_line_marked {
+                                                first_line_marked = true;
+                                                crate::timing::mark("stream_first_line_ready");
+                                            }
+                                            early_ready_at = Some(Instant::now());
+                                        } else {
+                                            early_ready_at = None;
+                                        }
+                                    }
+                                }
+                            }
+                            "session.usage.updated" => {
+                                // Codex emits final per-turn token usage right after the last
+                                // output token, ~600-2500 ms before `prompt.completed`.
+                                // Dispatch validated single-line plans immediately so physical
+                                // execution overlaps with trailing DB/policy commit.
+                                if early_ready_at.is_some()
+                                    && data.get("last").is_some_and(Value::is_object)
+                                {
+                                    let trimmed = streamed.trim();
+                                    if !trimmed.is_empty() && trimmed.len() <= 32768 {
+                                        crate::timing::mark("stream_early_dispatch");
+                                        crate::timing::mark("agent_plan_received");
+                                        return Ok(trimmed.to_owned());
                                     }
                                 }
                             }
@@ -1567,15 +1727,15 @@ mod tests {
     fn poll_schedule_and_transient_retry_boundaries() {
         assert_eq!(
             poll_delay(Duration::from_millis(500), 0),
-            Duration::from_millis(120)
+            Duration::from_millis(45)
         );
         assert_eq!(
             poll_delay(Duration::from_secs(5), 0),
-            Duration::from_millis(220)
+            Duration::from_millis(95)
         );
         assert_eq!(
             poll_delay(Duration::from_secs(15), 0),
-            Duration::from_millis(350)
+            Duration::from_millis(180)
         );
         assert_eq!(
             poll_delay(Duration::from_secs(1), 1),
@@ -2036,5 +2196,55 @@ mod tests {
             "retry did not wait for 500ms backoff: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn start_menu_launch_phrases_and_versioned_exe_stem_match_cleanly() {
+        assert_eq!(
+            launch_name("从开始菜单打开Blender").as_deref(),
+            Some("blender")
+        );
+        assert_eq!(
+            launch_name("通过 开始菜单 启动 blender").as_deref(),
+            Some("blender")
+        );
+        assert_eq!(
+            launch_name("通过 开始菜单 启动 Blender 5.2").as_deref(),
+            Some("blender 5.2")
+        );
+        assert_eq!(
+            launch_name("打开 Blender 创建立方体").as_deref(),
+            Some("blender 创建立方体")
+        );
+        let blender = json!({
+            "name": "Blender 5.2",
+            "kind": "desktop",
+            "launch_path": r"C:\Program Files\Blender Foundation\Blender 5.2\blender-launcher.exe",
+        });
+        assert!(exact_application(&blender, "Blender"));
+        assert!(!exact_application(&blender, "Blender 创建立方体"));
+
+        let blender_fwd = json!({
+            "name": "Blender 5.2",
+            "kind": "desktop",
+            "launch_path": "C:/Program Files/Blender Foundation/Blender 5.2/blender-launcher.exe",
+        });
+        assert!(exact_application(&blender_fwd, "Blender"));
+        assert_eq!(entry_exe_stem(&blender).as_deref(), Some("blender"));
+
+        let uninstaller = json!({
+            "name": "Uninstall Blender",
+            "kind": "desktop",
+            "launch_path": r"C:\Program Files\Blender Foundation\Blender 5.2\uninstall.exe",
+        });
+        assert!(!exact_application(&uninstaller, "Blender"));
+
+        let non_exe = json!({
+            "name": "Blender Docs",
+            "kind": "desktop",
+            "launch_path": r"C:\Program Files\Blender Foundation\Blender 5.2\readme.txt",
+        });
+        assert_eq!(entry_exe_stem(&non_exe), None);
+        assert!(!exact_application(&non_exe, "Blender"));
     }
 }

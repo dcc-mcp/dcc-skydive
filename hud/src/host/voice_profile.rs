@@ -26,7 +26,18 @@ fn document(workspace: &Path) -> Value {
     json!({"apiVersion":"cuemesh.dev/v1","kind":"Team","metadata":{"name":"DCC Buddy Voice"},
         "agents":[{
             "id":"codex","type":"generic","name":"Codex","provider":"openai",
-            "entrypoints":{"acp":{"command":["codex","app-server"],
+            "entrypoints":{"acp":{"command":[
+                    "codex",
+                    "app-server",
+                    "-c",
+                    "notify=[]",
+                    "-c",
+                    "mcp_servers={}",
+                    "-c",
+                    "plugins={}",
+                    "-c",
+                    "project_doc_max_bytes=0"
+                ],
                 "protocol":"codex-app-server","automation_tools":false,"cwd":workspace}},
             "capabilities":{"sessions":"supported","acp":"supported"}
         }]
@@ -47,7 +58,7 @@ impl Profile {
         let run = home.join("run");
         fs::create_dir_all(&workspace)?;
         fs::create_dir_all(&run)?;
-        let dir = run.join("voice-planner-v1");
+        let dir = run.join("voice-planner-v2");
         let path = dir.join("cuemesh.yaml");
         let expected = serde_json::to_vec(&document(&workspace))?;
         // One immutable document per app profile, even after a crash. It
@@ -108,7 +119,21 @@ mod tests {
         let doc = document(Path::new("workspace"));
         let entry = &doc["agents"][0]["entrypoints"]["acp"];
         assert_eq!(entry["automation_tools"], false);
-        assert_eq!(entry["command"], json!(["codex", "app-server"]));
+        assert_eq!(
+            entry["command"],
+            json!([
+                "codex",
+                "app-server",
+                "-c",
+                "notify=[]",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "plugins={}",
+                "-c",
+                "project_doc_max_bytes=0"
+            ])
+        );
         assert!(entry.get("env").is_none());
     }
 }

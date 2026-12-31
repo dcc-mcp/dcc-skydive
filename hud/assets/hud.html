@@ -12,6 +12,7 @@
     <header class="row">
       <img src="data:image/png;base64,__ICON__" alt="" width="22" height="22">
       <strong id="pageTitle" class="grow">DCC Buddy</strong>
+      <span id="sheetStatusPill" class="sheetPill" hidden><i></i><span id="sheetStatusText"></span></span>
       <button class="icon" id="back" title="Back to chat" data-i18n-title="ui.header.back" data-icon="back" hidden></button>
       <button class="icon" id="gear" title="Settings" data-i18n-title="ui.common.settings" data-icon="tune"></button>
       <button class="icon" id="fold" title="Collapse" data-i18n-title="ui.common.collapse" data-icon="down"></button>
@@ -25,6 +26,7 @@
         <div id="recordings"></div>
       </div>
       <div id="question" class="row">
+        <button id="composerVoice" class="icon composerMic" data-icon="wave" title="Start voice" data-i18n-title="ui.voice.start"></button>
         <textarea class="grow" id="entry" aria-label="Task" data-i18n-aria-label="ui.entry.aria" placeholder="Tell Buddy what you'd like to do…" data-i18n-placeholder="ui.entry.placeholder" rows="1" maxlength="2048"></textarea>
         <button id="send" class="icon primary" data-icon="send" title="Send command" data-i18n-title="ui.send.title"></button>
       </div>
@@ -123,7 +125,10 @@
     <div class="row"><button id="dismiss" data-i18n="ui.consent.dismiss">Discard</button><button id="continue" class="primary grow" data-i18n="ui.consent.continue_text">Send text once</button></div>
   </section>
   <section id="approval" class="plate" hidden>
-    <strong id="pending"></strong>
+    <div class="row approvalHead">
+      <strong id="pending" class="grow"></strong>
+      <span id="safetyCodeBadge" class="safetyCode" hidden></span>
+    </div>
     <small id="destination"></small>
     <div class="row"><small id="countdown" class="grow"></small><button id="cancel" data-i18n="ui.approval.cancel">Cancel</button><button id="confirm" class="primary" data-i18n="ui.approval.confirm">Confirm</button></div>
   </section>
@@ -135,12 +140,33 @@
   <div id="islandStack" hidden>
     <div id="execIsland" role="status" aria-live="polite">
       <div id="execOrb" aria-hidden="true"><i></i></div>
-      <button id="execText" class="grow" title="Expand panel" data-i18n-title="ui.island.expand"></button>
+      <span id="execWave" class="voiceBars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+      <button id="execText" class="grow" title="Expand panel" data-i18n-title="ui.island.expand">
+        <span id="execPrimary"></span>
+        <span id="execSub" hidden></span>
+      </button>
       <span id="execModeBadge" class="islandBadge" hidden></span>
+      <button id="execResume" class="primary islandResumeBtn" data-icon="play" hidden><span data-i18n="ui.takeover.resume_short">Resume</span></button>
       <button id="islandTimerChip" class="islandChip" hidden></button>
       <button class="icon" id="execMic" title="Mute microphone" data-i18n-title="ui.mic.mute" data-icon="mic" hidden></button>
       <button class="icon" id="execDrawerBtn" title="Schedules &amp; status" data-i18n-title="ui.island.drawer_toggle" data-icon="down"></button>
       <button class="icon" id="execStop" title="Stop now" data-i18n-title="ui.label.stop" data-icon="stop"></button>
+    </div>
+    <div id="takeoverCard" hidden role="dialog" aria-live="assertive" aria-label="Human control paused" data-i18n-aria-label="ui.takeover.title">
+      <div class="row takeoverHead">
+        <span class="takeoverDot" aria-hidden="true"></span>
+        <strong id="takeoverTitle" class="grow" data-i18n="ui.takeover.title">You are in control · Paused</strong>
+        <span id="takeoverApp" class="takeoverTag" hidden></span>
+      </div>
+      <small id="takeoverHint" data-i18n="ui.takeover.hint">Adjust anything manually, then click Resume, press Tab, or say "continue".</small>
+      <div class="row takeoverRow">
+        <input id="takeoverInput" class="grow" type="text" maxlength="512" autocomplete="off" placeholder="Optional follow-up instruction (Enter to resume)…" data-i18n-placeholder="ui.takeover.placeholder" aria-label="Follow-up instruction" data-i18n-aria-label="ui.takeover.placeholder">
+      </div>
+      <div class="row takeoverBtns">
+        <small id="takeoverShortcut" class="grow" data-i18n="ui.takeover.shortcut_hint">Tab Resume · Esc Stop</small>
+        <button id="takeoverStop" data-i18n="ui.takeover.stop">Stop</button>
+        <button id="takeoverResume" class="primary" data-icon="play"><span data-i18n="ui.takeover.resume">Resume</span></button>
+      </div>
     </div>
     <div id="islandAlert" hidden role="alertdialog" aria-live="assertive">
       <div class="row"><strong id="islandAlertTitle" class="grow"></strong></div>
@@ -158,6 +184,7 @@
   <button id="restTimerChip" class="restChip" hidden></button>
   <div id="island" hidden>
     <div id="orb" aria-hidden="true"><i></i></div>
+    <span id="voiceWave" class="voiceBars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
     <span id="phase" role="status" aria-live="polite" class="grow"></span>
     <button class="icon" id="mic" title="Mute microphone" data-i18n-title="ui.mic.mute" data-icon="mic"></button>
     <button class="icon" id="speaker" title="Mute voice output" data-i18n-title="ui.speaker.off" data-icon="volume"></button>

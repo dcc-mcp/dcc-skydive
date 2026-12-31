@@ -82,6 +82,7 @@
   "voice.desktop.init_timeout": "Timed out waiting for Desktop WebRTC initialization",
   "voice.desktop.input_interrupted": "Input device interrupted; stopped sending",
   "voice.desktop.invalid_answer": "Desktop WebRTC could not apply the call answer. Check CueMesh and Codex versions",
+  "voice.desktop.mic_silent_hint": "No microphone audio detected (\"{device}\"). Check your system/remote mic, or type directly in the composer to execute",
   "voice.desktop.no_audio": "Device did not provide audio",
   "voice.desktop.provider_error": "Codex returned a call error and disconnected. Check the original session",
   "voice.desktop.quiet_and_cancel": "Playback stopped; cancelling task",

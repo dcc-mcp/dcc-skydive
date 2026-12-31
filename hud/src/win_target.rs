@@ -22,8 +22,8 @@ use windows_sys::Win32::{
         GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW,
         RemovePropW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SetPropW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TRANSPARENT,
+        ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     },
 };
 
@@ -214,16 +214,28 @@ pub fn set_capture_excluded(win: &Window, excluded: bool) -> bool {
     unsafe { SetWindowDisplayAffinity(hwnd, affinity) != 0 }
 }
 
+/// Strip the taskbar button from the floating HUD window (`WS_EX_TOOLWINDOW`
+/// without `WS_EX_APPWINDOW`) while keeping full interactive input and
+/// always-on-top behavior on the desktop HUD itself.
+pub fn hide_from_taskbar(win: &Window) {
+    let hwnd = win.hwnd() as _;
+    // SAFETY: the owning event loop retains this hidden top-level HUD window.
+    unsafe {
+        let flags = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = (flags | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+    }
+}
+
 pub fn configure_overlay(win: &Window) {
     let hwnd = win.hwnd() as _;
     // SAFETY: the owning event loop retains this exact WebView window during both calls.
     unsafe {
         let flags = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            flags | (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) as isize,
-        );
+        let next = (flags
+            | (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW) as isize)
+            & !(WS_EX_APPWINDOW as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
     }
     let _ = exclude_from_capture(win);
 }

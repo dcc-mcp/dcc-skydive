@@ -40,6 +40,12 @@ pub const REQUIRED_SCHEMA_VERSION: u32 = 1;
 pub const REQUIRED_LOGICAL_SIZE: u32 = 32;
 pub const REQUIRED_LOGICAL_ANCHOR: [u32; 2] = [4, 4];
 pub const CLICK_POSE_DURATION_MS: u64 = 150;
+/// Latest official `dcc-mcp/artwork` avatar-logo cursor profile (`小L · 头像`),
+/// preferred automatically over the legacy cube-only `classic` fallback.
+pub const PREFERRED_AVATAR_PROFILE_KEY: &str = "portrait-l";
+pub const DEFAULT_PROFILE_KEY: &str = "classic";
+pub const DEFAULT_PROFILE_NAME: &str = "DCC Buddy";
+pub const DEFAULT_PROFILE_ACCENT: &str = "#16B9E6";
 /// Safe upper bound for the final inline overlay HTML passed to WebView2
 /// `NavigateToString` (2 MiB hard limit on Windows).
 pub const MAX_OVERLAY_HTML_BYTES: usize = 1_800_000;
@@ -128,6 +134,66 @@ pub struct ResolvedCursorState {
     pub click_pose_ms: Option<u64>,
 }
 
+/// Active verified cursor profile metadata + SHA-256 verified on-disk PNG
+/// sprite paths shared by `overlay.html` and the native 60fps DirectComposition
+/// `GuideOverlay`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveCursorProfile {
+    pub key: String,
+    pub name: String,
+    pub accent: String,
+    pub click_pose_ms: u64,
+    pub is_portrait_variant: bool,
+    pub hotspot: [f32; 2],
+    pub state_paths: BTreeMap<String, String>,
+    pub takeover_arrow_path: Option<String>,
+}
+
+impl Default for ActiveCursorProfile {
+    fn default() -> Self {
+        Self {
+            key: DEFAULT_PROFILE_KEY.to_owned(),
+            name: DEFAULT_PROFILE_NAME.to_owned(),
+            accent: DEFAULT_PROFILE_ACCENT.to_owned(),
+            click_pose_ms: CLICK_POSE_DURATION_MS,
+            is_portrait_variant: false,
+            hotspot: [
+                REQUIRED_LOGICAL_ANCHOR[0] as f32 / REQUIRED_LOGICAL_SIZE as f32,
+                REQUIRED_LOGICAL_ANCHOR[1] as f32 / REQUIRED_LOGICAL_SIZE as f32,
+            ],
+            state_paths: BTreeMap::new(),
+            takeover_arrow_path: None,
+        }
+    }
+}
+
+impl ActiveCursorProfile {
+    /// Resolve `(primary_sprite_path, optional_badge_path)` for Direct2D GPU
+    /// pointer rendering.
+    /// - For `portrait_variant` roles (`portrait-l`, `portrait-x`, `portrait-tuanzi`),
+    ///   each state PNG already composites the crisp arrow + avatar logo.
+    /// - For `studio_profile` pet roles (`classic`, `fold`, `chick`), the arrow
+    ///   (`takeover.png`) is paired with the pet mascot badge at lower-right.
+    /// - For `takeover`, only the clean arrow sprite is returned.
+    pub fn sprite_for_state(&self, state: &str) -> (Option<String>, Option<String>) {
+        if state == "takeover" {
+            return (self.takeover_arrow_path.clone(), None);
+        }
+        let state_png = self
+            .state_paths
+            .get(state)
+            .or_else(|| self.state_paths.get("idle"))
+            .cloned();
+        if self.is_portrait_variant {
+            (state_png, None)
+        } else if let (Some(arrow), Some(pet)) = (self.takeover_arrow_path.clone(), state_png) {
+            (Some(arrow), Some(pet))
+        } else {
+            (self.takeover_arrow_path.clone(), None)
+        }
+    }
+}
+
 /// Loaded, validated cursor registry backed by an external Artwork root directory.
 #[derive(Debug, Clone)]
 pub struct CursorRegistry {
@@ -189,6 +255,120 @@ impl CursorRegistry {
             }
         }
         None
+    }
+
+    /// Attempt to discover a bundled Artwork cursor pack relative to `base_dir`
+    /// (typically the directory containing `dcc-skydive.exe`):
+    /// 1. `<base_dir>/artwork/studio/cursors/contract.json`
+    /// 2. `<base_dir>/studio/cursors/contract.json`
+    /// 3. `<base_dir>/cursors/contract.json`
+    pub fn load_from_bundle_dir(base_dir: &Path) -> Option<Self> {
+        let artwork_dir = base_dir.join("artwork");
+        if let Ok(reg) = Self::load_from_artwork_root(&artwork_dir) {
+            return Some(reg);
+        }
+        if let Ok(reg) = Self::load_from_artwork_root(base_dir) {
+            return Some(reg);
+        }
+        let direct_contract = base_dir.join("cursors").join("contract.json");
+        Self::load_from_paths(base_dir, direct_contract).ok()
+    }
+
+    /// Load from explicit environment variables first, then fall back to a
+    /// verified Artwork cursor pack bundled next to `dcc-skydive.exe`.
+    pub fn load_from_env_or_bundle() -> Option<Self> {
+        Self::load_from_env().or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .and_then(|dir| Self::load_from_bundle_dir(&dir))
+        })
+    }
+
+    /// Resolve which profile key to activate, preferring explicit `requested`,
+    /// then the latest Artwork avatar-logo cursor (`"portrait-l"`), then
+    /// `"classic"`, then the first registered role in contract order.
+    pub fn select_profile_key(&self, requested: Option<&str>) -> Option<&str> {
+        requested
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .and_then(|k| {
+                self.contract
+                    .roles
+                    .get_key_value(k)
+                    .map(|(key, _)| key.as_str())
+            })
+            .or_else(|| {
+                self.contract
+                    .roles
+                    .get_key_value(PREFERRED_AVATAR_PROFILE_KEY)
+                    .map(|(key, _)| key.as_str())
+            })
+            .or_else(|| {
+                self.contract
+                    .roles
+                    .get_key_value(DEFAULT_PROFILE_KEY)
+                    .map(|(key, _)| key.as_str())
+            })
+            .or_else(|| self.contract.roles.keys().next().map(String::as_str))
+    }
+
+    /// Extract the active profile's display name, accent color, hotspot, and
+    /// SHA-256 verified on-disk PNG sprite paths for 60fps Direct2D GPU overlay
+    /// synchronization.
+    pub fn active_profile(&self, requested: Option<&str>) -> Option<ActiveCursorProfile> {
+        let key = self.select_profile_key(requested)?;
+        let role = self.contract.roles.get(key)?;
+        let accent = role
+            .accent
+            .as_deref()
+            .map(str::trim)
+            .filter(|hex| is_hex_color(hex))
+            .unwrap_or(DEFAULT_PROFILE_ACCENT)
+            .to_owned();
+        let name = if role.name.trim().is_empty() {
+            DEFAULT_PROFILE_NAME.to_owned()
+        } else {
+            role.name.trim().to_owned()
+        };
+        let hotspot = [
+            self.contract.logical_anchor[0] as f32 / self.contract.logical_size.max(1) as f32,
+            self.contract.logical_anchor[1] as f32 / self.contract.logical_size.max(1) as f32,
+        ];
+        let takeover_arrow_path = self.verified_png_path(&self.contract.shared_assets.takeover);
+        let mut slot_paths: BTreeMap<String, String> = BTreeMap::new();
+        for (slot, asset_ref) in role.asset_map() {
+            if let Some(p) = self.verified_png_path(asset_ref) {
+                slot_paths.insert(slot.clone(), p);
+            }
+        }
+        let mut state_paths = BTreeMap::new();
+        for (state, slot) in &role.states {
+            if slot == "takeover" {
+                if let Some(ref p) = takeover_arrow_path {
+                    state_paths.insert(state.clone(), p.clone());
+                }
+            } else if let Some(p) = slot_paths.get(slot) {
+                state_paths.insert(state.clone(), p.clone());
+            }
+        }
+        Some(ActiveCursorProfile {
+            key: key.to_owned(),
+            name,
+            accent,
+            click_pose_ms: CLICK_POSE_DURATION_MS,
+            is_portrait_variant: role.kind == "portrait_variant",
+            hotspot,
+            state_paths,
+            takeover_arrow_path,
+        })
+    }
+
+    fn verified_png_path(&self, asset: &AssetRef) -> Option<String> {
+        self.load_verified_png(asset).ok()?;
+        let rel = sanitize_relative_path(&asset.path).ok()?;
+        let full = self.artwork_root.join(rel);
+        full.to_str().map(str::to_owned)
     }
 
     pub fn contract(&self) -> &CursorContract {
@@ -271,15 +451,7 @@ impl CursorRegistry {
     /// arrow-only `takeover` asset. Returns `None` on any validation error so
     /// the caller falls back safely to the native/reticle pointer.
     pub fn build_overlay_payload(&self, requested_profile: Option<&str>) -> Option<Value> {
-        let profile_key = requested_profile
-            .filter(|k| self.contract.roles.contains_key(*k))
-            .or_else(|| {
-                self.contract
-                    .roles
-                    .contains_key("classic")
-                    .then_some("classic")
-            })
-            .or_else(|| self.contract.roles.keys().next().map(String::as_str))?;
+        let profile_key = self.select_profile_key(requested_profile)?;
         let role = self.contract.roles.get(profile_key)?;
 
         let takeover_bytes = self
@@ -331,15 +503,26 @@ impl CursorRegistry {
 }
 
 /// Produce the serialized JSON expression injected into `overlay.html`.
-/// Returns `"null"` whenever no valid external contract is configured, so the
-/// overlay remains on its safe fallback pointer without error.
+/// Checks explicit env vars first, then auto-discovers a bundled Artwork pack
+/// beside `dcc-skydive.exe`. Returns `"null"` whenever no valid contract is
+/// present, so the overlay remains on its safe fallback pointer without error.
 pub fn initial_overlay_payload_json() -> String {
     let requested = std::env::var(PROFILE_ENV).ok();
-    CursorRegistry::load_from_env()
+    CursorRegistry::load_from_env_or_bundle()
         .and_then(|registry| registry.build_overlay_payload(requested.as_deref()))
         .and_then(|value| serde_json::to_string(&value).ok())
         .map(|json| json.replace('<', "\\u003c"))
         .unwrap_or_else(|| "null".to_owned())
+}
+
+/// Resolve the active Artwork Buddy cursor profile (display name, accent hex,
+/// and 150 ms click pose duration) for native GPU overlays, falling back safely
+/// to Studio Classic defaults when no contract is bundled.
+pub fn active_cursor_profile() -> ActiveCursorProfile {
+    let requested = std::env::var(PROFILE_ENV).ok();
+    CursorRegistry::load_from_env_or_bundle()
+        .and_then(|registry| registry.active_profile(requested.as_deref()))
+        .unwrap_or_default()
 }
 
 /// Assemble the inline overlay HTML and fail closed to `"null"` when the
@@ -533,6 +716,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn is_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_hex_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    matches!(bytes.len(), 7 | 9) && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
 
 fn png_data_url(bytes: &[u8]) -> String {
@@ -759,5 +947,35 @@ mod tests {
             map_overlay_phase_to_cursor_state("takeover", Some("drag")),
             "takeover"
         );
+    }
+
+    #[test]
+    fn discovers_bundled_artwork_and_resolves_active_profile() {
+        let bundle = temp_root("bundle-discover");
+        let artwork = bundle.join("artwork");
+        write_sample_contract(&artwork, true, [4, 4]);
+
+        let registry = CursorRegistry::load_from_bundle_dir(&bundle).unwrap();
+        let profile = registry.active_profile(None).unwrap();
+        assert_eq!(profile.key, "classic");
+        assert_eq!(profile.name, "Classic");
+        assert_eq!(profile.accent, DEFAULT_PROFILE_ACCENT);
+        assert_eq!(profile.click_pose_ms, CLICK_POSE_DURATION_MS);
+        let (arrow_path, badge_path) = profile.sprite_for_state("idle");
+        assert!(arrow_path.is_some());
+        assert!(badge_path.is_some());
+        let (takeover_path, takeover_badge) = profile.sprite_for_state("takeover");
+        assert!(takeover_path.is_some());
+        assert!(takeover_badge.is_none());
+
+        let custom = registry.active_profile(Some("future-custom")).unwrap();
+        assert_eq!(custom.key, "future-custom");
+        assert_eq!(custom.name, "Future");
+
+        let empty = temp_root("bundle-empty");
+        assert!(CursorRegistry::load_from_bundle_dir(&empty).is_none());
+
+        let _ = fs::remove_dir_all(bundle);
+        let _ = fs::remove_dir_all(empty);
     }
 }
