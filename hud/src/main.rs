@@ -7,6 +7,7 @@ mod audio_io;
 mod computer;
 mod consent;
 mod cua;
+mod cursor_registry;
 mod decision;
 mod desktop_peer;
 mod diag;
@@ -125,9 +126,13 @@ fn render_hud_html() -> String {
 
 fn render_overlay_html() -> String {
     let i18n = i18n_script();
-    include_str!("../assets/overlay.html")
-        .replace("__TOKENS__", TOKENS)
-        .replace("__I18N__", &i18n)
+    let cursor_skin = cursor_registry::initial_overlay_payload_json();
+    cursor_registry::assemble_overlay_html(
+        include_str!("../assets/overlay.html"),
+        TOKENS,
+        &i18n,
+        &cursor_skin,
+    )
 }
 
 /// Normalize speech and call-control preferences when switching models or
