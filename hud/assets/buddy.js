@@ -1021,8 +1021,12 @@ window.receive=e=>{
      break
    case 'goal_receipt':{
      const incoming=e.receipt&&typeof e.receipt==='object'?e.receipt:{}
-     const key=incoming.user_task_id||incoming.run_id||incoming.schedule_id||''
-     const prevIndex=key?goalReceipts.findIndex(r=>(incoming.user_task_id&&r.user_task_id===incoming.user_task_id)||(incoming.run_id&&r.run_id===incoming.run_id)||(incoming.schedule_id&&r.schedule_id===incoming.schedule_id)):-1
+     const prevIndex=goalReceipts.findIndex(r=>{
+       if(incoming.run_id)return r.run_id===incoming.run_id
+       if(incoming.schedule_id&&r.schedule_id===incoming.schedule_id)return true
+       if(incoming.user_task_id&&!r.run_id&&r.user_task_id===incoming.user_task_id)return true
+       return false
+     })
      const merged=prevIndex>=0?Object.assign({},goalReceipts[prevIndex],incoming):Object.assign({},incoming)
      if(prevIndex>=0)goalReceipts.splice(prevIndex,1)
      goalReceipts.unshift(merged)

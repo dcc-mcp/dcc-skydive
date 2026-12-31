@@ -407,16 +407,17 @@ impl GoalAuthority {
     }
 
     /// Evaluate policy first, enforce in-session completed-alias ownership (replaying
-    /// the original hint for idempotent retries), then submit the run to CueMesh and
-    /// preserve `user_task_id`.
+    /// the original hint for idempotent retries), cache the resolved hint **before**
+    /// dispatching upstream so a lost response can still replay cleanly, and submit
+    /// the run to CueMesh while preserving `user_task_id`.
     ///
-    /// Returns `(receipt, resolved_hint)` so callers can record the exact hint sent
-    /// for subsequent idempotent retries under the same `idempotency_key`.
+    /// Returns `(receipt, resolved_hint)` so callers record alias ownership from the
+    /// hint actually sent rather than from retry input.
     pub async fn submit_goal_checked_with_hints(
         &self,
         req: GoalSubmitRequest,
         known_aliases: &HashMap<String, ObservedAlias>,
-        submitted_hints: &HashMap<String, UserTaskHint>,
+        submitted_hints: &std::sync::Arc<std::sync::Mutex<HashMap<String, UserTaskHint>>>,
     ) -> Result<(GoalReceipt, Option<UserTaskHint>), GoalError> {
         let outcome = evaluate_goal_policy(&req.goal, &req.trigger);
         if outcome.decision != Decision::ProposeDelegation {
@@ -424,18 +425,32 @@ impl GoalAuthority {
                 reason: outcome.reason,
             });
         }
+        let snapshot = submitted_hints
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
         let user_task = self
             .resolve_submit_hint(
                 &req.goal.id,
                 &req.trigger.idempotency_key,
                 req.user_task.as_ref(),
                 known_aliases,
-                submitted_hints,
+                &snapshot,
             )
             .await?;
         let hint_for_caller = user_task.clone();
+        let inserted_key = if let Some(hint) = user_task.as_ref()
+            && !req.trigger.idempotency_key.is_empty()
+            && let Ok(mut hints) = submitted_hints.lock()
+            && !hints.contains_key(&req.trigger.idempotency_key)
+        {
+            hints.insert(req.trigger.idempotency_key.clone(), hint.clone());
+            Some(req.trigger.idempotency_key.clone())
+        } else {
+            None
+        };
         let this = self.clone();
-        let receipt = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let auth = this.authority()?;
             let receipt = auth.submit_personal_run(
                 &req.content,
@@ -446,8 +461,20 @@ impl GoalAuthority {
             Ok::<_, GoalError>(GoalReceipt::from_run_receipt(receipt, None))
         })
         .await
-        .map_err(|e| GoalError::Runtime(e.to_string()))??;
-        Ok((receipt, hint_for_caller))
+        .map_err(|e| GoalError::Runtime(e.to_string()))
+        .and_then(|r| r);
+        match result {
+            Ok(receipt) => Ok((receipt, hint_for_caller)),
+            Err(err) => {
+                if let Some(key) = inserted_key
+                    && is_definitive_rejection(&err)
+                    && let Ok(mut hints) = submitted_hints.lock()
+                {
+                    hints.remove(&key);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Evaluate policy first, enforce completed-alias ownership, then submit
@@ -458,8 +485,9 @@ impl GoalAuthority {
         req: GoalSubmitRequest,
         known_aliases: &HashMap<String, ObservedAlias>,
     ) -> Result<GoalReceipt, GoalError> {
+        let hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
         let (receipt, _) = self
-            .submit_goal_checked_with_hints(req, known_aliases, &HashMap::new())
+            .submit_goal_checked_with_hints(req, known_aliases, &hints)
             .await?;
         Ok(receipt)
     }
@@ -638,17 +666,115 @@ impl GoalAuthority {
                     }
                     Ok(receipt.control.and_then(|c| c.status).or(receipt.outcome))
                 }
-                Err(_) => {
+                Err(
+                    ServiceError::Transport { .. }
+                    | ServiceError::UnsupportedCapability {
+                        applied_id: None, ..
+                    },
+                ) => {
                     let receipt = auth.cancel_run(&run_id)?;
                     Ok(receipt.status)
                 }
+                Err(other) => Err(GoalError::Upstream(other)),
             }
         })
         .await
         .map_err(|e| GoalError::Runtime(e.to_string()))?
     }
 
+    /// Resume a paused/cancelled task, or explicitly `Reopen` a completed task,
+    /// caching the resolved `UserTaskHint` before dispatch so retries under the
+    /// same `idempotency_key` replay the original intent even if the task status
+    /// changed after an unacknowledged response.
+    pub async fn resume_or_reopen_with_hints(
+        &self,
+        content: String,
+        idempotency_key: String,
+        user_task_id: String,
+        existing_status: &str,
+        alias: Option<String>,
+        submitted_hints: &std::sync::Arc<std::sync::Mutex<HashMap<String, UserTaskHint>>>,
+    ) -> Result<(GoalReceipt, UserTaskHint), GoalError> {
+        let cached_hint = submitted_hints
+            .lock()
+            .ok()
+            .and_then(|hints| hints.get(&idempotency_key).cloned());
+        let (hint, inserted_key) = if let Some(original) = cached_hint {
+            (original, None)
+        } else {
+            let task_path = format!(
+                "/api/v1/user-tasks/{}",
+                percent_encode_segment(&user_task_id)
+            );
+            let task_detail = self.client.get::<Value>(&task_path).await.ok();
+            let auth_status = task_detail.as_ref().and_then(|v| {
+                v["task"]["status"]
+                    .as_str()
+                    .or_else(|| v["status"].as_str())
+            });
+            let auth_alias = task_detail
+                .as_ref()
+                .and_then(|v| v["task"]["alias"].as_str().or_else(|| v["alias"].as_str()));
+            let is_different_goal = match (auth_alias, alias.as_deref()) {
+                (Some(existing), Some(requested)) => {
+                    !existing.trim().eq_ignore_ascii_case(requested.trim())
+                }
+                _ => false,
+            };
+            let intent = select_user_task_intent(
+                auth_status.or(Some(existing_status)),
+                auth_alias,
+                alias.as_deref(),
+                is_different_goal,
+            )?;
+            let hint = UserTaskHint {
+                intent,
+                alias,
+                target_id: Some(user_task_id.clone()),
+                summary: None,
+            };
+            let inserted = if !idempotency_key.is_empty()
+                && let Ok(mut hints) = submitted_hints.lock()
+                && !hints.contains_key(&idempotency_key)
+            {
+                hints.insert(idempotency_key.clone(), hint.clone());
+                Some(idempotency_key.clone())
+            } else {
+                None
+            };
+            (hint, inserted)
+        };
+        let hint_for_caller = hint.clone();
+        let this = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let auth = this.authority()?;
+            let receipt = auth.submit_personal_run(
+                &content,
+                &idempotency_key,
+                Some(NotificationMode::Default),
+                Some(&hint),
+            )?;
+            Ok::<_, GoalError>(GoalReceipt::from_run_receipt(receipt, Some(&user_task_id)))
+        })
+        .await
+        .map_err(|e| GoalError::Runtime(e.to_string()))
+        .and_then(|r| r);
+        match result {
+            Ok(receipt) => Ok((receipt, hint_for_caller)),
+            Err(err) => {
+                if let Some(key) = inserted_key
+                    && is_definitive_rejection(&err)
+                    && let Ok(mut hints) = submitted_hints.lock()
+                {
+                    hints.remove(&key);
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Resume a paused/cancelled task, or explicitly `Reopen` a completed task.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn resume_or_reopen(
         &self,
         content: String,
@@ -657,50 +783,18 @@ impl GoalAuthority {
         existing_status: &str,
         alias: Option<String>,
     ) -> Result<GoalReceipt, GoalError> {
-        let task_path = format!(
-            "/api/v1/user-tasks/{}",
-            percent_encode_segment(&user_task_id)
-        );
-        let task_detail = self.client.get::<Value>(&task_path).await.ok();
-        let auth_status = task_detail.as_ref().and_then(|v| {
-            v["task"]["status"]
-                .as_str()
-                .or_else(|| v["status"].as_str())
-        });
-        let auth_alias = task_detail
-            .as_ref()
-            .and_then(|v| v["task"]["alias"].as_str().or_else(|| v["alias"].as_str()));
-        let is_different_goal = match (auth_alias, alias.as_deref()) {
-            (Some(existing), Some(requested)) => {
-                !existing.trim().eq_ignore_ascii_case(requested.trim())
-            }
-            _ => false,
-        };
-        let intent = select_user_task_intent(
-            auth_status.or(Some(existing_status)),
-            auth_alias,
-            alias.as_deref(),
-            is_different_goal,
-        )?;
-        let hint = UserTaskHint {
-            intent,
-            alias,
-            target_id: Some(user_task_id.clone()),
-            summary: None,
-        };
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let auth = this.authority()?;
-            let receipt = auth.submit_personal_run(
-                &content,
-                &idempotency_key,
-                Some(NotificationMode::Default),
-                Some(&hint),
-            )?;
-            Ok(GoalReceipt::from_run_receipt(receipt, Some(&user_task_id)))
-        })
-        .await
-        .map_err(|e| GoalError::Runtime(e.to_string()))?
+        let hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (receipt, _) = self
+            .resume_or_reopen_with_hints(
+                content,
+                idempotency_key,
+                user_task_id,
+                existing_status,
+                alias,
+                &hints,
+            )
+            .await?;
+        Ok(receipt)
     }
 
     /// List durable schedules from CueMesh.
@@ -726,6 +820,30 @@ impl GoalAuthority {
         .await
         .map_err(|e| GoalError::Runtime(e.to_string()))?
     }
+}
+
+/// Returns true when CueMesh definitively rejected the request before creating
+/// or mutating a run (so a pre-dispatch cached idempotency hint may be discarded).
+fn is_definitive_rejection(err: &GoalError) -> bool {
+    matches!(
+        err,
+        GoalError::MissingAuth(_)
+            | GoalError::NonLoopbackEndpoint
+            | GoalError::InvalidCron(_)
+            | GoalError::MissingExpectedRevision
+            | GoalError::CompletedAliasReuse(_)
+            | GoalError::PolicyDenied { .. }
+            | GoalError::Upstream(
+                ServiceError::EmptyField(_)
+                    | ServiceError::Unauthorized { .. }
+                    | ServiceError::PermissionDenied { .. }
+                    | ServiceError::Conflict { .. }
+                    | ServiceError::RevisionConflict { .. }
+                    | ServiceError::TaskNotFound { .. }
+                    | ServiceError::SessionNotFound { .. }
+                    | ServiceError::InvalidTransition { .. }
+            )
+    )
 }
 
 fn percent_encode_segment(segment: &str) -> String {
@@ -923,6 +1041,7 @@ mod tests {
             run_seq: u64,
             inbox: usize,
             refuse_next_stop: bool,
+            conflict_next_stop: bool,
             fallback_cancels: usize,
             runs: std::collections::HashMap<String, (String, String)>,
             idem: std::collections::HashMap<String, String>,
@@ -1099,7 +1218,15 @@ mod tests {
                             let run_id = p
                                 .trim_start_matches("/api/v1/personal/codex/runs/")
                                 .trim_end_matches("/steer");
-                            if st.refuse_next_stop {
+                            if st.conflict_next_stop {
+                                st.conflict_next_stop = false;
+                                (
+                                    "409 Conflict",
+                                    serde_json::json!({
+                                        "error": "idempotency key reused with different payload"
+                                    }),
+                                )
+                            } else if st.refuse_next_stop {
                                 st.refuse_next_stop = false;
                                 (
                                     "202 Accepted",
@@ -1331,6 +1458,17 @@ mod tests {
         }
         assert_eq!(state.lock().unwrap().fallback_cancels, 0);
 
+        // 5a-2. Authoritative HTTP 409 Conflict from steer_stop propagates unchanged without fallback.
+        state.lock().unwrap().conflict_next_stop = true;
+        let conflicted = auth_b
+            .cancel_run(r1.run_id.clone(), Some("stop-conflict".into()))
+            .await;
+        assert!(matches!(
+            conflicted,
+            Err(GoalError::Upstream(ServiceError::Conflict { .. }))
+        ));
+        assert_eq!(state.lock().unwrap().fallback_cancels, 0);
+
         // 5b. Completed-alias guard blocks a different goal at the submit boundary (in-session).
         let mut known_aliases = HashMap::new();
         known_aliases.insert(
@@ -1375,8 +1513,11 @@ mod tests {
             target_id: None,
             summary: None,
         };
-        let mut submitted_hints = HashMap::new();
-        submitted_hints.insert(retry_trigger.idempotency_key.clone(), first_hint.clone());
+        let submitted_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        submitted_hints
+            .lock()
+            .unwrap()
+            .insert(retry_trigger.idempotency_key.clone(), first_hint.clone());
         let (retry_receipt, replayed_hint) = auth_b
             .submit_goal_checked_with_hints(
                 GoalSubmitRequest {
@@ -1398,6 +1539,7 @@ mod tests {
         //       list (no `alias` field), the lookup succeeds cleanly without fabricating ownership.
         let mut empty_map_trigger = sample_trigger();
         empty_map_trigger.idempotency_key = "idem-empty-session-map".into();
+        let empty_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
         let (empty_map_receipt, _) = auth_b
             .submit_goal_checked_with_hints(
                 GoalSubmitRequest {
@@ -1408,11 +1550,39 @@ mod tests {
                     user_task: Some(first_hint),
                 },
                 &HashMap::new(),
-                &HashMap::new(),
+                &empty_hints,
             )
             .await
             .unwrap();
         assert_eq!(empty_map_receipt.user_task_id.as_deref(), Some("ut-1"));
+
+        // 5b-4. GoalResume caches the resolved Reopen hint before dispatch and replays it on retry.
+        let resume_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (reopen_first, reopen_hint) = auth_b
+            .resume_or_reopen_with_hints(
+                "reopen task".into(),
+                "idem-reopen-hint".into(),
+                "ut-1".into(),
+                "completed",
+                Some("daily".into()),
+                &resume_hints,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopen_hint.intent, UserTaskIntent::Reopen);
+        let (reopen_retry, retry_hint) = auth_b
+            .resume_or_reopen_with_hints(
+                "reopen task".into(),
+                "idem-reopen-hint".into(),
+                "ut-1".into(),
+                "queued",
+                Some("daily".into()),
+                &resume_hints,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_hint.intent, UserTaskIntent::Reopen);
+        assert_eq!(reopen_retry.run_id, reopen_first.run_id);
 
         // 5c. Explicit cancel + reopen generates a new run_id.
         let cancelled = auth_b

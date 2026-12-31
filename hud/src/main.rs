@@ -2511,15 +2511,9 @@ impl App {
                     let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
                     let emit = self.callback(Lane::Schedule);
                     tokio::spawn(async move {
-                        let observed_alias = alias.clone();
                         let observed_goal_id = goal_id.clone();
-                        let observed_idem_key = idempotency_key.clone();
                         let known_aliases =
                             goal_aliases.lock().map(|m| m.clone()).unwrap_or_default();
-                        let submitted_hints = goal_submitted_hints
-                            .lock()
-                            .map(|m| m.clone())
-                            .unwrap_or_default();
                         let result = async {
                             let client = host.connect().await?;
                             let authority =
@@ -2555,7 +2549,7 @@ impl App {
                                         user_task,
                                     },
                                     &known_aliases,
-                                    &submitted_hints,
+                                    &goal_submitted_hints,
                                 )
                                 .await
                                 .map_err(anyhow::Error::from)
@@ -2563,15 +2557,13 @@ impl App {
                         .await;
                         match result {
                             Ok((receipt, resolved_hint)) => {
-                                if let Some(hint) = resolved_hint
-                                    && !observed_idem_key.is_empty()
-                                    && let Ok(mut hints) = goal_submitted_hints.lock()
-                                {
-                                    hints.entry(observed_idem_key).or_insert(hint);
-                                }
-                                if let (Some(a), Some(task_id)) =
-                                    (observed_alias.as_deref(), receipt.user_task_id.as_deref())
-                                {
+                                // Record alias ownership from the hint actually sent upstream
+                                // (which may come from idempotent retry replay), never from
+                                // unvalidated retry input.
+                                if let (Some(a), Some(task_id)) = (
+                                    resolved_hint.as_ref().and_then(|h| h.alias.as_deref()),
+                                    receipt.user_task_id.as_deref(),
+                                ) {
                                     let key = a.trim().to_ascii_lowercase();
                                     if !key.is_empty()
                                         && let Ok(mut map) = goal_aliases.lock()
@@ -2646,6 +2638,7 @@ impl App {
                 } else {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
+                    let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
                     let emit = self.callback(Lane::Schedule);
                     tokio::spawn(async move {
                         let result = async {
@@ -2653,19 +2646,20 @@ impl App {
                             let authority =
                                 personal_goal::GoalAuthority::from_client(&client, &agent_id)?;
                             authority
-                                .resume_or_reopen(
+                                .resume_or_reopen_with_hints(
                                     content,
                                     idempotency_key,
                                     user_task_id,
                                     &existing_status,
                                     alias,
+                                    &goal_submitted_hints,
                                 )
                                 .await
                                 .map_err(anyhow::Error::from)
                         }
                         .await;
                         match result {
-                            Ok(receipt) => emit(json!({
+                            Ok((receipt, _)) => emit(json!({
                                 "op": "goal_receipt",
                                 "receipt": receipt,
                             })),
