@@ -1,6 +1,6 @@
 //! A value edit is one bounded Computer Use operation. The model supplies
 //! visible text only. OS control identity, authority and readback stay local.
-use super::{Turn, frame::Frame, input::Step, running};
+use super::{Turn, frame::Frame, running};
 use crate::{
     cua::{Lease, Scope, Target},
     intent::{Action, Intent},
@@ -42,11 +42,12 @@ impl Edit {
             "{}",
             tr!("computer.field_ambiguous")
         );
-        // Reuse the raw-input text constraints and the direct-edit policy.
-        Step::Type {
-            text: self.value.clone(),
-        }
-        .input([1, 1], goal)?;
+        // Strict literal-only check for structured form-field overwrites (never freeform prose).
+        ensure!(
+            cfg!(windows) && super::input::literal_allowed(&self.value, goal),
+            "{}",
+            tr!("computer.input_literal_only")
+        );
         let action = Action::Fill(self.label.clone(), self.value.clone());
         ensure!(
             preferences::direct(&Intent::Act(action.clone()), true, false, false),
@@ -164,6 +165,7 @@ impl Edit {
 
 #[cfg(test)]
 mod tests {
+    use super::super::input::Step;
     use super::*;
 
     #[test]

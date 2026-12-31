@@ -82,6 +82,7 @@
   "voice.desktop.init_timeout": "等待 Desktop WebRTC 初始化超时",
   "voice.desktop.input_interrupted": "输入设备中断，已停止发送",
   "voice.desktop.invalid_answer": "Desktop WebRTC 无法应用通话应答，请核对 CueMesh 与 Codex 版本",
+  "voice.desktop.mic_silent_hint": "未检测到麦克风声音（「{device}」），请检查系统/远程音频麦克风，也可直接在输入框打字执行",
   "voice.desktop.no_audio": "设备未提供音频",
   "voice.desktop.provider_error": "Codex 返回了通话错误，已断开。请核对原会话",
   "voice.desktop.quiet_and_cancel": "已停播，正在取消任务",

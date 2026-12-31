@@ -49,12 +49,21 @@ pub enum Mode {
     Hangup,
     Stop,
 }
+pub struct LiveVideoCall {
+    pub provider: crate::realtime_cua::RealtimeProvider,
+    pub host: crate::host::Host,
+    pub target: crate::cua::Target,
+    pub device: String,
+    pub initial_prompt: Option<String>,
+}
+
 pub enum Source {
     Local(String),
     Push(String),
     File(PathBuf),
     Playback(PathBuf),
     Live(Conversation, Option<u32>, String),
+    LiveVideo(Box<LiveVideoCall>),
     Desktop(Box<crate::desktop_peer::Dial>),
     Text(Conversation, Option<u32>, String),
 }
@@ -86,6 +95,9 @@ impl Voice {
                     Source::File(path) => file(path, send_audio, rx, &emit).await,
                     Source::Playback(path) => sample(path, rx, &emit, output).await,
                     Source::Live(c, pid, device) => c.live(pid, device, rx, &emit, output).await,
+                    Source::LiveVideo(call) => {
+                        crate::realtime_cua::run_live_video_session(*call, rx, &emit, output).await
+                    }
                     Source::Desktop(dial) => dial.run(rx, &emit, output).await,
                     Source::Text(c, pid, text) => c.text(pid, text, rx, &emit).await,
                 };

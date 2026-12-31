@@ -168,6 +168,32 @@ fn cut_once(s: &str) -> Option<&str> {
             return Some(trim(&s[split_at..]));
         }
     }
+    // Strip a negated-old-task clause after an interruption lead-in, e.g.
+    // "算了,不创建十个随机小球了,你给我把dcc mcp写在屏幕上" -> "你给我把dcc mcp写在屏幕上".
+    if [
+        "不创建",
+        "不要创建",
+        "不用创建",
+        "不画",
+        "别画",
+        "不做",
+        "别做",
+        "不用做",
+        "不要做",
+        "不用打开",
+        "不打开",
+        "别打开",
+        "不用了",
+        "不要再",
+    ]
+    .iter()
+    .any(|neg| s.starts_with(neg))
+    {
+        if let Some(split_at) = s.find(['。', '！', '!', '，', ',', '；', ';']) {
+            return Some(trim(&s[split_at..]));
+        }
+        return Some("");
+    }
     None
 }
 fn cut(s: &str) -> Option<&str> {
@@ -247,13 +273,44 @@ pub fn parse(text: &str) -> Option<Request<'_>> {
     }
     if !tail.is_empty()
         && ([
-            "现在", "先", "帮我", "请", "去", "打开", "关闭", "关掉", "退掉",
+            "现在",
+            "先",
+            "帮我",
+            "你帮我",
+            "你给我",
+            "给我",
+            "把",
+            "在屏幕上",
+            "屏幕上",
+            "在桌面上",
+            "桌面上",
+            "请",
+            "去",
+            "打开",
+            "启动",
+            "关闭",
+            "关掉",
+            "退掉",
+            "退出",
+            "创建",
+            "画",
+            "写",
         ]
         .iter()
         .any(|p| tail.starts_with(p))
-            || ["now ", "please ", "close ", "open "]
-                .iter()
-                .any(|p| tail_lower.starts_with(p)))
+            || [
+                "now ",
+                "please ",
+                "close ",
+                "quit ",
+                "open ",
+                "launch ",
+                "write ",
+                "draw ",
+                "switch to ",
+            ]
+            .iter()
+            .any(|p| tail_lower.starts_with(p)))
         && !matches!(
             crate::intent::parse(tail),
             Some(
@@ -346,6 +403,15 @@ mod tests {
         assert_eq!(
             parse("不要了，关闭 Maya"),
             Some(Request::Replace("关闭 Maya"))
+        );
+        assert_eq!(
+            parse("算了,不创建十个随机小球了,你给我 把dcc mcp写在屏幕上"),
+            Some(Request::Replace("你给我 把dcc mcp写在屏幕上"))
+        );
+        assert_eq!(parse("算了，不创建十个随机小球了"), Some(Request::Stop));
+        assert_eq!(
+            parse("别做了，把 DCC MCP 写在屏幕上"),
+            Some(Request::Replace("把 DCC MCP 写在屏幕上"))
         );
     }
 }

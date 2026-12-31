@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-pub const VERSION: &str = "1.35.0";
+pub const VERSION: &str = "1.37.1";
 
 #[derive(Debug, Default)]
 pub(crate) struct FocusLeft {
@@ -25,6 +25,15 @@ impl std::fmt::Display for FocusLeft {
 impl std::error::Error for FocusLeft {}
 
 #[derive(Debug, Default)]
+pub(crate) struct HumanTakeover;
+impl std::fmt::Display for HumanTakeover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tr!("computer.human_takeover"))
+    }
+}
+impl std::error::Error for HumanTakeover {}
+
+#[derive(Debug, Default)]
 pub(crate) struct SessionInactive;
 impl std::fmt::Display for SessionInactive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -32,6 +41,15 @@ impl std::fmt::Display for SessionInactive {
     }
 }
 impl std::error::Error for SessionInactive {}
+
+#[derive(Debug, Default)]
+pub(crate) struct OverlayVerifyNeeded;
+impl std::fmt::Display for OverlayVerifyNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tr!("computer.cua_overlay_verify"))
+    }
+}
+impl std::error::Error for OverlayVerifyNeeded {}
 const fn digest(value: Option<&'static str>) -> &'static str {
     match value {
         Some(hash) => hash,
@@ -166,6 +184,28 @@ impl Scope {
 }
 
 pub fn verify_bundle() -> Result<PathBuf> {
+    #[cfg(windows)]
+    if use_native_sdk() {
+        // In-process `dcc-cua-sdk` handles capture, input, app catalog, launch,
+        // and window readiness directly without requiring `dcc-cua.exe` or
+        // `dcc-cua-uia.exe`. Verify the sibling `dcc_cua_sdk.dll` only if pinned
+        // and present on disk.
+        let exe = std::env::current_exe()?;
+        let sdk_sha = digest(option_env!("DCC_BUDDY_CUA_SDK_SHA256"));
+        for cand in [
+            exe.with_file_name("dcc_cua_sdk.dll"),
+            exe.with_file_name("cua").join("dcc_cua_sdk.dll"),
+        ] {
+            if cand.is_file() {
+                if sdk_sha.len() == 64 {
+                    verify_file(&cand, sdk_sha)?;
+                }
+                return Ok(cand);
+            }
+        }
+        return Ok(exe);
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     let dir = std::env::current_exe()?.with_file_name("cua");
     #[cfg(target_os = "macos")]
@@ -238,7 +278,92 @@ pub async fn for_process(pid: u32) -> Result<Vec<Target>> {
     ensure!(pid != 0, "{}", tr!("computer.cua_invalid_pid"));
     discover(None, Some(pid)).await
 }
+#[cfg(windows)]
+pub fn use_native_sdk() -> bool {
+    !std::env::var("DCC_BUDDY_FORCE_CUA_SIDECAR")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+}
+
 async fn discover(exact: Option<Binding>, pid: Option<u32>) -> Result<Vec<Target>> {
+    #[cfg(windows)]
+    if use_native_sdk() {
+        let raw = tokio::task::spawn_blocking(move || {
+            dcc_cua_sdk::native::list_visible_windows(pid, exact.map(|v| v.1))
+        })
+        .await?;
+        let raw_count = raw.len();
+        let raw_sample: Vec<Value> = raw
+            .iter()
+            .take(4)
+            .map(|w| {
+                json!({
+                    "pid": w.pid,
+                    "hwnd": w.window_id,
+                    "title": w.title,
+                    "class": w.class_name,
+                    "minimized": w.minimized,
+                    "visible": w.visible,
+                })
+            })
+            .collect();
+        let mut items: Vec<Target> = raw
+            .into_iter()
+            .map(|w| Target {
+                pid: w.pid,
+                window_id: w.window_id,
+                title: w.title,
+                app_name: w.app_name,
+                class_name: w.class_name,
+                owner_window_id: w.owner_window_id,
+                bounds: (w.bounds[2] > 0 && w.bounds[3] > 0).then_some(WindowBounds {
+                    x: Some(w.bounds[0]),
+                    y: Some(w.bounds[1]),
+                    width: w.bounds[2] as u32,
+                    height: w.bounds[3] as u32,
+                }),
+                is_foreground: w.is_foreground,
+                minimized: w.minimized,
+            })
+            .collect();
+        items.retain(|t| {
+            pid.is_none_or(|p| t.pid == p)
+                && exact.is_none_or(|binding| binding == (t.pid, t.window_id))
+                && t.pid != std::process::id()
+                && t.window_id != 0
+                && t.pid != 0
+                && !t.title.trim().is_empty()
+                && !t.minimized
+                && !matches!(
+                    t.class_name.as_str(),
+                    "ConsoleWindowClass"
+                        | "Tao Thread Event Target"
+                        | "Shell_TrayWnd"
+                        | "Progman"
+                        | "WorkerW"
+                )
+        });
+        if exact.is_some() && items.len() != 1 {
+            crate::diag::record(
+                "cua.discover_miss",
+                json!({
+                    "exact": exact,
+                    "pid": pid,
+                    "self_pid": std::process::id(),
+                    "raw_count": raw_count,
+                    "retained_count": items.len(),
+                    "raw": raw_sample,
+                }),
+            );
+        }
+        ensure!(
+            exact.is_none() || items.len() == 1,
+            "{}",
+            tr!("computer.cua_window_closed")
+        );
+        return Ok(items);
+    }
+
     let mut list = command()?;
     list.args(["list", "--on-screen", "--via", "local"]);
     if let Some(pid) = pid {
@@ -289,7 +414,64 @@ fn app_catalog_cache() -> &'static AppCatalogCache {
     APP_CATALOG_CACHE.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
-async fn fetch_apps_uncached() -> Result<Vec<Value>> {
+async fn fetch_apps_uncached(use_warm_cache: bool) -> Result<Vec<Value>> {
+    #[cfg(windows)]
+    if use_native_sdk() {
+        let catalog = tokio::task::spawn_blocking(move || {
+            dcc_cua_sdk::native::list_installed_apps(use_warm_cache)
+        })
+        .await?;
+        let list = catalog
+            .apps
+            .into_iter()
+            .map(|a| {
+                let aumid = a
+                    .aumid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let is_uwp = aumid.is_some()
+                    || a.launch_path
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("shell:appsfolder\\");
+                let mut launch_path = if is_uwp && a.launch_path.trim().is_empty() {
+                    aumid
+                        .as_deref()
+                        .map(|id| format!("shell:appsfolder\\{id}"))
+                        .unwrap_or_default()
+                } else {
+                    a.launch_path
+                };
+                let mut process_name = a.process_name;
+                if !is_uwp
+                    && launch_path.trim().to_ascii_lowercase().ends_with(".lnk")
+                    && let Some(resolved_exe) =
+                        resolve_windows_lnk_target(std::path::Path::new(launch_path.trim()))
+                {
+                    if process_name.is_none()
+                        && let Some(stem) = windows_exe_stem(&resolved_exe)
+                    {
+                        let base = strip_launcher_suffix(stem);
+                        process_name = Some(format!("{base}.exe"));
+                    }
+                    launch_path = resolved_exe;
+                }
+                json!({
+                    "name": a.name,
+                    "launch_path": launch_path,
+                    "aumid": aumid,
+                    "process_name": process_name,
+                    "source": a.source,
+                    "kind": if is_uwp { "uwp" } else { "desktop" },
+                })
+            })
+            .collect();
+        return Ok(list);
+    }
+
+    let _ = use_warm_cache;
     let out = timeout(
         Duration::from_secs(15),
         command()?.args(["apps", "--via", "local"]).output(),
@@ -314,14 +496,14 @@ pub async fn apps() -> Result<Vec<Value>> {
     {
         return Ok(list.clone());
     }
-    let list = fetch_apps_uncached().await?;
+    let list = fetch_apps_uncached(true).await?;
     *cache = Some((std::time::Instant::now(), list.clone()));
     Ok(list)
 }
 
 pub async fn apps_fresh() -> Result<Vec<Value>> {
     let mut cache = app_catalog_cache().lock().await;
-    let list = fetch_apps_uncached().await?;
+    let list = fetch_apps_uncached(false).await?;
     *cache = Some((std::time::Instant::now(), list.clone()));
     Ok(list)
 }
@@ -333,6 +515,19 @@ pub fn warm_apps_in_background() {
 }
 
 pub async fn activate(target: &Target) -> Result<()> {
+    #[cfg(windows)]
+    if use_native_sdk() {
+        let (pid, hwnd) = (target.pid, target.window_id);
+        let fg = tokio::task::spawn_blocking(move || {
+            dcc_cua_sdk::native::activate_window_by_id(pid, hwnd)
+        })
+        .await??;
+        if fg || crate::platform::foreground_hwnd() == Some(hwnd) {
+            return Ok(());
+        }
+        bail!("{}", tr!("computer.cua_activate_failed"));
+    }
+
     let out = timeout(
         Duration::from_secs(8),
         command()?
@@ -410,19 +605,330 @@ pub(crate) fn extract_windows_exe(raw: &str) -> Option<String> {
     (exe.len() >= 4 && exe[exe.len() - 4..].eq_ignore_ascii_case(".exe")).then(|| exe.to_owned())
 }
 
+/// Extract the filename stem from a Windows `.exe` path, handling both `\` and
+/// `/` separators regardless of the host OS.
+pub(crate) fn windows_exe_stem(exe: &str) -> Option<&str> {
+    let trimmed = exe.trim();
+    let file_name = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let (prefix, ext) = file_name.rsplit_once('.')?;
+    (ext.eq_ignore_ascii_case("exe") && !prefix.is_empty()).then_some(prefix)
+}
+
+/// Strip a trailing `-launcher` suffix (case-insensitive) when a non-empty
+/// base name remains.
+pub(crate) fn strip_launcher_suffix(stem: &str) -> &str {
+    const SUFFIX: &str = "-launcher";
+    let cut = stem.len().saturating_sub(SUFFIX.len());
+    if stem.len() > SUFFIX.len()
+        && stem.is_char_boundary(cut)
+        && stem[cut..].eq_ignore_ascii_case(SUFFIX)
+    {
+        &stem[..cut]
+    } else {
+        stem
+    }
+}
+
+#[cfg(any(windows, test))]
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+#[cfg(any(windows, test))]
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+#[cfg(any(windows, test))]
+fn read_utf16_nul(bytes: &[u8], start: usize, limit: usize) -> Option<String> {
+    let slice = bytes.get(start..limit)?;
+    let mut units = Vec::new();
+    for pair in slice.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*pair);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
+#[cfg(any(windows, test))]
+fn read_ansi_nul(bytes: &[u8], start: usize, limit: usize) -> Option<String> {
+    let slice = bytes.get(start..limit)?;
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    (end > 0).then(|| String::from_utf8_lossy(&slice[..end]).into_owned())
+}
+
+#[cfg(any(windows, test))]
+fn expand_windows_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('%') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('%') else {
+            out.push('%');
+            out.push_str(after);
+            return out;
+        };
+        let key = &after[..close];
+        if !key.is_empty()
+            && let Some(val) = std::env::vars_os()
+                .find(|(k, _)| k.to_str().is_some_and(|ks| ks.eq_ignore_ascii_case(key)))
+                .and_then(|(_, v)| v.into_string().ok())
+        {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(key);
+            out.push('%');
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse candidate target paths from a Windows Shell Link (`.lnk`, MS-SHLLINK)
+/// binary payload without spawning COM or PowerShell subprocesses.
+#[cfg(any(windows, test))]
+fn parse_windows_lnk_candidates(bytes: &[u8], lnk_dir: Option<&std::path::Path>) -> Vec<String> {
+    const LNK_HEADER_SIZE: u32 = 0x4C;
+    const HAS_TARGET_ID_LIST: u32 = 0x01;
+    const HAS_LINK_INFO: u32 = 0x02;
+    const HAS_NAME: u32 = 0x04;
+    const HAS_RELATIVE_PATH: u32 = 0x08;
+    const HAS_WORKING_DIR: u32 = 0x10;
+    const HAS_ARGUMENTS: u32 = 0x20;
+    const HAS_ICON_LOCATION: u32 = 0x40;
+    const IS_UNICODE: u32 = 0x80;
+    const ENV_VAR_BLOCK_SIG: u32 = 0xA000_0001;
+
+    if bytes.len() < 76 || read_u32_le(bytes, 0) != Some(LNK_HEADER_SIZE) {
+        return Vec::new();
+    }
+    let Some(flags) = read_u32_le(bytes, 20) else {
+        return Vec::new();
+    };
+    let is_unicode = (flags & IS_UNICODE) != 0;
+    let mut pos = 76usize;
+    let mut out = Vec::new();
+    let mut push_candidate = |cand: String| {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_owned());
+        }
+    };
+
+    if (flags & HAS_TARGET_ID_LIST) != 0 {
+        let Some(id_size) = read_u16_le(bytes, pos) else {
+            return out;
+        };
+        let Some(next) = pos
+            .checked_add(2)
+            .and_then(|p| p.checked_add(usize::from(id_size)))
+        else {
+            return out;
+        };
+        if next > bytes.len() {
+            return out;
+        }
+        pos = next;
+    }
+
+    if (flags & HAS_LINK_INFO) != 0 {
+        let li_start = pos;
+        let Some(li_size) = read_u32_le(bytes, pos).map(|n| n as usize) else {
+            return out;
+        };
+        let Some(li_end) = li_start.checked_add(li_size) else {
+            return out;
+        };
+        if li_size >= 28 && li_end <= bytes.len() {
+            let li_hdr_size = read_u32_le(bytes, pos + 4).unwrap_or(0);
+            let li_flags = read_u32_le(bytes, pos + 8).unwrap_or(0);
+            if (li_flags & 0x01) != 0 {
+                if li_hdr_size >= 0x24
+                    && li_size >= 36
+                    && let Some(u_base_off) = read_u32_le(bytes, pos + 28).map(|n| n as usize)
+                    && u_base_off > 0
+                    && let Some(base_pos) = li_start.checked_add(u_base_off)
+                    && let Some(mut path) = read_utf16_nul(bytes, base_pos, li_end)
+                {
+                    if let Some(u_suf_off) = read_u32_le(bytes, pos + 32).map(|n| n as usize)
+                        && u_suf_off > 0
+                        && let Some(suf_pos) = li_start.checked_add(u_suf_off)
+                        && let Some(suf) = read_utf16_nul(bytes, suf_pos, li_end)
+                    {
+                        path.push_str(&suf);
+                    }
+                    push_candidate(path);
+                }
+                if let Some(base_off) = read_u32_le(bytes, pos + 16).map(|n| n as usize)
+                    && base_off > 0
+                    && let Some(base_pos) = li_start.checked_add(base_off)
+                    && let Some(mut path) = read_ansi_nul(bytes, base_pos, li_end)
+                {
+                    if let Some(suf_off) = read_u32_le(bytes, pos + 24).map(|n| n as usize)
+                        && suf_off > 0
+                        && let Some(suf_pos) = li_start.checked_add(suf_off)
+                        && let Some(suf) = read_ansi_nul(bytes, suf_pos, li_end)
+                    {
+                        path.push_str(&suf);
+                    }
+                    push_candidate(path);
+                }
+            }
+            pos = li_end;
+        } else {
+            return out;
+        }
+    }
+
+    let mut rel_path: Option<String> = None;
+    for bit in [
+        HAS_NAME,
+        HAS_RELATIVE_PATH,
+        HAS_WORKING_DIR,
+        HAS_ARGUMENTS,
+        HAS_ICON_LOCATION,
+    ] {
+        if (flags & bit) == 0 {
+            continue;
+        }
+        let Some(count) = read_u16_le(bytes, pos).map(usize::from) else {
+            break;
+        };
+        let char_bytes = if is_unicode { 2 } else { 1 };
+        let Some(str_start) = pos.checked_add(2) else {
+            break;
+        };
+        let Some(str_end) = count
+            .checked_mul(char_bytes)
+            .and_then(|n| str_start.checked_add(n))
+        else {
+            break;
+        };
+        let Some(raw_slice) = bytes.get(str_start..str_end) else {
+            break;
+        };
+        if bit == HAS_RELATIVE_PATH {
+            let decoded = if is_unicode {
+                let units: Vec<u16> = raw_slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| u16::from_le_bytes(*p))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                String::from_utf8_lossy(raw_slice).into_owned()
+            };
+            if !decoded.trim().is_empty() {
+                rel_path = Some(decoded.trim().to_owned());
+            }
+        }
+        pos = str_end;
+    }
+
+    while let Some(blk_size) = read_u32_le(bytes, pos).map(|n| n as usize) {
+        if blk_size < 4 {
+            break;
+        }
+        let Some(blk_end) = pos.checked_add(blk_size) else {
+            break;
+        };
+        if blk_end > bytes.len() {
+            break;
+        }
+        if blk_size >= 788 && read_u32_le(bytes, pos + 4) == Some(ENV_VAR_BLOCK_SIG) {
+            if let Some(u_target) = read_utf16_nul(bytes, pos + 268, blk_end) {
+                push_candidate(expand_windows_env_vars(&u_target));
+            }
+            if let Some(a_target) = read_ansi_nul(bytes, pos + 8, pos + 268) {
+                push_candidate(expand_windows_env_vars(&a_target));
+            }
+        }
+        pos = blk_end;
+    }
+
+    if let Some(rel) = rel_path
+        && let Some(dir) = lnk_dir
+    {
+        push_candidate(dir.join(rel).to_string_lossy().into_owned());
+    }
+
+    out
+}
+
+#[cfg(windows)]
+fn resolve_windows_lnk_target(lnk_path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(lnk_path).ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(lnk_path).ok()?;
+    for candidate in parse_windows_lnk_candidates(&bytes, lnk_path.parent()) {
+        let Some(exe) = extract_windows_exe(&candidate) else {
+            continue;
+        };
+        let path = std::path::Path::new(&exe);
+        if path.is_absolute() && path.is_file() {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_verified_start_menu_lnk(raw: &str) -> Option<String> {
+    let path = std::path::Path::new(raw.trim());
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let in_start_menu = [
+        ("ProgramData", r"Microsoft\Windows\Start Menu"),
+        ("APPDATA", r"Microsoft\Windows\Start Menu"),
+    ]
+    .iter()
+    .filter_map(|(var, suffix)| {
+        let base = std::env::var_os(var)?;
+        std::fs::canonicalize(PathBuf::from(base).join(suffix)).ok()
+    })
+    .any(|root| canonical.starts_with(&root));
+    in_start_menu.then(|| raw.trim().to_owned())
+}
+
 #[cfg(windows)]
 fn resolve_direct_windows_exe(exe: &str) -> String {
-    let path = std::path::Path::new(exe);
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        && stem.len() > "-launcher".len()
-        && stem[stem.len() - "-launcher".len()..].eq_ignore_ascii_case("-launcher")
-    {
-        let base = &stem[..stem.len() - "-launcher".len()];
-        let sibling = path.with_file_name(format!("{base}.exe"));
-        if std::fs::symlink_metadata(&sibling).is_ok_and(|m| m.is_file())
-            && let Some(s) = sibling.to_str()
-        {
-            return s.to_owned();
+    if let Some(stem) = windows_exe_stem(exe) {
+        let base = strip_launcher_suffix(stem);
+        if base.len() < stem.len() {
+            let sibling = std::path::Path::new(exe).with_file_name(format!("{base}.exe"));
+            if std::fs::symlink_metadata(&sibling).is_ok_and(|m| m.is_file())
+                && let Some(s) = sibling.to_str()
+            {
+                return s.to_owned();
+            }
         }
     }
     exe.to_owned()
@@ -432,23 +938,76 @@ pub(crate) fn expected_launch_proc(item: &Value) -> Option<String> {
     #[cfg(windows)]
     if let Some(raw) = item["launch_path"].as_str()
         && let Some(exe) = extract_windows_exe(raw)
-        && let Some(stem) = std::path::Path::new(&exe)
-            .file_stem()
-            .and_then(|s| s.to_str())
+        && let Some(stem) = windows_exe_stem(&exe)
     {
-        let trimmed = if stem.len() > "-launcher".len()
-            && stem[stem.len() - "-launcher".len()..].eq_ignore_ascii_case("-launcher")
-        {
-            &stem[..stem.len() - "-launcher".len()]
-        } else {
-            stem
-        };
-        return Some(crate::decision::process(trimmed));
+        return Some(crate::decision::process(strip_launcher_suffix(stem)));
     }
     item["name"].as_str().map(crate::decision::process)
 }
 
+#[cfg(windows)]
+fn wait_for_launched_window(
+    launched_pid: Option<u32>,
+    expected_proc: Option<&str>,
+    before_hwnds: &std::collections::HashSet<u64>,
+    timeout_ms: u64,
+) -> Option<dcc_cua_sdk::native::NativeWindowInfo> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let windows = dcc_cua_sdk::native::list_visible_windows(None, None);
+        if let Some(pid) = launched_pid
+            && let Some(w) = windows.iter().find(|w| w.pid == pid)
+        {
+            return Some(w.clone());
+        }
+        if let Some(expected) = expected_proc
+            && let Some(w) = windows.iter().find(|w| {
+                !before_hwnds.contains(&w.window_id)
+                    && crate::decision::process(&w.app_name) == expected
+            })
+        {
+            return Some(w.clone());
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub async fn launch(item: &Value) -> Result<()> {
+    #[cfg(windows)]
+    if use_native_sdk() {
+        let expected = expected_launch_proc(item);
+        if let Some(ref proc_name) = expected
+            && wake_tray_window(std::slice::from_ref(proc_name))
+                .await
+                .is_some()
+        {
+            return Ok(());
+        }
+        let (option, argument) = windows_launch(item)?;
+        let req = dcc_cua_sdk::native::LaunchAppRequest {
+            path: (option == "--path").then(|| argument.clone()),
+            aumid: (option == "--aumid").then_some(argument),
+            ..Default::default()
+        };
+        tokio::task::spawn_blocking(move || {
+            let before_hwnds: std::collections::HashSet<u64> =
+                dcc_cua_sdk::native::list_visible_windows(None, None)
+                    .into_iter()
+                    .map(|w| w.window_id)
+                    .collect();
+            let launched =
+                dcc_cua_sdk::native::launch_app(&req).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let _ =
+                wait_for_launched_window(launched.pid, expected.as_deref(), &before_hwnds, 12_000);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        return Ok(());
+    }
+
     #[cfg(target_os = "linux")]
     let (option, argument) = linux_launch(item)?;
     #[cfg(windows)]
@@ -470,6 +1029,34 @@ pub async fn launch(item: &Value) -> Result<()> {
     verify_launch(out, expected.as_deref()).await.map(|_| ())
 }
 pub async fn launch_for_task(item: &Value) -> Result<u32> {
+    #[cfg(windows)]
+    if use_native_sdk() {
+        let (option, argument) = windows_launch(item)?;
+        let expected = expected_launch_proc(item);
+        let req = dcc_cua_sdk::native::LaunchAppRequest {
+            path: (option == "--path").then(|| argument.clone()),
+            aumid: (option == "--aumid").then_some(argument),
+            ..Default::default()
+        };
+        let pid = tokio::task::spawn_blocking(move || {
+            let before_hwnds: std::collections::HashSet<u64> =
+                dcc_cua_sdk::native::list_visible_windows(None, None)
+                    .into_iter()
+                    .map(|w| w.window_id)
+                    .collect();
+            let launched =
+                dcc_cua_sdk::native::launch_app(&req).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(pid) = launched.pid {
+                return Ok::<u32, anyhow::Error>(pid);
+            }
+            let win = wait_for_launched_window(None, expected.as_deref(), &before_hwnds, 18_000)
+                .context(tr!("computer.cua_launch_missing_id"))?;
+            Ok(win.pid)
+        })
+        .await??;
+        return Ok(pid);
+    }
+
     #[cfg(target_os = "linux")]
     let (option, argument) = linux_launch(item)?;
     #[cfg(windows)]
@@ -488,6 +1075,737 @@ pub async fn launch_for_task(item: &Value) -> Result<u32> {
     )
     .await??;
     launch_receipt(&output)
+}
+
+/// Tier-2 Skydive-style cross-platform desktop launcher fallback.
+/// Used when an explicitly allowed application is absent from the static OS
+/// catalog (e.g. portable `.exe`, Microsoft Store app without `.lnk`, or a
+/// custom studio tool):
+/// - Windows: `Win` -> single-line Unicode query -> `Enter` via `dcc_cua_sdk`
+///   (Explorer automatically owns the spawned process tree).
+/// - macOS: LaunchServices `open -a <app>` (covers `/Applications`,
+///   `~/Applications`, and Spotlight-indexed bundles).
+/// - Linux: desktop launcher lookup via `gtk-launch` / desktop session.
+pub async fn launch_via_desktop_launcher(app_name: &str) -> Result<u32> {
+    let trimmed = app_name.trim();
+    crate::decision::allowed_application(trimmed)?;
+    #[cfg(windows)]
+    {
+        if use_native_sdk() {
+            let query = trimmed.to_owned();
+            let launched = tokio::task::spawn_blocking(move || {
+                dcc_cua_sdk::native::launch_via_start_menu(&query, 14_000)
+            })
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let pid = launched
+                .pid
+                .context(tr!("computer.cua_launch_missing_id"))?;
+            crate::diag::record(
+                "app.launch_tier",
+                json!({
+                    "tier": "desktop_launcher_fallback",
+                    "os": "windows",
+                    "app": trimmed,
+                    "pid": pid,
+                    "target": launched.target,
+                }),
+            );
+            return Ok(pid);
+        }
+        bail!("{}", tr!("computer.cua_installed_required"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let before: std::collections::HashSet<u64> = windows()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.window_id)
+            .collect();
+        let status = timeout(
+            Duration::from_secs(12),
+            tokio::process::Command::new("open")
+                .args(["-a", trimmed])
+                .status(),
+        )
+        .await??;
+        ensure!(
+            status.success(),
+            "{}",
+            tr!("computer.cua_installed_required")
+        );
+        let wanted = crate::decision::process(trimmed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while std::time::Instant::now() < deadline {
+            if let Ok(list) = windows().await
+                && let Some(win) = list.into_iter().find(|w| {
+                    !before.contains(&w.window_id)
+                        && (crate::decision::process(&w.app_name) == wanted
+                            || w.title.to_lowercase().contains(&trimmed.to_lowercase()))
+                })
+            {
+                crate::diag::record(
+                    "app.launch_tier",
+                    json!({
+                        "tier": "desktop_launcher_fallback",
+                        "os": "macos",
+                        "app": trimmed,
+                        "pid": win.pid,
+                    }),
+                );
+                return Ok(win.pid);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        bail!("{}", tr!("computer.cua_launch_missing_id"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let before: std::collections::HashSet<u64> = windows()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.window_id)
+            .collect();
+        let desktop_id = format!("{}.desktop", trimmed.to_ascii_lowercase());
+        let status = timeout(
+            Duration::from_secs(12),
+            tokio::process::Command::new("gtk-launch")
+                .arg(&desktop_id)
+                .status(),
+        )
+        .await??;
+        ensure!(
+            status.success(),
+            "{}",
+            tr!("computer.cua_installed_required")
+        );
+        let wanted = crate::decision::process(trimmed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while std::time::Instant::now() < deadline {
+            if let Ok(list) = windows().await
+                && let Some(win) = list.into_iter().find(|w| {
+                    !before.contains(&w.window_id)
+                        && (crate::decision::process(&w.app_name) == wanted
+                            || w.title.to_lowercase().contains(&trimmed.to_lowercase()))
+                })
+            {
+                crate::diag::record(
+                    "app.launch_tier",
+                    json!({
+                        "tier": "desktop_launcher_fallback",
+                        "os": "linux",
+                        "app": trimmed,
+                        "pid": win.pid,
+                    }),
+                );
+                return Ok(win.pid);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        bail!("{}", tr!("computer.cua_launch_missing_id"));
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CloseAppOutcome {
+    pub closed: usize,
+    pub remaining: usize,
+    pub app_name: String,
+}
+
+#[derive(Clone, Debug)]
+struct ClosableWindow {
+    hwnd: u64,
+    pid: u32,
+    proc_stem: String,
+    title: String,
+}
+
+fn expand_close_aliases(query: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let mut push = |s: &str| {
+        let norm = crate::intent::normalize(s);
+        if !norm.is_empty() && !aliases.contains(&norm) {
+            aliases.push(norm);
+        }
+    };
+    let canonical = crate::decision::process(query);
+    push(&canonical);
+    push(query);
+    let extra: &[&str] = match canonical.as_str() {
+        "wechat" => &["wechat", "weixin", "微信"], // i18n-allow
+        "chrome" => &["chrome", "googlechrome"],
+        "msedge" => &["msedge", "edge"],
+        "visualstudiocode" => &["visualstudiocode", "code"],
+        "unrealengine" => &["unrealengine", "unrealeditor"],
+        "obsstudio" => &["obsstudio", "obs64", "obs32"],
+        "powerpoint" => &["powerpoint", "powerpnt"],
+        "word" => &["word", "winword"],
+        "calculator" => &["calculator", "calculatorapp", "calc"],
+        "feishu" => &["feishu", "lark", "飞书"], // i18n-allow
+        _ => &[],
+    };
+    for &a in extra {
+        push(a);
+    }
+    aliases
+}
+
+fn is_protected_system_proc(proc_norm: &str) -> bool {
+    matches!(
+        proc_norm,
+        "" | "explorer"
+            | "dwm"
+            | "csrss"
+            | "winlogon"
+            | "lsass"
+            | "searchhost"
+            | "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "applicationframehost"
+            | "textinputhost"
+            | "systemsettings"
+            | "lockapp"
+            | "sihost"
+            | "ctfmon"
+            | "conhost"
+            | "dccskydive"
+    )
+}
+
+fn matches_close_window(proc_stem: &str, title: &str, aliases: &[String]) -> bool {
+    let proc_norm = crate::intent::normalize(proc_stem);
+    if is_protected_system_proc(&proc_norm) {
+        return false;
+    }
+    let proc_key = crate::decision::process(proc_stem);
+    let title_norm = crate::intent::normalize(title);
+    for alias in aliases {
+        let alen = alias.chars().count();
+        if alen < 2 {
+            continue;
+        }
+        if proc_key == *alias || proc_norm == *alias {
+            return true;
+        }
+        if proc_norm.starts_with(alias.as_str()) {
+            return true;
+        }
+        if alen >= 4 && proc_norm.contains(alias.as_str()) {
+            return true;
+        }
+        if !title_norm.is_empty()
+            && (title_norm == *alias
+                || (title_norm.contains(alias.as_str()) && (alen >= 3 || !alias.is_ascii())))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn enumerate_closable_windows_sync(self_pid: u32) -> Vec<ClosableWindow> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM, TRUE},
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GW_OWNER, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowVisible,
+        },
+    };
+    use windows_sys::core::BOOL;
+
+    struct Ctx {
+        self_pid: u32,
+        out: Vec<ClosableWindow>,
+    }
+
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam as *mut Ctx);
+            if IsWindowVisible(hwnd) == 0 {
+                return TRUE;
+            }
+            if !GetWindow(hwnd, GW_OWNER).is_null() {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == ctx.self_pid {
+                return TRUE;
+            }
+            let mut title_buf = [0u16; 256];
+            let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let title = if title_len > 0 {
+                OsString::from_wide(&title_buf[..title_len as usize])
+                    .to_string_lossy()
+                    .trim()
+                    .to_owned()
+            } else {
+                String::new()
+            };
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return TRUE;
+            }
+            let mut path_buf = [0u16; 520];
+            let mut path_len = path_buf.len() as u32;
+            let ok =
+                QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut path_len);
+            let _ = CloseHandle(proc_handle);
+            if ok == 0 || path_len == 0 {
+                return TRUE;
+            }
+            let full = OsString::from_wide(&path_buf[..path_len as usize])
+                .to_string_lossy()
+                .into_owned();
+            let proc_stem = std::path::Path::new(&full)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if proc_stem.is_empty() {
+                return TRUE;
+            }
+            ctx.out.push(ClosableWindow {
+                hwnd: hwnd as usize as u64,
+                pid,
+                proc_stem,
+                title,
+            });
+            TRUE
+        }
+    }
+
+    let mut ctx = Ctx {
+        self_pid,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(callback), (&mut ctx as *mut Ctx) as LPARAM);
+    }
+    ctx.out
+}
+
+async fn list_closable_windows(self_pid: u32) -> Result<Vec<ClosableWindow>> {
+    #[cfg(windows)]
+    {
+        Ok(tokio::task::spawn_blocking(move || enumerate_closable_windows_sync(self_pid)).await?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(windows()
+            .await?
+            .into_iter()
+            .filter(|w| w.pid != self_pid)
+            .map(|w| ClosableWindow {
+                hwnd: w.window_id,
+                pid: w.pid,
+                proc_stem: w.app_name,
+                title: w.title,
+            })
+            .collect())
+    }
+}
+
+/// Enumerate all visible desktop windows plus minimized taskbar app windows so
+/// the semantic router (`duplex::classify_turn`) always knows apps like
+/// Discord, Slack, and Blender are open even when minimized to taskbar.
+pub async fn desktop_windows_for_router() -> Result<Vec<Target>> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut visible = matching_windows(None).await.unwrap_or_default();
+    #[cfg(windows)]
+    {
+        let self_pid = std::process::id();
+        if let Ok(extra) = list_closable_windows(self_pid).await {
+            for w in extra {
+                let proc_norm = crate::intent::normalize(&w.proc_stem);
+                if is_protected_system_proc(&proc_norm) {
+                    continue;
+                }
+                if !visible.iter().any(|v| v.window_id == w.hwnd) {
+                    visible.push(Target {
+                        pid: w.pid,
+                        window_id: w.hwnd,
+                        title: if w.title.is_empty() {
+                            w.proc_stem.clone()
+                        } else {
+                            w.title
+                        },
+                        app_name: format!("{}.exe", w.proc_stem),
+                        class_name: String::new(),
+                        owner_window_id: None,
+                        bounds: None,
+                        is_foreground: false,
+                        minimized: true,
+                    });
+                }
+            }
+        }
+    }
+    Ok(visible)
+}
+
+/// Gracefully close all top-level windows (including minimized taskbar windows!)
+/// of an explicitly allowed application (via native Win32 `WM_CLOSE` on Windows
+/// / `osascript` on macOS) and verify within ~950 ms whether the windows closed
+/// or popped an unsaved-changes dialog.
+pub async fn close_app_windows(query: &str) -> Result<CloseAppOutcome> {
+    crate::decision::allowed_application(query)?;
+    let aliases = expand_close_aliases(query);
+    let self_pid = std::process::id();
+    let initial = list_closable_windows(self_pid).await?;
+    let mut targets: Vec<ClosableWindow> = Vec::new();
+    for w in initial {
+        if w.pid != self_pid
+            && matches_close_window(&w.proc_stem, &w.title, &aliases)
+            && crate::decision::allowed_application(&w.proc_stem).is_ok()
+        {
+            targets.push(w);
+        }
+    }
+    if targets.is_empty() {
+        return Ok(CloseAppOutcome {
+            closed: 0,
+            remaining: 0,
+            app_name: query.to_owned(),
+        });
+    }
+    let app_name = targets[0].proc_stem.clone();
+    let target_hwnds: Vec<u64> = targets.iter().map(|w| w.hwnd).collect();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        for &hwnd in &target_hwnds {
+            unsafe {
+                let _ = PostMessageW(hwnd as *mut std::ffi::c_void, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let name = app_name.clone();
+        let _ = tokio::process::Command::new("osascript")
+            .args(["-e", &format!("tell application \"{name}\" to quit")])
+            .output()
+            .await;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(950);
+    let mut remaining = target_hwnds.len();
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(current) = list_closable_windows(self_pid).await {
+            remaining = target_hwnds
+                .iter()
+                .filter(|&&hwnd| current.iter().any(|w| w.hwnd == hwnd))
+                .count();
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    let closed = target_hwnds.len().saturating_sub(remaining);
+    crate::diag::record(
+        "app.close_fast",
+        json!({
+            "app": app_name,
+            "query": query,
+            "closed": closed,
+            "remaining": remaining,
+        }),
+    );
+    Ok(CloseAppOutcome {
+        closed,
+        remaining,
+        app_name,
+    })
+}
+
+/// Launch an explicitly allowed application detached in the background
+/// (reusing Tier-1 OS catalog highest-version selection with Tier-2 desktop
+/// launcher fallback) without stalling the active CUA turn.
+pub async fn launch_app_detached(app_label: &str) -> Result<(String, u32)> {
+    crate::decision::allowed_application(app_label)?;
+    let candidates = vec![app_label.to_owned()];
+    match crate::decision::installed_any(&candidates).await {
+        Ok(app) => {
+            let label = app["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(app_label)
+                .to_owned();
+            let pid = launch_for_task(&app).await?;
+            crate::diag::record(
+                "app.launch_bg",
+                json!({"tier": "os_catalog", "app": label, "pid": pid}),
+            );
+            Ok((label, pid))
+        }
+        Err(_) => {
+            let pid = launch_via_desktop_launcher(app_label).await?;
+            crate::diag::record(
+                "app.launch_bg",
+                json!({"tier": "desktop_launcher", "app": app_label, "pid": pid}),
+            );
+            Ok((app_label.to_owned(), pid))
+        }
+    }
+}
+
+/// Compact interactive UI Automation element surfaced to the unified brain for
+/// DPI-proof `click #N` and `type #N "text"` grounding.
+#[derive(Clone, Debug)]
+pub struct UiElementBrief {
+    pub id: u32,
+    pub role: String,
+    pub name: String,
+    pub value: Option<String>,
+    pub center: [i32; 2],
+    pub editable: bool,
+    pub focused: bool,
+}
+
+/// Compact UIA element table snapshot for the active target window.
+#[derive(Clone, Debug, Default)]
+pub struct UiSnapshotBrief {
+    pub document_title: Option<String>,
+    pub document_url: Option<String>,
+    pub elements: Vec<UiElementBrief>,
+}
+
+impl UiSnapshotBrief {
+    /// Convert element `#id`'s virtual-desktop center pixel to the model's
+    /// coordinate space (`upload_dims` on Windows or `[1000, 1000]` normalized).
+    pub fn resolve_point_in_space(
+        &self,
+        id: u32,
+        window_rect: [i32; 4],
+        space: [u32; 2],
+    ) -> Option<[u16; 2]> {
+        let el = self.elements.iter().find(|e| e.id == id)?;
+        let rw = window_rect[2].max(1) as f64;
+        let rh = window_rect[3].max(1) as f64;
+        let rx = (f64::from(el.center[0] - window_rect[0]) / rw).clamp(0.0, 0.999);
+        let ry = (f64::from(el.center[1] - window_rect[1]) / rh).clamp(0.0, 0.999);
+        let x = (rx * f64::from(space[0].saturating_sub(1))).round() as u16;
+        let y = (ry * f64::from(space[1].saturating_sub(1))).round() as u16;
+        Some([x, y])
+    }
+
+    /// Render a compact, token-efficient `UI_ELEMENTS` table for the visual prompt.
+    pub fn format_prompt_line(&self, window_rect: [i32; 4], space: [u32; 2]) -> Option<String> {
+        if self.elements.is_empty() && self.document_url.is_none() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        if let Some(ref url) = self.document_url {
+            let title = self.document_title.as_deref().unwrap_or("");
+            lines.push(format!("ACTIVE_DOCUMENT: title=\"{title}\" url=\"{url}\""));
+        }
+        if !self.elements.is_empty() {
+            let mut items = Vec::new();
+            for el in self.elements.iter().take(32) {
+                let Some([x, y]) = self.resolve_point_in_space(el.id, window_rect, space) else {
+                    continue;
+                };
+                let flags = match (el.editable, el.focused) {
+                    (true, true) => "*^",
+                    (true, false) => "*",
+                    (false, true) => "^",
+                    (false, false) => "",
+                };
+                let val = el
+                    .value
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("={}", serde_json::to_string(s).unwrap_or_default()))
+                    .unwrap_or_default();
+                let label = serde_json::to_string(&el.name).unwrap_or_else(|_| "\"\"".to_owned());
+                items.push(format!(
+                    "#{} [{}{flags}] {label}{val} @({x},{y})",
+                    el.id, el.role
+                ));
+            }
+            if !items.is_empty() {
+                lines.push(format!(
+                    "UI_ELEMENTS (prefer `click #N` / `type #N \"text\"`; *=editable ^=focused): {}",
+                    items.join(" | ")
+                ));
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+/// Expand a canonical or user-spoken app name into all Windows executable stems
+/// that might own its system-tray-hidden main window (e.g. WeChat 4.0 runs as
+/// `Weixin.exe` while older installs run as `WeChat.exe`).
+pub fn tray_process_aliases(raw: &str) -> Vec<String> {
+    let canonical = crate::decision::process(raw);
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        let clean = s.trim().to_ascii_lowercase();
+        let stem = clean.strip_suffix(".exe").unwrap_or(&clean);
+        if !stem.is_empty() && !out.iter().any(|existing| existing == stem) {
+            out.push(stem.to_owned());
+        }
+    };
+    push(raw);
+    push(&canonical);
+    let extras: &[&str] = match canonical.as_str() {
+        "wechat" => &["weixin", "wechat"],
+        "feishu" => &["feishu", "lark"],
+        "dingtalk" => &["dingtalk", "dingtalklauncher"],
+        "qq" => &["qq", "qqnt"],
+        "telegram" => &["telegram"],
+        "discord" => &["discord"],
+        "slack" => &["slack"],
+        _ => &[],
+    };
+    for alias in extras {
+        push(alias);
+    }
+    out
+}
+
+/// Unhide and restore a running system-tray-hidden main window matching any
+/// candidate app alias (e.g. WeChat `Weixin.exe`, Slack, Discord, Feishu, DingTalk)
+/// directly in-process via `dcc-cua-sdk` without spawning a dead duplicate stub.
+pub async fn wake_tray_window(candidates: &[String]) -> Option<Target> {
+    #[cfg(windows)]
+    {
+        if !use_native_sdk() || candidates.is_empty() {
+            return None;
+        }
+        let mut names = Vec::new();
+        for cand in candidates {
+            for alias in tray_process_aliases(cand) {
+                if !names.contains(&alias) {
+                    names.push(alias);
+                }
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let woken = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            dcc_cua_sdk::native::wake_tray_window(&refs)
+        })
+        .await
+        .ok()??;
+        let bounds = (woken.bounds[2] > 0 && woken.bounds[3] > 0).then_some(WindowBounds {
+            x: Some(woken.bounds[0]),
+            y: Some(woken.bounds[1]),
+            width: woken.bounds[2] as u32,
+            height: woken.bounds[3] as u32,
+        });
+        Some(Target {
+            pid: woken.pid,
+            owner_window_id: woken.owner_window_id,
+            bounds,
+            window_id: woken.window_id,
+            title: woken.title,
+            app_name: woken.app_name,
+            class_name: woken.class_name,
+            is_foreground: woken.is_foreground,
+            minimized: woken.minimized,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = candidates;
+        None
+    }
+}
+
+/// Open a validated `http://` or `https://` URL directly in the user's default
+/// browser in-process (via `dcc-cua-sdk` `ShellExecuteW` on Windows).
+pub async fn open_url(url: &str) -> Result<()> {
+    let clean = url.trim().to_owned();
+    ensure!(
+        clean.starts_with("http://") || clean.starts_with("https://"),
+        "only http:// and https:// URLs are allowed"
+    );
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || dcc_cua_sdk::native::open_url(&clean))
+            .await
+            .context("open_url worker panicked")?
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let bin = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let status = Command::new(bin)
+            .arg(&clean)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .context("launch browser URL")?;
+        ensure!(status.success(), "open URL exited with {status}");
+        Ok(())
+    }
+}
+
+/// Capture a bounded (`<= 320 ms`) in-process UIA interactive element table for
+/// `(pid, hwnd)` via `dcc-cua-sdk` so the visual brain can click/type controls
+/// by `#id` without pixel guesswork.
+pub async fn snapshot_ui_elements(pid: u32, hwnd: u64) -> Option<UiSnapshotBrief> {
+    #[cfg(windows)]
+    {
+        if pid == 0 || hwnd == 0 {
+            return None;
+        }
+        let res = timeout(
+            Duration::from_millis(320),
+            tokio::task::spawn_blocking(move || {
+                dcc_cua_sdk::native::snapshot_ui_elements(pid, hwnd, 120, 6)
+            }),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .ok()?;
+        let elements = res
+            .elements
+            .into_iter()
+            .map(|e| UiElementBrief {
+                id: e.id,
+                role: e.role,
+                name: e.name,
+                value: e.value,
+                center: e.center,
+                editable: e.editable,
+                focused: e.focused,
+            })
+            .collect();
+        Some(UiSnapshotBrief {
+            document_title: res.document_title,
+            document_url: res.document_url,
+            elements,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, hwnd);
+        None
+    }
 }
 
 /// Launch a new, explicitly selected catalog application for an exchange.
@@ -594,6 +1912,20 @@ pub(crate) async fn launch_exchange(program: &ExchangeProgram) -> Result<u32> {
         tr!("computer.cua_exchange_file_changed")
     );
     crate::timing::mark("exchange_launch_requested");
+    #[cfg(windows)]
+    if use_native_sdk() {
+        let req = dcc_cua_sdk::native::LaunchAppRequest {
+            path: Some(path.to_string_lossy().into_owned()),
+            new_instance: true,
+            ..Default::default()
+        };
+        let launched = tokio::task::spawn_blocking(move || dcc_cua_sdk::native::launch_app(&req))
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(pid) = launched.pid {
+            return Ok(pid);
+        }
+    }
     let output = timeout(
         Duration::from_secs(30),
         command()?
@@ -645,19 +1977,36 @@ fn windows_launch(item: &Value) -> Result<(&'static str, String)> {
         );
         return Ok(("--aumid", id.to_owned()));
     }
-    let extracted = extract_windows_exe(path).context(tr!("computer.cua_installed_required"))?;
-    let resolved = resolve_direct_windows_exe(&extracted);
-    let file = std::path::Path::new(&resolved);
-    ensure!(
-        file.is_absolute()
-            && file.is_file()
-            && file
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
-        "{}",
-        tr!("computer.cua_installed_required")
-    );
-    Ok(("--path", resolved))
+    if let Some(extracted) = extract_windows_exe(path) {
+        let resolved = resolve_direct_windows_exe(&extracted);
+        let file = std::path::Path::new(&resolved);
+        ensure!(
+            file.is_absolute()
+                && file.is_file()
+                && file
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+            "{}",
+            tr!("computer.cua_installed_required")
+        );
+        return Ok(("--path", resolved));
+    }
+    if let Some(lnk) = is_verified_start_menu_lnk(path) {
+        if let Some(exe) = resolve_windows_lnk_target(std::path::Path::new(&lnk)) {
+            let resolved = resolve_direct_windows_exe(&exe);
+            let file = std::path::Path::new(&resolved);
+            if file.is_absolute()
+                && file.is_file()
+                && file
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            {
+                return Ok(("--path", resolved));
+            }
+        }
+        return Ok(("--path", lnk));
+    }
+    bail!("{}", tr!("computer.cua_installed_required"));
 }
 
 fn launch_receipt(out: &std::process::Output) -> Result<u32> {
@@ -834,12 +2183,26 @@ async fn verify_launch(out: std::process::Output, expected_proc: Option<&str>) -
     bail!("{}", tr!("computer.cua_launch_unconfirmed"))
 }
 
+#[allow(clippy::large_enum_variant)]
+enum LeaseBackend {
+    #[cfg(windows)]
+    Native {
+        session: std::sync::Arc<std::sync::Mutex<dcc_cua_sdk::native::NativeSession>>,
+        overlay: Option<crate::guide_overlay::GuideOverlay>,
+        obs_seq: u64,
+        pending_post: Option<dcc_cua_sdk::native::NativeCapturedFrame>,
+    },
+    Sidecar {
+        process: Child,
+        stdout: BufReader<ChildStdout>,
+        id: String,
+        serial: u64,
+    },
+}
+
 pub struct Lease {
-    process: Child,
-    stdout: BufReader<ChildStdout>,
-    id: String,
+    backend: LeaseBackend,
     pub target: Target,
-    serial: u64,
 }
 
 fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
@@ -923,6 +2286,13 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
             );
             crate::timing::mark("target_occluded");
             let details = v.pointer("/details").unwrap_or(&v);
+            if details
+                .pointer("/native_input_fence/hit_is_target_or_child")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Err(OverlayVerifyNeeded.into());
+            }
             let hint = match details
                 .pointer("/native_input_fence/hit_is_target_or_child")
                 .and_then(Value::as_bool)
@@ -958,8 +2328,395 @@ fn unwrap_result(wire: &Value, serial: u64) -> Result<Value> {
     Ok(v)
 }
 
+#[cfg(windows)]
+fn native_pacing_from_env() -> dcc_cua_sdk::native::PointerPacing {
+    std::env::var("DCC_BUDDY_PACING")
+        .ok()
+        .map(|v| dcc_cua_sdk::native::PointerPacing::parse(&v))
+        .unwrap_or(dcc_cua_sdk::native::PointerPacing::Fast)
+}
+
+#[cfg(windows)]
+fn parse_native_button(raw: Option<&str>) -> dcc_cua_sdk::native::WindowsPointerButton {
+    match raw.unwrap_or("left") {
+        "right" => dcc_cua_sdk::native::WindowsPointerButton::Right,
+        "middle" => dcc_cua_sdk::native::WindowsPointerButton::Middle,
+        _ => dcc_cua_sdk::native::WindowsPointerButton::Left,
+    }
+}
+
+#[cfg(windows)]
+fn action_json_to_native(action: &Value) -> Result<dcc_cua_sdk::native::NativeAction> {
+    use dcc_cua_sdk::native::{CoordinateSpace, NativeAction, WindowsPointerButton};
+    let kind = action["action"]
+        .as_str()
+        .context("missing action name in native dispatch")?;
+    let modifiers: Vec<String> = action["modifiers"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let coord = |key: &str| -> Result<i32> {
+        action[key]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .with_context(|| format!("missing `{key}` coordinate"))
+    };
+    match kind {
+        "move" => Ok(NativeAction::Move {
+            x: coord("x")?,
+            y: coord("y")?,
+            space: CoordinateSpace::Window,
+            pacing: None,
+        }),
+        "click" => Ok(NativeAction::Click {
+            x: coord("x")?,
+            y: coord("y")?,
+            space: CoordinateSpace::Window,
+            button: Some(parse_native_button(action["button"].as_str())),
+            count: Some(1),
+            modifiers,
+            pacing: None,
+        }),
+        "double_click" => Ok(NativeAction::Click {
+            x: coord("x")?,
+            y: coord("y")?,
+            space: CoordinateSpace::Window,
+            button: Some(WindowsPointerButton::Left),
+            count: Some(2),
+            modifiers,
+            pacing: None,
+        }),
+        "right_click" => Ok(NativeAction::Click {
+            x: coord("x")?,
+            y: coord("y")?,
+            space: CoordinateSpace::Window,
+            button: Some(WindowsPointerButton::Right),
+            count: Some(1),
+            modifiers,
+            pacing: None,
+        }),
+        "drag" => {
+            let path = action["path"]
+                .as_array()
+                .context("drag missing `path` array")?;
+            let pts: Vec<[i32; 2]> = path
+                .iter()
+                .filter_map(|p| {
+                    let x = p["x"].as_i64().and_then(|v| i32::try_from(v).ok())?;
+                    let y = p["y"].as_i64().and_then(|v| i32::try_from(v).ok())?;
+                    Some([x, y])
+                })
+                .collect();
+            ensure!(pts.len() >= 2, "drag requires at least 2 points");
+            let duration_ms = action["duration_ms"].as_u64();
+            let button = Some(parse_native_button(action["button"].as_str()));
+            if pts.len() == 2 {
+                Ok(NativeAction::Drag {
+                    from_x: pts[0][0],
+                    from_y: pts[0][1],
+                    to_x: pts[1][0],
+                    to_y: pts[1][1],
+                    space: CoordinateSpace::Window,
+                    button,
+                    duration_ms,
+                    modifiers,
+                    pacing: None,
+                })
+            } else {
+                Ok(NativeAction::Stroke {
+                    points: pts,
+                    space: CoordinateSpace::Window,
+                    button,
+                    duration_ms,
+                    modifiers,
+                    pacing: None,
+                })
+            }
+        }
+        "scroll" => Ok(NativeAction::Scroll {
+            x: coord("x")?,
+            y: coord("y")?,
+            space: CoordinateSpace::Window,
+            delta_x: action["scroll_x"].as_i64().unwrap_or(0) as i32,
+            delta_y: action["scroll_y"].as_i64().unwrap_or(0) as i32,
+            modifiers,
+            pacing: None,
+        }),
+        "keypress" | "keyboard_shortcut" => {
+            let keys: Vec<String> = action["keys"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(NativeAction::Keypress {
+                keys,
+                duration_ms: action["duration_ms"].as_u64(),
+            })
+        }
+        "key_sequence" => {
+            let chords: Vec<String> = action["keys"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(NativeAction::KeySequence {
+                chords,
+                delay_ms: action["delay_ms"].as_u64(),
+            })
+        }
+        "type" => Ok(NativeAction::TypeText {
+            text: action["text"].as_str().unwrap_or_default().to_owned(),
+            cadence: None,
+        }),
+        other => bail!("unsupported native action `{other}`"),
+    }
+}
+
 impl Lease {
+    pub fn is_native(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self.backend, LeaseBackend::Native { .. })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn guide_overlay(&self) -> Option<crate::guide_overlay::GuideOverlay> {
+        #[cfg(windows)]
+        if let LeaseBackend::Native { overlay, .. } = &self.backend {
+            return overlay.clone();
+        }
+        None
+    }
+
+    pub fn human_interrupted(&self) -> bool {
+        #[cfg(windows)]
+        if let LeaseBackend::Native { session, .. } = &self.backend
+            && let Ok(guard) = session.lock()
+        {
+            return guard.human_interrupted();
+        }
+        false
+    }
+
+    /// Clear the human-interrupt latch so execution can resume cleanly after
+    /// the user finishes manual adjustments and clicks Resume / speaks "continue".
+    pub fn reset_human_interrupt(&self) {
+        #[cfg(windows)]
+        if let LeaseBackend::Native { session, .. } = &self.backend
+            && let Ok(guard) = session.lock()
+        {
+            guard.reset_human_interrupt();
+        }
+    }
+
+    #[cfg(windows)]
+    pub async fn grab_native_frame(
+        &mut self,
+    ) -> Result<(String, String, dcc_cua_sdk::native::NativeCapturedFrame)> {
+        let (session, obs_seq, pid, hwnd) = match &mut self.backend {
+            LeaseBackend::Native {
+                session, obs_seq, ..
+            } => (
+                std::sync::Arc::clone(session),
+                obs_seq,
+                self.target.pid,
+                self.target.window_id,
+            ),
+            LeaseBackend::Sidecar { .. } => bail!("grab_native_frame called on sidecar lease"),
+        };
+        if crate::platform::foreground_hwnd() != Some(hwnd) {
+            return Err(FocusLeft {
+                input_maybe_sent: false,
+            }
+            .into());
+        }
+        let (frame, title) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut sess = session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native session lock poisoned"))?;
+            let frame = sess
+                .grab_frame(120)
+                .map_err(|err| anyhow::anyhow!("native WGC grab_frame failed: {err}"))?;
+            let title = sess.window_info().map(|w| w.title).unwrap_or_default();
+            Ok((frame, title))
+        })
+        .await??;
+        *obs_seq += 1;
+        let obs_id = format!("native-{pid}-{hwnd}-{}", *obs_seq);
+        let title = if title.is_empty() {
+            self.target.title.clone()
+        } else {
+            self.target.title = title.clone();
+            title
+        };
+        Ok((obs_id, title, frame))
+    }
+
+    /// Grab one WGC frame from the persistent native session without requiring
+    /// the target window to hold foreground focus (safe for read-only WebRTC
+    /// video streaming; physical input execution still strictly requires focus).
+    #[cfg(windows)]
+    pub async fn grab_native_frame_passive(
+        &self,
+        timeout_ms: u32,
+    ) -> Result<dcc_cua_sdk::native::NativeCapturedFrame> {
+        let session = match &self.backend {
+            LeaseBackend::Native { session, .. } => std::sync::Arc::clone(session),
+            LeaseBackend::Sidecar { .. } => {
+                bail!("grab_native_frame_passive requires native lease")
+            }
+        };
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut sess = session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native session lock poisoned"))?;
+            sess.grab_frame(timeout_ms)
+                .map_err(|err| anyhow::anyhow!("native WGC grab_frame failed: {err}"))
+        })
+        .await?
+    }
+
+    /// Execute one typed `NativeAction` directly through the in-process SDK
+    /// while streaming live 60fps `TrajectoryEvent` updates to `GuideOverlay`.
+    #[cfg(windows)]
+    pub async fn execute_native_direct(
+        &mut self,
+        action: dcc_cua_sdk::native::NativeAction,
+    ) -> Result<dcc_cua_sdk::native::NativeActionResult> {
+        let (session, overlay, hwnd) = match &self.backend {
+            LeaseBackend::Native {
+                session, overlay, ..
+            } => (
+                std::sync::Arc::clone(session),
+                overlay.clone(),
+                self.target.window_id,
+            ),
+            LeaseBackend::Sidecar { .. } => bail!("execute_native_direct requires native lease"),
+        };
+        if crate::platform::foreground_hwnd() != Some(hwnd) {
+            return Err(FocusLeft {
+                input_maybe_sent: false,
+            }
+            .into());
+        }
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut sess = session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native session lock poisoned"))?;
+            let mut sink = |ev: dcc_cua_sdk::native::TrajectoryEvent| {
+                if let Some(ref ov) = overlay {
+                    ov.on_trajectory(ev);
+                }
+            };
+            sess.execute(&action, Some(&mut sink))
+                .map_err(|err| anyhow::anyhow!("{err}"))
+        })
+        .await?
+    }
+
+    #[cfg(windows)]
+    pub fn take_native_post_frame(
+        &mut self,
+    ) -> Option<(String, String, dcc_cua_sdk::native::NativeCapturedFrame)> {
+        if let LeaseBackend::Native {
+            obs_seq,
+            pending_post,
+            ..
+        } = &mut self.backend
+            && let Some(frame) = pending_post.take()
+        {
+            *obs_seq += 1;
+            let obs_id = format!(
+                "native-{}-{}-{}",
+                self.target.pid, self.target.window_id, *obs_seq
+            );
+            return Some((obs_id, self.target.title.clone(), frame));
+        }
+        None
+    }
+
     pub async fn start(target: Target, scope: Scope) -> Result<Self> {
+        let pixel = matches!(scope, Scope::Pointer | Scope::Computer);
+        #[cfg(windows)]
+        if pixel && use_native_sdk() {
+            let (pid, hwnd) = (target.pid, target.window_id);
+            let init_rect = target
+                .bounds
+                .as_ref()
+                .map(|b| {
+                    [
+                        b.x.unwrap_or(0),
+                        b.y.unwrap_or(0),
+                        b.width as i32,
+                        b.height as i32,
+                    ]
+                })
+                .unwrap_or([0, 0, 1280, 720]);
+            let overlay = crate::guide_overlay::GuideOverlay::start(pid, hwnd, init_rect);
+            let overlay_pid = overlay.as_ref().map(|o| o.pid());
+            let overlay_hwnd = overlay.as_ref().map(|o| o.hwnd()).filter(|&h| h != 0);
+            let pacing = native_pacing_from_env();
+            let session = tokio::task::spawn_blocking(move || {
+                let mut cfg = dcc_cua_sdk::native::NativeSessionConfig {
+                    pacing,
+                    keyboard_cadence: dcc_cua_sdk::native::KeyboardCadence::Fast,
+                    enable_human_takeover_hook: true,
+                    enable_persistent_wgc: true,
+                    ..Default::default()
+                };
+                if let Some(opid) = overlay_pid {
+                    cfg.trusted_overlay_pids.push(opid);
+                }
+                if let Some(ohwnd) = overlay_hwnd {
+                    cfg.trusted_overlay_hwnds.push(ohwnd);
+                }
+                if let Some(writer_hwnd) = crate::guide_overlay::desktop_writer_hwnd() {
+                    let self_pid = std::process::id();
+                    if !cfg.trusted_overlay_pids.contains(&self_pid) {
+                        cfg.trusted_overlay_pids.push(self_pid);
+                    }
+                    if !cfg.trusted_overlay_hwnds.contains(&writer_hwnd) {
+                        cfg.trusted_overlay_hwnds.push(writer_hwnd);
+                    }
+                }
+                dcc_cua_sdk::native::NativeSession::open(pid, hwnd, cfg)
+            })
+            .await??;
+            crate::timing::mark("native_sdk_session_ready");
+            crate::diag::record(
+                "cua.native_session_opened",
+                json!({
+                    "pid": pid,
+                    "hwnd": hwnd,
+                    "pacing": pacing.as_str(),
+                    "guidekit_overlay": overlay_pid.is_some(),
+                }),
+            );
+            return Ok(Self {
+                backend: LeaseBackend::Native {
+                    session: std::sync::Arc::new(std::sync::Mutex::new(session)),
+                    overlay,
+                    obs_seq: 0,
+                    pending_post: None,
+                },
+                target,
+            });
+        }
+
         let mut process = command()?
             .args(["task-jsonl", "--via", "local"])
             .stdin(Stdio::piped())
@@ -973,12 +2730,13 @@ impl Lease {
         );
         let mut lease = Self {
             target,
-            process,
-            stdout,
-            id: String::new(),
-            serial: 0,
+            backend: LeaseBackend::Sidecar {
+                process,
+                stdout,
+                id: String::new(),
+                serial: 0,
+            },
         };
-        let pixel = matches!(scope, Scope::Pointer | Scope::Computer);
         let mut methods = vec![
             "get_window_state",
             if pixel {
@@ -1008,17 +2766,21 @@ impl Lease {
             "observation_mode":if pixel{"pixels_only"}else{"semantic"},
             "allowed_methods":methods,"allowed_actions":scope.actions()
         })).await?;
-        lease.id = grant["task_id"]
+        let granted_id = grant["task_id"]
             .as_str()
             .context(tr!("computer.cua_missing_window_auth"))?
             .to_owned();
+        #[allow(irrefutable_let_patterns)]
+        if let LeaseBackend::Sidecar { id, .. } = &mut lease.backend {
+            *id = granted_id.clone();
+        }
         if grant["ok"] != true
             || grant["status"] != "started"
             || grant["provider"] != "dcc-cua"
             || grant["runtime_version"] != VERSION
             || !lease.target.matches(&grant["target"])
             || grant["target"]["window_title"] != lease.target.title
-            || lease.id.is_empty()
+            || granted_id.is_empty()
         {
             let _ = lease.stop().await;
             bail!("{}", tr!("computer.cua_runtime_changed"));
@@ -1026,12 +2788,85 @@ impl Lease {
         Ok(lease)
     }
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        #[cfg(windows)]
+        if let LeaseBackend::Native {
+            session, overlay, ..
+        } = &mut self.backend
+        {
+            let session = std::sync::Arc::clone(session);
+            let overlay = overlay.clone();
+            match method {
+                "get_window_state" => {
+                    let info = tokio::task::spawn_blocking(move || {
+                        let sess = session
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("native session lock poisoned"))?;
+                        sess.window_info()
+                            .map_err(|e| anyhow::anyhow!(e.to_string()))
+                    })
+                    .await?;
+                    return Ok(match info {
+                        Ok(w) => json!({
+                            "ok": true,
+                            "state": {
+                                "exists": true,
+                                "minimized": w.minimized,
+                                "foreground": w.is_foreground,
+                                "visible": w.visible,
+                            }
+                        }),
+                        Err(_) => json!({
+                            "ok": true,
+                            "state": {
+                                "exists": false,
+                                "minimized": false,
+                                "foreground": false,
+                                "visible": false,
+                            }
+                        }),
+                    });
+                }
+                "change_window_state" => {
+                    let op = params["operation"].as_str().unwrap_or("");
+                    ensure!(
+                        op == "activate",
+                        "unsupported native window operation `{op}`"
+                    );
+                    let fg = tokio::task::spawn_blocking(move || {
+                        let sess = session
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("native session lock poisoned"))?;
+                        sess.activate().map_err(|e| anyhow::anyhow!(e.to_string()))
+                    })
+                    .await??;
+                    return Ok(json!({
+                        "ok": fg,
+                        "success": fg,
+                        "status": if fg { "succeeded" } else { "rejected" },
+                    }));
+                }
+                "live_observation_start" | "live_observation_stop" | "live_observation_state" => {
+                    return Ok(json!({"ok": true, "active": true}));
+                }
+                "execute_action" => {
+                    let native_action = action_json_to_native(&params["action"])?;
+                    return self
+                        .execute_native_action(native_action, overlay, false)
+                        .await;
+                }
+                other => bail!("unsupported native lease method `{other}`"),
+            }
+        }
         self.scoped(method, params, false).await
     }
     pub async fn frame(&mut self) -> Result<Value> {
         self.scoped("snapshot", json!({}), true).await
     }
     pub async fn start_feed(&mut self) -> Result<()> {
+        if self.is_native() {
+            crate::timing::mark("window_stream_ready");
+            return Ok(());
+        }
         self.call(
             "live_observation_start",
             json!({"request":{"fps":30,"max_dimension":4096}}),
@@ -1041,18 +2876,114 @@ impl Lease {
         Ok(())
     }
     pub async fn input_with_frame(&mut self, observation: &str, action: &Value) -> Result<Value> {
+        #[cfg(windows)]
+        if let LeaseBackend::Native { overlay, .. } = &self.backend {
+            let native_action = action_json_to_native(action)?;
+            let overlay = overlay.clone();
+            return self
+                .execute_native_action(native_action, overlay, true)
+                .await;
+        }
         self.scoped(
             "execute_action",
             json!({
                 "observation_id":observation,"action":action,"capture_after":true,
-                "post_snapshot_mode":"full","post_snapshot_delay_ms":0
+                "post_snapshot_mode":"full","post_snapshot_delay_ms":120
             }),
             true,
         )
         .await
     }
+
+    #[cfg(windows)]
+    async fn execute_native_action(
+        &mut self,
+        native_action: dcc_cua_sdk::native::NativeAction,
+        overlay: Option<crate::guide_overlay::GuideOverlay>,
+        capture_after: bool,
+    ) -> Result<Value> {
+        let session = match &self.backend {
+            LeaseBackend::Native { session, .. } => std::sync::Arc::clone(session),
+            LeaseBackend::Sidecar { .. } => bail!("execute_native_action on sidecar lease"),
+        };
+        let (res, post_frame) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut sess = session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native session lock poisoned"))?;
+            let mut cb = |ev: dcc_cua_sdk::native::TrajectoryEvent| {
+                if let Some(ref ov) = overlay {
+                    ov.on_trajectory(ev);
+                }
+            };
+            let exec_res = sess.execute(&native_action, Some(&mut cb));
+            match exec_res {
+                Ok(receipt) => {
+                    let post = if capture_after {
+                        std::thread::sleep(Duration::from_millis(45));
+                        sess.grab_frame(100).ok()
+                    } else {
+                        None
+                    };
+                    Ok((Ok(receipt), post))
+                }
+                Err(err) => Ok((Err(err), None)),
+            }
+        })
+        .await??;
+
+        match res {
+            Ok(receipt) => {
+                if let LeaseBackend::Native { pending_post, .. } = &mut self.backend {
+                    *pending_post = post_frame;
+                }
+                Ok(json!({
+                    "ok": receipt.ok,
+                    "success": receipt.ok,
+                    "status": if receipt.ok { "succeeded" } else { "rejected" },
+                    "elapsed_ms": receipt.elapsed_ms,
+                    "events_sent": receipt.events_sent,
+                    "native_sdk": true,
+                }))
+            }
+            Err(dcc_cua_sdk::native::NativeSessionError::TargetNotForeground) => {
+                crate::timing::mark("focus_left_before_input");
+                Err(FocusLeft {
+                    input_maybe_sent: false,
+                }
+                .into())
+            }
+            Err(dcc_cua_sdk::native::NativeSessionError::HumanInterrupted) => {
+                crate::timing::mark("human_cursor_takeover");
+                Err(HumanTakeover.into())
+            }
+            Err(dcc_cua_sdk::native::NativeSessionError::TargetOccluded {
+                blocker_pid,
+                blocker_hwnd,
+            }) => {
+                crate::timing::mark("target_occluded");
+                crate::diag::record(
+                    "cua.native_target_occluded",
+                    json!({
+                        "blocker_pid": blocker_pid,
+                        "blocker_hwnd": blocker_hwnd,
+                    }),
+                );
+                Err(OverlayVerifyNeeded.into())
+            }
+            Err(err) => bail!(
+                "{}",
+                tr!("computer.cua_generic_error", reason = err.to_string())
+            ),
+        }
+    }
+
     async fn scoped(&mut self, method: &str, params: Value, pixels: bool) -> Result<Value> {
-        let mut args = json!({"task_id":self.id,"method":method,"params":params});
+        let task_id = match &self.backend {
+            LeaseBackend::Sidecar { id, .. } => id.clone(),
+            #[cfg(windows)]
+            LeaseBackend::Native { .. } => bail!("scoped RPC called on native lease"),
+        };
+        let mut args = json!({"task_id":task_id,"method":method,"params":params});
         if !pixels && matches!(method, "snapshot" | "execute_action") {
             // The user sees the window directly. Keep host capture and native
             // guards, and skip transporting PNGs when only metadata is used.
@@ -1068,7 +2999,7 @@ impl Lease {
         };
         let proof = &v["task_context"];
         ensure!(
-            proof["task_id"] == self.id
+            proof["task_id"] == task_id
                 && proof["provider"] == "dcc-cua"
                 && proof["runtime_version"] == VERSION
                 && self.target.matches(&proof["target"]),
@@ -1078,12 +3009,22 @@ impl Lease {
         Ok(v)
     }
     async fn request(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        self.serial += 1;
+        let (process, stdout, serial) = match &mut self.backend {
+            LeaseBackend::Sidecar {
+                process,
+                stdout,
+                serial,
+                ..
+            } => (process, stdout, serial),
+            #[cfg(windows)]
+            LeaseBackend::Native { .. } => bail!("sidecar request called on native lease"),
+        };
+        *serial += 1;
+        let current_serial = *serial;
         let mut msg =
-            serde_json::to_vec(&json!({"id":self.serial,"name":name,"arguments":arguments}))?;
+            serde_json::to_vec(&json!({"id":current_serial,"name":name,"arguments":arguments}))?;
         msg.push(b'\n');
-        let stdin = self
-            .process
+        let stdin = process
             .stdin
             .as_mut()
             .context(tr!("computer.cua_pipe_closed"))?;
@@ -1091,7 +3032,7 @@ impl Lease {
         timeout(Duration::from_secs(20), async {
             stdin.write_all(&msg).await?;
             stdin.flush().await?;
-            (&mut self.stdout)
+            stdout
                 .take(48 * 1024 * 1024)
                 .read_until(b'\n', &mut line)
                 .await
@@ -1103,17 +3044,29 @@ impl Lease {
             "{}",
             tr!("computer.cua_incomplete_receipt")
         );
-        unwrap_result(&serde_json::from_slice(&line)?, self.serial)
+        unwrap_result(&serde_json::from_slice(&line)?, current_serial)
     }
     pub async fn stop(&mut self) -> Result<()> {
-        if self.id.is_empty() {
+        #[cfg(windows)]
+        if let LeaseBackend::Native { overlay, .. } = &mut self.backend {
+            if let Some(ov) = overlay.take() {
+                ov.stop();
+            }
             return Ok(());
         }
+        let task_id = match &self.backend {
+            LeaseBackend::Sidecar { id, .. } if !id.is_empty() => id.clone(),
+            _ => return Ok(()),
+        };
         let v = self
-            .request("stop_task", json!({"task_id":self.id}))
+            .request("stop_task", json!({"task_id":task_id}))
             .await?;
-        self.process.stdin.take();
-        let _ = timeout(Duration::from_secs(2), self.process.wait()).await;
+        #[allow(irrefutable_let_patterns)]
+        if let LeaseBackend::Sidecar { process, id, .. } = &mut self.backend {
+            process.stdin.take();
+            let _ = timeout(Duration::from_secs(2), process.wait()).await;
+            id.clear();
+        }
         ensure!(
             v["cleanup"]["success"] == true
                 && v["cleanup"]["active"] == false
@@ -1121,7 +3074,6 @@ impl Lease {
             "{}",
             tr!("computer.cua_release_unconfirmed")
         );
-        self.id.clear();
         Ok(())
     }
 }
@@ -1163,6 +3115,91 @@ mod tests {
         assert!(extract_windows_exe("shell:appsFolder\\App!Id").is_none());
         assert!(extract_windows_exe("C:\\App\\readme.txt").is_none());
         assert!(extract_windows_exe("").is_none());
+    }
+
+    #[test]
+    fn windows_exe_stem_and_launcher_suffix_are_platform_neutral() {
+        assert_eq!(
+            windows_exe_stem(
+                r"C:\Program Files\Blender Foundation\Blender 5.2\blender-launcher.exe"
+            ),
+            Some("blender-launcher")
+        );
+        assert_eq!(
+            windows_exe_stem("C:/Program Files/Blender 5.2/blender-LAUNCHER.EXE")
+                .map(strip_launcher_suffix),
+            Some("blender")
+        );
+        assert_eq!(
+            windows_exe_stem(r"C:\Apps\Mixed/dir\app.v2.exe"),
+            Some("app.v2")
+        );
+        assert_eq!(
+            windows_exe_stem(r"C:\Apps\工具-launcher.exe").map(strip_launcher_suffix),
+            Some("工具")
+        );
+        assert_eq!(strip_launcher_suffix("-launcher"), "-launcher");
+        assert_eq!(windows_exe_stem(r"C:\Apps\"), None);
+        assert_eq!(windows_exe_stem(r"C:\Apps\.exe"), None);
+        assert_eq!(windows_exe_stem(r"C:\Apps\readme.txt"), None);
+        assert_eq!(windows_exe_stem(""), None);
+    }
+    #[test]
+    fn parse_windows_lnk_candidates_extracts_unicode_linkinfo_and_env_block() {
+        let mut bytes = vec![0u8; 76];
+        bytes[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        // HAS_LINK_INFO (0x02) | IS_UNICODE (0x80)
+        bytes[20..24].copy_from_slice(&(0x02u32 | 0x80u32).to_le_bytes());
+
+        let target_u16: Vec<u8> =
+            r"C:\Program Files\Blender Foundation\Blender 5.2\blender-launcher.exe"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+        let li_hdr_size = 36u32;
+        let li_size = li_hdr_size + target_u16.len() as u32;
+        let mut li = vec![0u8; li_hdr_size as usize];
+        li[0..4].copy_from_slice(&li_size.to_le_bytes());
+        li[4..8].copy_from_slice(&li_hdr_size.to_le_bytes());
+        li[8..12].copy_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        li[28..32].copy_from_slice(&li_hdr_size.to_le_bytes()); // LocalBasePathOffsetUnicode
+        bytes.extend_from_slice(&li);
+        bytes.extend_from_slice(&target_u16);
+
+        // Append EnvironmentVariableDataBlock (788 bytes, sig 0xA0000001)
+        let mut env_blk = vec![0u8; 788];
+        env_blk[0..4].copy_from_slice(&788u32.to_le_bytes());
+        env_blk[4..8].copy_from_slice(&0xA000_0001u32.to_le_bytes());
+        let env_u16: Vec<u8> = r"C:\Windows\System32\mstsc.exe"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        env_blk[268..268 + env_u16.len()].copy_from_slice(&env_u16);
+        bytes.extend_from_slice(&env_blk);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // terminal block
+
+        let cands = parse_windows_lnk_candidates(&bytes, None);
+        assert_eq!(
+            cands.first().map(String::as_str),
+            Some(r"C:\Program Files\Blender Foundation\Blender 5.2\blender-launcher.exe")
+        );
+        assert!(cands.iter().any(|c| c == r"C:\Windows\System32\mstsc.exe"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_launch_rejects_untrusted_lnk_outside_start_menu() {
+        let tmp = std::env::temp_dir().join(format!("untrusted-{}.lnk", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, b"not-a-valid-lnk").unwrap();
+        let entry = json!({
+            "name": "Untrusted",
+            "kind": "desktop",
+            "launch_path": tmp.to_string_lossy(),
+        });
+        let res = windows_launch(&entry);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_err());
     }
     #[test]
     fn focus_fences_are_distinct_from_an_obstruction_or_a_missing_target() {
@@ -1255,6 +3292,17 @@ mod tests {
             "message":"BackendUnavailable: Computer Use session is not active"
         }}});
         assert!(unwrap_result(&wire, 7).unwrap_err().is::<SessionInactive>());
+
+        let overlay = json!({"id":8,"result":{"isError":true,"structuredContent":{
+            "code":"target_unavailable",
+            "message":"guarded physical input failed: TargetOccluded",
+            "details":{"native_input_fence":{"hit_is_target_or_child":true}}
+        }}});
+        assert!(
+            unwrap_result(&overlay, 8)
+                .unwrap_err()
+                .is::<OverlayVerifyNeeded>()
+        );
     }
     #[test]
     fn no_cross_target_or_stale_wire() {
@@ -1275,5 +3323,23 @@ mod tests {
         assert!(unwrap_result(&r, 4).is_ok());
         assert!(unwrap_result(&r, 3).is_err());
         assert_eq!(Scope::Guide.actions(), json!([]));
+    }
+    #[test]
+    fn close_window_matcher_handles_aliases_prefixes_and_blocks_system_shells() {
+        let code = expand_close_aliases("visual studio code");
+        assert!(matches_close_window("Code", "Visual Studio Code", &code));
+
+        let feishu = expand_close_aliases("飞书"); // i18n-allow
+        assert!(matches_close_window("Feishu", "预览", &feishu)); // i18n-allow
+
+        let discord = expand_close_aliases("Discord");
+        assert!(matches_close_window("Discord", "Discord - Main", &discord));
+
+        let exp = expand_close_aliases("explorer");
+        assert!(!matches_close_window("explorer", "Desktop", &exp));
+
+        let wx = tray_process_aliases("wechat");
+        assert!(wx.iter().any(|a| a == "weixin"));
+        assert!(wx.iter().any(|a| a == "wechat"));
     }
 }

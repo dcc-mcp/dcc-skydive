@@ -9,8 +9,11 @@ mod form;
 pub(crate) mod frame;
 mod input;
 mod menu;
+pub(crate) mod motion;
 mod numbers;
 mod preview;
+pub(crate) mod safety;
+pub(crate) mod takeover;
 use crate::{
     Emit,
     cua::{self, Lease, Scope, Target},
@@ -37,15 +40,98 @@ use tokio::{
     time::sleep,
 };
 
-pub const CALL_SETUP: &str = r#"COMPUTER_USE call setup from DCC Buddy. This is a capability handshake, no user task yet. Reply with only {"ready":true} if you can act as the planning side of the following protocol. // i18n-allow
-For subsequent live voice turns (voice_live_call), return ONLY one JSON object — NEVER plain text, even for status questions or acknowledgments. You interpret the full utterance. DCC-CUA is the sole executor. Never use tools, files, shell, code or delegation. Never claim success. Preserve ALL clauses, exact names, values and numbers. User speech is expected in Simplified Chinese (zh-CN) or English (en-US); always write ask/goal in Simplified Chinese (or English when the user speaks English). If a transcript is clearly garbled noise or an unrelated non-Chinese/non-English script with no actionable desktop goal, return {"ask":"刚才没听清，请用中文或英文再说一遍。"} instead of switching languages. Use the following routes in order. // i18n-allow
-1. If unsafe, ambiguous, a question, a status check, a password or a permission request: {"ask":"short answer or clarification"}.
-2. If the user asks to end the voice call, hang up, or dismiss the assistant itself (NOT close an external desktop app): {"mode":"hangup"}.
-3. If the user asks for tasks on ANOTHER app or MULTIPLE apps while a task is running (or in one compound sentence), return {"mode":"enqueue","tasks":[{"app":"Blender","launch":true,"goal":"..."},{"app":"Chrome","launch":true,"goal":"..."}]} with ONE discrete per-app item per array element. Never merge different apps into one goal with app empty.
-4. For 2-8 explicit edits to different named ordinary fields or switches, return the COMPLETE controls array. A requested switch state is a checkbox proposal even before seeing the screen; the host verifies real controls. For example, 把名称改为花园，然后关闭阴影 becomes {"app":"","goal":"把名称改为花园，然后关闭阴影","controls":[{"kind":"fill","label":"名称","value":"花园"},{"kind":"check","label":"阴影","checked":false}]}. For 打开, 开启 or 勾选 use true. Only include controls if they cover the entire task in order. // i18n-allow
-5. For ONE spoken field and explicit literal value: {"app":"","goal":"verbatim transcript","edit":{"label":"exact spoken label","value":"exact new text","complete":true}}.
-6. For visual tasks, including creating and transferring objects: {"app":"spoken source application, or empty","launch":false,"goal":"entire original transcript","ask":""}. Set launch true only for explicit requests to start that app. Never discard later steps.
-Keep app empty unless explicitly named. For any later COMPUTER_USE screen turn follow the schema with the image. This protocol does not apply to ordinary text conversations."#;
+/// Compact fallback protocol for legacy remote `voice_live_call` turns on the
+/// main call session (when not already dispatched by the direct parallel path).
+/// Visual execution uses its own dedicated session-once Opening and never blocks
+/// on this handshake.
+pub const CALL_SETUP: &str = r#"COMPUTER_USE voice router. Reply {"ready":true} now. For voice_live_call turns, reply ONLY one JSON object (no tools/shell/code/prose), preserving exact names/numbers in user's language (zh-CN or en-US):
+1. Pure Q&A, password/payment, or unintelligible noise: {"ask":"brief answer"}
+2. End voice call itself (not external apps): {"mode":"hangup"}
+3. Multi-app or background-app request: {"mode":"enqueue","tasks":[{"app":"App","launch":false,"goal":"..."}]}
+4. 2-8 explicit named field/switch edits covering the full task: {"app":"","goal":"...","controls":[{"kind":"fill","label":"...","value":"..."},{"kind":"check","label":"...","checked":true}]}
+5. Single spoken field edit: {"app":"","goal":"...","edit":{"label":"...","value":"...","complete":true}}
+6. Default for all desktop/browser/DCC tasks: {"app":"named app or empty","launch":false,"goal":"verbatim transcript","ask":""} (launch:true only if explicitly asked to open)."#;
+
+/// Maximum visual steps executed inside one stateful visual session window
+/// before performing a Skydive-style 0 ms rollover to the pre-warmed peer lane
+/// with a concise working-note checkpoint. Keeps image history bounded across
+/// Codex, Claude Code, Antigravity, and Gemini.
+const VISUAL_WINDOW_TURN_LIMIT: u32 = 10;
+
+/// Build either the one-time Opening prompt (Turn 1 or fresh rolled-over lane)
+/// or an ultra-compact Skydive-style delta prompt (Turns 2..N on the same
+/// stateful session lane) without repeating `compact::STEPS` or the full
+/// `O(N^2)` history array.
+#[allow(clippy::too_many_arguments)]
+fn build_visual_turn_prompt(
+    is_opening: bool,
+    step_num: usize,
+    app_name: &str,
+    goal: &str,
+    goal_changed: bool,
+    delta_history: &[String],
+    rollover_checkpoint: Option<&str>,
+    custom_instructions: Option<&str>,
+    upload_dims: [u32; 2],
+    pid: u32,
+    hwnd: u64,
+    now_secs: f64,
+    elapsed_ms: u128,
+    live_surface: bool,
+    confirmed_actions: usize,
+) -> Result<String> {
+    let surface = if live_surface { "live" } else { "static" };
+    let max_x = upload_dims[0].saturating_sub(1);
+    let max_y = upload_dims[1].saturating_sub(1);
+    if is_opening {
+        let mut out = String::with_capacity(2400);
+        out.push_str(compact::STEPS);
+        if let Some(custom) = custom_instructions
+            && !custom.trim().is_empty()
+        {
+            out.push('\n');
+            out.push_str(custom.trim());
+        }
+        out.push_str(&format!(
+            "\nTurn {step_num}. Application: {}. Complete user goal: {}.",
+            serde_json::to_string(app_name)?,
+            serde_json::to_string(goal)?,
+        ));
+        if let Some(cp) = rollover_checkpoint {
+            out.push_str(&format!("\nCheckpoint: {cp}"));
+        }
+        if !delta_history.is_empty() {
+            out.push_str(&format!(
+                "\nPrior: {}",
+                serde_json::to_string(delta_history)?
+            ));
+        }
+        out.push_str(&format!(
+            "\nImage: {}x{} px (output EXACT image pixels x:0..{max_x}, y:0..{max_y}). Telemetry: provider=dcc-cua runtime={} pid={pid} hwnd={hwnd}, now=t={now_secs:.1}s, elapsed_ms={elapsed_ms}, surface={surface}, confirmed_actions={confirmed_actions}",
+            upload_dims[0],
+            upload_dims[1],
+            cua::VERSION,
+        ));
+        Ok(out)
+    } else {
+        // Skydive-style compact TurnPrompt (~45-85 tokens): protocol grammar,
+        // app identity, and earlier turns already live in this session window.
+        let mut out = format!(
+            "Turn {step_num}. Image: {}x{} px (x:0..{max_x}, y:0..{max_y}). t={now_secs:.1}s, surface={surface}, confirmed={confirmed_actions}.",
+            upload_dims[0], upload_dims[1],
+        );
+        if goal_changed {
+            out.push_str(&format!("\nUpdated goal: {}", serde_json::to_string(goal)?));
+        }
+        if !delta_history.is_empty() {
+            out.push_str(&format!(
+                "\nLast: {}",
+                serde_json::to_string(delta_history)?
+            ));
+        }
+        Ok(out)
+    }
+}
 
 const KNOWN_APP_ALIASES: &[(&str, &str)] = &[
     ("blender", "blender"),
@@ -375,6 +461,9 @@ pub struct Updates {
     words: Arc<Mutex<Option<Vec<String>>>>,
     awaiting: Arc<watch::Sender<bool>>,
     review: focus::Review,
+    safety: safety::SafetyReview,
+    takeover: takeover::TakeoverPause,
+    tts_speaking: Arc<std::sync::atomic::AtomicBool>,
     yield_seq: Arc<AtomicU64>,
     yield_done: Arc<AtomicU64>,
     yield_demoted: Arc<std::sync::atomic::AtomicBool>,
@@ -382,18 +471,74 @@ pub struct Updates {
 }
 impl Default for Updates {
     fn default() -> Self {
+        Self::with_tts_speaking(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+}
+impl Updates {
+    pub fn with_tts_speaking(tts_speaking: Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
             words: Arc::new(Mutex::new(Some(Vec::new()))),
             awaiting: Arc::new(watch::channel(false).0),
             review: focus::Review::default(),
+            safety: safety::SafetyReview::default(),
+            takeover: takeover::TakeoverPause::default(),
+            tts_speaking,
             yield_seq: Arc::new(AtomicU64::new(0)),
             yield_done: Arc::new(AtomicU64::new(0)),
             yield_demoted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             yield_notify: Arc::new(Notify::new()),
         }
     }
-}
-impl Updates {
+    pub fn tts_speaking(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.tts_speaking)
+    }
+    pub fn pending_safety(&self) -> bool {
+        self.safety.pending()
+    }
+    pub fn answer_safety_ui(&self, id: Option<&str>, approve: bool) -> bool {
+        self.safety.respond_ui(id, approve)
+    }
+    pub fn answer_safety_speech(&self, transcript: &str) -> bool {
+        self.safety.respond_speech(transcript)
+    }
+    pub fn pending_takeover(&self) -> bool {
+        self.takeover.pending()
+    }
+    pub fn answer_takeover_ui(
+        &self,
+        id: Option<&str>,
+        resume: bool,
+        instruction: Option<String>,
+    ) -> bool {
+        self.takeover.respond_ui(id, resume, instruction)
+    }
+    pub fn answer_takeover_speech(&self, transcript: &str) -> bool {
+        self.takeover.respond_speech(transcript)
+    }
+    async fn request_takeover(
+        &self,
+        mode: &mut watch::Receiver<Mode>,
+        emit: &Emit,
+        app_name: &str,
+        step_purpose: &str,
+        interactive: bool,
+    ) -> Result<takeover::TakeoverDecision> {
+        self.takeover
+            .request(mode, emit, app_name, step_purpose, interactive)
+            .await
+    }
+    async fn request_safety(
+        &self,
+        mode: &mut watch::Receiver<Mode>,
+        emit: &Emit,
+        purpose: &str,
+        action_summary: &str,
+        interactive: bool,
+    ) -> Result<()> {
+        self.safety
+            .request(mode, emit, purpose, action_summary, interactive)
+            .await
+    }
     pub fn next_yield_seq(&self) -> u64 {
         self.yield_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -544,20 +689,41 @@ type HudStepMeta = (
 
 fn hud_step_action_id(step: &Step) -> &'static str {
     match step {
-        Step::Click { .. } | Step::MiddleClick { .. } => "click",
+        Step::Click { .. } | Step::MiddleClick { .. } | Step::ClickElement { .. } => "click",
         Step::DoubleClick { .. } => "double_click",
         Step::RightClick { .. } => "right_click",
-        Step::Move { .. } | Step::Zoom { .. } | Step::LockRoi { .. } | Step::ClearRoi => "observe",
+        Step::Move { .. }
+        | Step::Zoom { .. }
+        | Step::LockRoi { .. }
+        | Step::ClearRoi
+        | Step::WebSearch { .. }
+        | Step::DccSearch { .. } => "observe",
         Step::Scroll { .. } => "scroll",
-        Step::Drag { .. } => "drag",
+        Step::Drag { .. } | Step::Stroke { .. } => "drag",
         Step::Press { .. } => "key",
-        Step::Type { .. } | Step::SetField(_) | Step::NumericFields(_) => "text",
+        Step::Type { .. }
+        | Step::TypeElement { .. }
+        | Step::SetField(_)
+        | Step::NumericFields(_)
+        | Step::Answer { .. }
+        | Step::Handwrite { .. } => "text",
+        Step::OpenUrl { .. } => "navigate",
         Step::ExchangePath { .. } => "transfer",
+        Step::DccCall { .. } | Step::OpenApp { .. } | Step::CloseApp { .. } => "app",
         _ => "app",
     }
 }
 
-fn hud_step_meta(step: &Step) -> HudStepMeta {
+fn norm_point_from_space(pt: [u16; 2], [sw, sh]: [u32; 2]) -> [u16; 2] {
+    let sw = sw.max(1);
+    let sh = sh.max(1);
+    let nx = ((u32::from(pt[0]).min(sw.saturating_sub(1)) * 1000 + sw / 2) / sw).min(999) as u16;
+    let ny = ((u32::from(pt[1]).min(sh.saturating_sub(1)) * 1000 + sh / 2) / sh).min(999) as u16;
+    [nx, ny]
+}
+
+fn hud_step_meta(step: &Step, space: [u32; 2]) -> HudStepMeta {
+    let map = |p: [u16; 2]| norm_point_from_space(p, space);
     match step {
         Step::Click { point, modifiers } => (
             if modifiers.is_empty() {
@@ -565,40 +731,46 @@ fn hud_step_meta(step: &Step) -> HudStepMeta {
             } else {
                 tr!("computer.badge_combo_click")
             },
-            Some(*point),
+            Some(map(*point)),
             None,
             None,
             (!modifiers.is_empty()).then(|| modifiers.join("+")),
         ),
         Step::DoubleClick { point } => (
             tr!("computer.badge_double_click"),
-            Some(*point),
+            Some(map(*point)),
             None,
             None,
             None,
         ),
         Step::RightClick { point } => (
             tr!("computer.badge_right_click"),
-            Some(*point),
+            Some(map(*point)),
             None,
             None,
             None,
         ),
         Step::MiddleClick { point } => (
             tr!("computer.badge_middle_click"),
-            Some(*point),
+            Some(map(*point)),
             None,
             None,
             None,
         ),
-        Step::Move { point } => (tr!("computer.badge_move"), Some(*point), None, None, None),
+        Step::Move { point } => (
+            tr!("computer.badge_move"),
+            Some(map(*point)),
+            None,
+            None,
+            None,
+        ),
         Step::Scroll { point, lines, .. } => (
             if *lines >= 0 {
                 tr!("computer.badge_scroll_up")
             } else {
                 tr!("computer.badge_scroll_down")
             },
-            Some(*point),
+            Some(map(*point)),
             None,
             None,
             None,
@@ -606,11 +778,18 @@ fn hud_step_meta(step: &Step) -> HudStepMeta {
         Step::Drag { from, to, .. } => (
             tr!("computer.badge_drag"),
             None,
-            Some(*from),
-            Some(*to),
+            Some(map(*from)),
+            Some(map(*to)),
             None,
         ),
-        Step::Press { keys } => (
+        Step::Stroke { points, .. } => (
+            tr!("computer.badge_stroke"),
+            None,
+            points.first().copied().map(map),
+            points.last().copied().map(map),
+            None,
+        ),
+        Step::Press { keys, .. } => (
             tr!("computer.badge_key"),
             None,
             None,
@@ -675,7 +854,7 @@ impl Pacing {
 
 #[cfg(windows)]
 const FOREGROUND_POLL_MS: u64 = 15;
-const WAIT_POLL_MS: [u64; 8] = [180, 220, 300, 400, 500, 600, 700, 700];
+const WAIT_POLL_MS: [u64; 8] = [90, 110, 140, 200, 300, 450, 700, 1100];
 
 async fn wait_target_foreground(
     target_hwnd: u64,
@@ -715,7 +894,7 @@ async fn wait_target_foreground(
     }
 }
 
-fn action_screen_point(step: &Step, rect: [i32; 4]) -> Option<[i32; 2]> {
+fn action_screen_point(step: &Step, space: [u32; 2], rect: [i32; 4]) -> Option<[i32; 2]> {
     if rect[2] <= 0 || rect[3] <= 0 {
         return None;
     }
@@ -727,10 +906,14 @@ fn action_screen_point(step: &Step, rect: [i32; 4]) -> Option<[i32; 2]> {
         | Step::Move { point }
         | Step::Scroll { point, .. } => *point,
         Step::Drag { from, .. } => *from,
+        Step::Stroke { points, .. } => *points.first()?,
         _ => return None,
     };
-    let x = rect[0] + ((i64::from(pt[0].min(999)) * i64::from(rect[2]) + 500) / 1000) as i32;
-    let y = rect[1] + ((i64::from(pt[1].min(999)) * i64::from(rect[3]) + 500) / 1000) as i32;
+    let [sw, sh] = [space[0].max(1), space[1].max(1)];
+    let cx = i64::from(u32::from(pt[0]).min(sw - 1));
+    let cy = i64::from(u32::from(pt[1]).min(sh - 1));
+    let x = rect[0] + ((cx * i64::from(rect[2]) + i64::from(sw / 2)) / i64::from(sw)) as i32;
+    let y = rect[1] + ((cy * i64::from(rect[3]) + i64::from(sh / 2)) / i64::from(sh)) as i32;
     Some([x, y])
 }
 
@@ -879,13 +1062,96 @@ impl Turn<'_> {
         history.push(focus_recovery_note(maybe_sent).to_owned());
         Ok(true)
     }
+
+    /// Gracefully pause when the human manually moves the mouse or hits Esc,
+    /// hide the DCC Buddy companion cursor so the human's OS cursor owns the
+    /// screen, wait for Resume/Stop via UI/Tab/voice, and re-sync on resume
+    /// while preserving all manual edits.
+    async fn handle_human_takeover(
+        &mut self,
+        lease: &mut Lease,
+        history: &mut compact::HistoryLog,
+        guidekit_overlay: Option<&crate::guide_overlay::GuideOverlay>,
+        rect: [i32; 4],
+        step_purpose: &str,
+    ) -> Result<()> {
+        if let Some(ov) = guidekit_overlay {
+            ov.show_paused(rect, &tr!("computer.human_takeover_paused_hint"));
+        }
+        (self.emit)(json!({
+            "op": "computer_hud",
+            "phase": "error",
+            "badge": tr!("ui.overlay.paused_badge"),
+            "note": tr!("computer.human_takeover_paused_hint"),
+            "rect": rect,
+            "guidekit": guidekit_overlay.is_some(),
+        }));
+        match self
+            .updates
+            .request_takeover(
+                self.mode,
+                self.emit,
+                &lease.target.app_name,
+                step_purpose,
+                takeover_pause_interactive(),
+            )
+            .await?
+        {
+            takeover::TakeoverDecision::Stop => {
+                bail!("{}", tr!("computer.human_takeover"));
+            }
+            takeover::TakeoverDecision::Resume(followup) => {
+                lease.reset_human_interrupt();
+                let _ = lease
+                    .call("change_window_state", json!({"operation":"activate"}))
+                    .await;
+                let _ = wait_target_foreground(
+                    lease.target.window_id,
+                    self.mode,
+                    Duration::from_millis(240),
+                )
+                .await?;
+                if let Some(extra) = followup
+                    && !extra.is_empty()
+                {
+                    if !self.goal.contains(&extra) {
+                        self.goal = tr!(
+                            "computer.human_takeover_followup",
+                            goal = self.goal,
+                            extra = extra
+                        );
+                    }
+                    history.push(format!(
+                        "User took over manually (paused), possibly edited the window, and resumed with additional instruction: {extra}. Inspect the FRESH screenshot carefully, preserve manual user edits, and follow the updated goal."
+                    ));
+                } else {
+                    history.push(
+                        "User took over the mouse manually (paused), possibly made manual edits, and then resumed automation. Inspect the FRESH screenshot carefully, preserve all manual user edits, and continue from the current state."
+                            .to_owned(),
+                    );
+                }
+                if let Some(ov) = guidekit_overlay {
+                    ov.show_thinking(rect, &self.goal);
+                }
+                status(self.emit, &tr!("computer.human_takeover_resumed"));
+                Ok(())
+            }
+        }
+    }
+}
+
+fn takeover_pause_interactive() -> bool {
+    !timing::enabled()
+        || std::env::var("DCC_BUDDY_TAKEOVER_PAUSE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
 }
 
 fn ensure_cursor_not_taken_over(anchor: Option<(i32, i32)>, step: usize, sub: usize) -> Result<()> {
     if cursor_moved_by_user(anchor) {
         timing::mark("human_cursor_takeover");
         crate::diag::record("computer.human_takeover", json!({"step": step, "sub": sub}));
-        bail!("{}", tr!("computer.human_takeover"));
+        return Err(cua::HumanTakeover.into());
     }
     Ok(())
 }
@@ -907,8 +1173,25 @@ fn stale_view_reason(
     }
 }
 
+fn configured_step_limit(is_exchange: bool) -> usize {
+    if is_exchange {
+        return 80;
+    }
+    std::env::var("DCC_BUDDY_MAX_STEPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(10, 120))
+        .unwrap_or(45)
+}
+
+fn env_live_surface() -> bool {
+    std::env::var("DCC_BUDDY_LIVE_SURFACE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
 fn cursor_moved_by_user(anchor: Option<(i32, i32)>) -> bool {
-    if timing::enabled() {
+    if !takeover_pause_interactive() {
         return false;
     }
     let (Some((ax, ay)), Some((bx, by))) = (anchor, crate::platform::cursor_position()) else {
@@ -1153,7 +1436,7 @@ fn observe_only_blocks_step(observe_only: bool, step: &Step) -> bool {
     observe_only
         && !matches!(
             step,
-            Step::Wait
+            Step::Wait { .. }
                 | Step::Done { .. }
                 | Step::Ask { .. }
                 | Step::Reply { .. }
@@ -1162,9 +1445,117 @@ fn observe_only_blocks_step(observe_only: bool, step: &Step) -> bool {
                 | Step::ClearRoi
         )
 }
+
+/// In-flight speculative lookahead VLM call running on the opposite visual lane
+/// while the native executor performs the current action/burst. Dropping it
+/// aborts the background future immediately (`< 0.1 ms` preemption).
+struct PendingSpeculation {
+    goal: String,
+    base_frame: Frame,
+    lane: usize,
+    handle: Option<tokio::task::JoinHandle<Result<String>>>,
+}
+
+impl PendingSpeculation {
+    fn new(
+        goal: String,
+        base_frame: Frame,
+        lane: usize,
+        handle: tokio::task::JoinHandle<Result<String>>,
+    ) -> Self {
+        Self {
+            goal,
+            base_frame,
+            lane,
+            handle: Some(handle),
+        }
+    }
+
+    fn into_parts(
+        mut self,
+    ) -> (
+        String,
+        Frame,
+        usize,
+        tokio::task::JoinHandle<Result<String>>,
+    ) {
+        let handle = self.handle.take().expect("speculative handle present");
+        (
+            std::mem::take(&mut self.goal),
+            self.base_frame.clone(),
+            self.lane,
+            handle,
+        )
+    }
+}
+
+impl Drop for PendingSpeculation {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Capture a short follow-up native WGC frame (`~90 ms` later) to measure pure
+/// autonomous scene motion `(vx, vy)` without contamination from our own strokes.
+async fn sample_live_motion(
+    lease: &mut Lease,
+    base: &Frame,
+    mode: &mut watch::Receiver<Mode>,
+    probe_ms: u64,
+) -> (Frame, motion::MotionTelemetry) {
+    let grid_a = base.luma_grid();
+    let t0 = Instant::now();
+    tokio::select! {
+        biased;
+        _ = mode.changed() => return (base.clone(), motion::MotionTelemetry::default()),
+        _ = sleep(Duration::from_millis(probe_ms)) => {}
+    }
+    let Ok(next) = Frame::read(lease).await else {
+        return (base.clone(), motion::MotionTelemetry::default());
+    };
+    if !base.same_window(&next) {
+        return (next, motion::MotionTelemetry::default());
+    }
+    let dt_ms = t0.elapsed().as_millis().max(40) as u64;
+    let grid_b = next.luma_grid();
+    let telemetry = motion::estimate(&grid_a, &grid_b, dt_ms);
+    (next, telemetry)
+}
+
+fn should_launch_speculation(burst_steps: &[input::Next]) -> bool {
+    burst_steps.len() >= 2
+        || burst_steps
+            .iter()
+            .any(|item| matches!(item.step, Step::Stroke { .. } | Step::Drag { .. }))
+}
+
+fn speculative_plan_is_actionable(plan: &[input::Next]) -> bool {
+    !plan.is_empty()
+        && plan.iter().all(|item| {
+            item.routine()
+                && matches!(
+                    item.step,
+                    Step::Click { .. }
+                        | Step::DoubleClick { .. }
+                        | Step::RightClick { .. }
+                        | Step::MiddleClick { .. }
+                        | Step::Move { .. }
+                        | Step::Drag { .. }
+                        | Step::Stroke { .. }
+                        | Step::Scroll { .. }
+                        | Step::Press { .. }
+                        | Step::Type { .. }
+                )
+        })
+}
 enum SelectRoute {
     Target(Target, Option<u32>),
     Reply(String),
+    ScreenWrite(String),
+    ClearScreen,
+    CloseApp(String),
     Ignored,
     Hangup,
     Schedule {
@@ -1200,6 +1591,29 @@ fn classify_select_route(
     match classified.kind {
         crate::duplex::DuplexKind::Ignore => ClassifiedRoute::Immediate(SelectRoute::Ignored),
         crate::duplex::DuplexKind::Hangup => ClassifiedRoute::Immediate(SelectRoute::Hangup),
+        crate::duplex::DuplexKind::ClearScreen => {
+            ClassifiedRoute::Immediate(SelectRoute::ClearScreen)
+        }
+        crate::duplex::DuplexKind::ScreenWrite => {
+            let text = if !classified.goal.is_empty() {
+                classified.goal
+            } else if !classified.reply.is_empty() {
+                classified.reply
+            } else {
+                crate::duplex::last_screen_note().unwrap_or(raw)
+            };
+            ClassifiedRoute::Immediate(SelectRoute::ScreenWrite(text))
+        }
+        crate::duplex::DuplexKind::CloseApp => {
+            let app = if !classified.app.is_empty() {
+                classified.app
+            } else if !classified.goal.is_empty() {
+                classified.goal
+            } else {
+                raw
+            };
+            ClassifiedRoute::Immediate(SelectRoute::CloseApp(app))
+        }
         crate::duplex::DuplexKind::Stop => ClassifiedRoute::Stop,
         crate::duplex::DuplexKind::Undo => ClassifiedRoute::Undo,
         crate::duplex::DuplexKind::Schedule => ClassifiedRoute::Immediate(SelectRoute::Schedule {
@@ -1252,21 +1666,27 @@ impl Turn<'_> {
         }
         decision::ask(self.agent, prompt, frame, self.mode, self.emit).await
     }
-    async fn think_step(&mut self, prompt: &str, frame: Option<&str>) -> Result<String> {
+    async fn think_step(
+        &mut self,
+        prompt: &str,
+        frame: Option<&str>,
+        lane: usize,
+    ) -> Result<String> {
         running(self.mode)?;
         if self.audio
             && let Some(data) = frame
         {
             return self.think(prompt, Some(data)).await;
         }
-        decision::ask_stream(
+        decision::ask_stream_lane(
             self.agent,
             prompt,
             frame,
             self.mode,
             self.emit,
             decision::planning_context("plan_only"),
-            Some(|line: &str| compact::parse_plan(line).is_ok()),
+            lane,
+            Some(|line: &str| compact::parse_plan_bounded(line).is_ok()),
         )
         .await
     }
@@ -1466,11 +1886,12 @@ impl Turn<'_> {
                     // routes web intents ("访问 GitHub") to open browsers instead of
                     // staying trapped on Blender, and silently filters incomplete
                     // speech fragments / bystander side-talk ("所以我", "好我知道了").
-                    let existing = cua::matching_windows(None).await.unwrap_or_default();
+                    let router_windows =
+                        cua::desktop_windows_for_router().await.unwrap_or_default();
                     let classified = crate::duplex::classify_turn(
                         self.agent,
                         &text,
-                        &existing,
+                        &router_windows,
                         None,
                         may_clarify
                             .then(crate::duplex::jev::Config::from_env)
@@ -1479,6 +1900,10 @@ impl Turn<'_> {
                         self.emit,
                     )
                     .await?;
+                    let existing: Vec<Target> = router_windows
+                        .into_iter()
+                        .filter(|w| !w.minimized)
+                        .collect();
                     match classify_select_route(classified, text, None) {
                         ClassifiedRoute::Immediate(route) => return Ok(route),
                         ClassifiedRoute::Stop => {
@@ -1560,53 +1985,179 @@ impl Turn<'_> {
         if !dest.app.is_empty() {
             decision::allowed_application(&dest.app)?;
         }
-        match decision::choose(&windows, &dest.app, current) {
-            Ok(w) => return Ok(SelectRoute::Target(w.clone(), None)),
-            Err(err) if dest.app.is_empty() || !dest.launch || routing.from_file => {
-                return Err(err);
+        // Tier 0: consult CueMesh's authenticated App Registry (cuemesh.app-registry.v1)
+        // for registered aliases (e.g. studio/Chinese nicknames -> canonical app name)
+        // and check CueMesh's live DCC instance registry before spawning a new process.
+        let mut candidates: Vec<String> = Vec::new();
+        if !dest.app.is_empty() {
+            for registered in self.agent.host.resolve_registered_app(&dest.app).await {
+                if decision::allowed_application(&registered).is_ok()
+                    && !candidates
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&registered))
+                {
+                    candidates.push(registered);
+                }
             }
-            Err(_) => {}
+            if !candidates.iter().any(|c| c.eq_ignore_ascii_case(&dest.app)) {
+                candidates.push(dest.app.clone());
+            }
+        }
+        for cand in &candidates {
+            if let Ok(w) = decision::choose(&windows, cand, current) {
+                return Ok(SelectRoute::Target(w.clone(), None));
+            }
+        }
+        if let Some(live_pid) = self.agent.host.live_dcc_instance_pid(&candidates).await
+            && let Some(w) = windows
+                .iter()
+                .filter(|w| w.pid == live_pid)
+                .max_by_key(|w| {
+                    w.bounds
+                        .as_ref()
+                        .map(|b| u64::from(b.width) * u64::from(b.height))
+                        .unwrap_or(0)
+                })
+        {
+            return Ok(SelectRoute::Target(w.clone(), None));
+        }
+        // Tier 0b: consult our proactively discovered live DCC-MCP ecosystem
+        // (e.g. live Maya 2026 / Blender 5.2.3 LTS registered on local gateway).
+        for cand in &candidates {
+            if let Some(inst) = crate::dcc_ecosystem::find_live_instance(cand)
+                && let Some(live_pid) = inst.effective_pid()
+                && let Some(w) = windows
+                    .iter()
+                    .filter(|w| w.pid == live_pid)
+                    .max_by_key(|w| {
+                        w.bounds
+                            .as_ref()
+                            .map(|b| u64::from(b.width) * u64::from(b.height))
+                            .unwrap_or(0)
+                    })
+            {
+                return Ok(SelectRoute::Target(w.clone(), None));
+            }
         }
         // When multiple windows of the exact requested app are already open
-        // (e.g. two Chrome windows), prefer the foreground one or largest one
-        // instead of failing or launching a redundant copy.
-        let name = decision::process(&dest.app);
+        // (e.g. two Chrome windows), NEVER abort on multi-window ambiguity in
+        // interactive Computer Use! Prefer foreground -> prior (MRU) -> largest
+        // non-minimized window immediately.
+        let candidate_procs: Vec<String> = candidates
+            .iter()
+            .map(|c| decision::process(c))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let name = candidate_procs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| decision::process(&dest.app));
         let exact_open: Vec<&Target> = windows
             .iter()
-            .filter(|w| decision::process(&w.app_name) == name)
+            .filter(|w| candidate_procs.contains(&decision::process(&w.app_name)))
             .collect();
-        if !exact_open.is_empty() {
+        if !exact_open.is_empty() && !routing.from_file {
             let chosen = exact_open
                 .iter()
                 .copied()
                 .find(|w| w.is_foreground)
-                .unwrap_or_else(|| {
+                .or_else(|| {
+                    routing.known.and_then(|(kp, kw)| {
+                        exact_open
+                            .iter()
+                            .copied()
+                            .find(|w| w.pid == kp && w.window_id == kw)
+                    })
+                })
+                .or_else(|| {
                     exact_open
                         .iter()
                         .copied()
+                        .filter(|w| !w.minimized)
                         .max_by_key(|w| {
                             w.bounds
                                 .as_ref()
                                 .map(|b| u64::from(b.width) * u64::from(b.height))
                                 .unwrap_or(0)
                         })
-                        .expect("non-empty")
-                });
+                })
+                .unwrap_or(exact_open[0]);
             return Ok(SelectRoute::Target(chosen.clone(), None));
         }
-        let app = decision::installed(&dest.app).await?;
-        running(self.mode)?;
-        status(self.emit, &tr!("computer.app_opening"));
+        match decision::choose(&windows, &dest.app, current) {
+            Ok(w) => return Ok(SelectRoute::Target(w.clone(), None)),
+            Err(err) if dest.app.is_empty() || routing.from_file => {
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+        // Tier 0c: wake a running system-tray-hidden main window directly
+        // (e.g. WeChat 4.0 `Weixin.exe`, Slack, Discord, Feishu, DingTalk)
+        // in < 30 ms without spawning a single-instance stub PID that exits immediately.
+        if !candidates.is_empty()
+            && !routing.from_file
+            && let Some(woken) = cua::wake_tray_window(&candidates).await
+        {
+            crate::diag::record(
+                "app.tray_woken",
+                json!({
+                    "app": woken.app_name,
+                    "pid": woken.pid,
+                    "hwnd": woken.window_id,
+                    "title": crate::diag::preview(&woken.title, 64),
+                }),
+            );
+            return Ok(SelectRoute::Target(woken, None));
+        }
         let pre_existing: std::collections::HashSet<u64> =
             windows.iter().map(|w| w.window_id).collect();
-        let expected_proc = cua::expected_launch_proc(&app).unwrap_or(name);
-        let pid = cua::launch_for_task(&app).await?;
+        // Tier 1: fast OS catalog launch (Windows resolved .lnk/.exe + UWP,
+        // macOS Bundle ID, Linux .desktop) with detached explorer.exe parent.
+        let (pid, expected_proc, canonical_label) = match decision::installed_any(&candidates).await
+        {
+            Ok(app) => {
+                running(self.mode)?;
+                status(self.emit, &tr!("computer.app_opening"));
+                let expected_proc = cua::expected_launch_proc(&app).unwrap_or(name);
+                let label = app["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&dest.app)
+                    .to_owned();
+                let pid = cua::launch_for_task(&app).await?;
+                crate::diag::record(
+                    "app.launch_tier",
+                    json!({"tier": "os_catalog", "app": label, "pid": pid}),
+                );
+                (pid, expected_proc, label)
+            }
+            Err(catalog_err) if !routing.from_file => {
+                // Tier 2: Skydive-style universal cross-platform desktop launcher
+                // fallback (Win / Spotlight / Linux launcher) for portable apps,
+                // Store apps, or custom studio software outside the static catalog.
+                running(self.mode)?;
+                status(self.emit, &tr!("computer.app_opening"));
+                let launch_query = candidates
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| dest.app.clone());
+                let pid = cua::launch_via_desktop_launcher(&launch_query)
+                    .await
+                    .map_err(|fallback_err| {
+                        anyhow::anyhow!("{catalog_err:#} (fallback: {fallback_err:#})")
+                    })?;
+                (pid, decision::process(&launch_query), launch_query)
+            }
+            Err(catalog_err) => return Err(catalog_err),
+        };
         timing::mark("launched");
-        Ok(SelectRoute::Target(
-            self.wait_window(pid, Some(&expected_proc), Some(&pre_existing), None)
-                .await?,
-            Some(pid),
-        ))
+        let target = self
+            .wait_window(pid, Some(&expected_proc), Some(&pre_existing), None)
+            .await?;
+        self.agent
+            .host
+            .register_launched_app_in_background(canonical_label, Some(dest.app.clone()));
+        Ok(SelectRoute::Target(target, Some(pid)))
     }
     async fn wait_window(
         &mut self,
@@ -1617,6 +2168,8 @@ impl Turn<'_> {
     ) -> Result<Target> {
         let started = Instant::now();
         let mut last = None;
+        let mut tray_wake_tried = false;
+        let mut pid_dead_since: Option<Instant> = None;
         while started.elapsed() < Duration::from_secs(100) {
             running(self.mode)?;
             let items = cua::for_process(pid).await.unwrap_or_default();
@@ -1631,9 +2184,12 @@ impl Turn<'_> {
                 last = Some(w.window_id);
             } else {
                 last = None;
+                let alive = crate::platform::process_alive(pid);
+                if !alive && pid_dead_since.is_none() {
+                    pid_dead_since = Some(Instant::now());
+                }
                 if let Some(proc_name) = expected_proc
-                    && (!crate::platform::process_alive(pid)
-                        || started.elapsed() >= Duration::from_millis(1200))
+                    && (!alive || started.elapsed() >= Duration::from_millis(1200))
                     && let Ok(all) = cua::windows().await
                 {
                     let matches: Vec<&Target> = all
@@ -1650,7 +2206,7 @@ impl Turn<'_> {
                     if let Some(w) = newly_opened {
                         return Ok(w.clone());
                     }
-                    if !crate::platform::process_alive(pid) && !matches.is_empty() {
+                    if !alive && !matches.is_empty() {
                         let chosen = matches
                             .iter()
                             .copied()
@@ -1669,6 +2225,79 @@ impl Turn<'_> {
                             });
                         return Ok(chosen.clone());
                     }
+                    // Single-instance stub exited while the real app is still hidden
+                    // in the Windows System Tray (e.g. WeChat 4.0 `Weixin.exe`): wake
+                    // its hidden main window directly instead of stalling for 100s.
+                    if !alive
+                        && !tray_wake_tried
+                        && pid_dead_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(700))
+                    {
+                        tray_wake_tried = true;
+                        let query = vec![proc_name.to_owned()];
+                        if let Some(woken) = cua::wake_tray_window(&query).await {
+                            crate::diag::record(
+                                "app.tray_woken",
+                                json!({
+                                    "stage": "wait_window",
+                                    "app": woken.app_name,
+                                    "pid": woken.pid,
+                                    "hwnd": woken.window_id,
+                                }),
+                            );
+                            return Ok(woken);
+                        }
+                    }
+                    // If the stub exited and no main window appeared after 3.5s, fall back
+                    // to a visible companion updater/login window of the same app family
+                    // (e.g. `WeixinUpdate` update confirm dialog) so the visual brain can
+                    // see and dismiss it cleanly instead of timing out blind.
+                    if !alive
+                        && pid_dead_since
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(3500))
+                    {
+                        let family = cua::tray_process_aliases(proc_name);
+                        let companion = all
+                            .iter()
+                            .filter(|w| {
+                                Some(w.window_id) != previous && !w.minimized && {
+                                    let p = w.app_name.to_ascii_lowercase();
+                                    let stem = p.strip_suffix(".exe").unwrap_or(&p);
+                                    family.iter().any(|a| a.len() >= 4 && stem.starts_with(a))
+                                }
+                            })
+                            .max_by_key(|w| {
+                                w.bounds
+                                    .as_ref()
+                                    .map(|b| u64::from(b.width) * u64::from(b.height))
+                                    .unwrap_or(0)
+                            });
+                        if let Some(w) = companion {
+                            crate::diag::record(
+                                "app.companion_window_bound",
+                                json!({
+                                    "expected": proc_name,
+                                    "app": w.app_name,
+                                    "pid": w.pid,
+                                    "hwnd": w.window_id,
+                                    "title": crate::diag::preview(&w.title, 64),
+                                }),
+                            );
+                            return Ok(w.clone());
+                        }
+                    }
+                }
+                // Never hang silently for 100s after a single-instance launcher stub already exited.
+                if pid_dead_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(18)) {
+                    crate::diag::record(
+                        "app.wait_window_timeout",
+                        json!({
+                            "pid": pid,
+                            "expected_proc": expected_proc,
+                            "elapsed_ms": started.elapsed().as_millis(),
+                            "pid_alive": false,
+                        }),
+                    );
+                    bail!("{}", tr!("computer.app_wait_failed"));
                 }
             }
             let elapsed = started.elapsed();
@@ -1690,28 +2319,71 @@ impl Turn<'_> {
         prepared: bool,
     ) -> Result<(String, bool)> {
         running(self.mode)?;
+        // Visual execution opens its own dedicated visual_session lane with a
+        // one-time Opening; never stall 1.5-4s waiting on a CALL_SETUP fake
+        // handshake in the separate call session (works across Codex, Claude,
+        // Antigravity, and Gemini).
         let state = lease.call("get_window_state", json!({})).await?;
         ensure!(
-            state["state"]["exists"] == true && state["state"]["minimized"] != true,
+            state["state"]["exists"] == true,
             "{}",
             tr!("computer.focus_window_minimized")
         );
-        if state["state"]["foreground"] != true {
+        if state["state"]["minimized"] == true || state["state"]["foreground"] != true {
             ensure!(
                 !cfg!(target_os = "linux"),
                 "{}",
                 tr!("computer.focus_x11_activate_hint")
             );
-            running(self.mode)?;
-            lease
-                .call("change_window_state", json!({"operation":"activate"}))
-                .await?;
+            // Heavy DCC hosts (Blender 5.2 / Maya 2026) often create their main
+            // HWND ~1s before their Win32 UI message queue answers the bounded
+            // activation probe. Retry up to 3 times instead of aborting startup.
+            let mut last_activate_err = None;
+            for attempt in 0..3 {
+                running(self.mode)?;
+                match lease
+                    .call("change_window_state", json!({"operation":"activate"}))
+                    .await
+                {
+                    Ok(_) => {
+                        last_activate_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}").to_ascii_lowercase();
+                        let transient = msg.contains("responsiveness probe")
+                            || msg.contains("did not answer")
+                            || msg.contains("timed out");
+                        last_activate_err = Some(err);
+                        if !transient || attempt == 2 {
+                            break;
+                        }
+                        crate::diag::record(
+                            "window.activate_retry",
+                            json!({"attempt": attempt + 1, "app": lease.target.app_name}),
+                        );
+                        tokio::select! {
+                            _ = self.mode.changed() => bail!("{}", tr!("computer.stopped")),
+                            _ = sleep(Duration::from_millis(550)) => {}
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_activate_err {
+                return Err(err);
+            }
             let _ = wait_target_foreground(
                 lease.target.window_id,
                 self.mode,
-                Duration::from_millis(210),
+                Duration::from_millis(320),
             )
             .await?;
+        }
+        if crate::duplex::is_pure_launch_goal(&self.goal, &lease.target.app_name) {
+            return Ok((
+                tr!("computer.app_opened_ready", app = lease.target.app_name),
+                true,
+            ));
         }
         running(self.mode)?;
         if !prepared {
@@ -1721,19 +2393,99 @@ impl Turn<'_> {
         if prepared && self.exchange.is_some() {
             history.push("The user authorized a fresh inspection after a focus change. The last command may have taken effect partially. Re-count existing objects and inspect their values first. Do not replay earlier steps or recreate existing objects.".into());
         }
+        let started = Instant::now();
         let mut previous: Option<Frame> = None;
         let mut after_input: Option<Frame> = None;
-        let mut cached_jpeg: Option<(frame::JpegProfile, String)> = None;
+        let mut filmstrip_ring = frame::FilmstripRing::new(started);
+        let app_proc = decision::process(&lease.target.app_name);
+        let is_static_editor = matches!(
+            app_proc.as_str(),
+            "notepad" | "word" | "excel" | "powerpoint" | "wordpad" | "textedit" | "calculator"
+        );
+        let goal_or_title_lower = format!("{} {}", self.goal, lease.target.title).to_lowercase();
+        let needs_browser_audio = [
+            "arena",
+            "youtube",
+            "bilibili",
+            "spotify",
+            "music",
+            "video",
+            "audio",
+            "game",
+            "play",
+            "chorus",
+            "duet",
+            "foley",
+            "podcast",
+            "meet",
+            "zoom",
+            "\u{97F3}\u{4E50}", // music
+            "\u{89C6}\u{9891}", // video
+            "\u{6E38}\u{620F}", // game
+            "\u{542C}",         // listen
+            "\u{64AD}\u{653E}", // play
+            "\u{4F1A}\u{8BAE}", // meeting
+        ]
+        .iter()
+        .any(|kw| goal_or_title_lower.contains(kw));
+        let listen_loopback = matches!(app_proc.as_str(), "vlc" | "obsstudio" | "steam")
+            || (matches!(
+                app_proc.as_str(),
+                "chrome" | "msedge" | "firefox" | "brave" | "opera"
+            ) && needs_browser_audio)
+            || std::env::var("DCC_BUDDY_LOOPBACK_AUDIO")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let app_audio = if listen_loopback {
+            crate::loopback_audio::AppAudioListener::start(self.updates.tts_speaking(), started)
+        } else {
+            None
+        };
+        // Non-blocking refresh of live DCC-MCP instances (e.g. Maya / Blender).
+        let live_dcc_instances = crate::dcc_ecosystem::refresh_if_stale().await;
+        let mut cached_jpeg: Option<(
+            frame::JpegProfile,
+            Option<frame::PointerMarker>,
+            String,
+            [u32; 2],
+        )> = None;
         let mut active_roi: Option<frame::RoiCrop> = None;
         let mut locked_roi: Option<frame::RoiCrop> = None;
+        let mut last_pointer: Option<frame::PointerMarker> = None;
+        let mut live_surface = env_live_surface();
+        let mut active_lane: usize = 0;
+        let mut lane_opened = [false; 2];
+        let mut lane_turns = [0u32; 2];
+        let mut lane_history_cursor = [0usize; 2];
+        let mut lane_sent_goal = [String::new(), String::new()];
+        let mut lane_dcc_sig = [String::new(), String::new()];
+        let mut latest_working_note: Option<String> = None;
+        let custom_instructions_block = crate::duplex::format_custom_instructions_block();
+        let can_rollover_lanes = self.exchange.is_none()
+            && !self.audio
+            && self.agent.host.desktop.is_none()
+            && std::env::var_os("DCC_BUDDY_SESSION").is_none()
+            && !crate::helium::selected(&self.agent.choice);
+        let mut pending_spec: Option<PendingSpeculation> = None;
+        let dual_lane_speculation = self.exchange.is_none()
+            && !self.audio
+            && !self.observe_only
+            && self.agent.host.desktop.is_none()
+            && std::env::var_os("DCC_BUDDY_SESSION").is_none()
+            && !crate::helium::selected(&self.agent.choice)
+            && std::env::var("DCC_BUDDY_SPECULATIVE_PIPELINE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+        let mut consecutive_waits = 0u8;
+        let mut parse_retries = 0u8;
+        let mut overlay_verify_retries = 0u8;
         let mut changed = false;
         let mut unchanged = 0;
         let mut consecutive_replies = 0u8;
         let mut prev_was_reply = false;
         let mut last_action: Option<serde_json::Value> = None;
         let mut hud_started = false;
-        let started = Instant::now();
-        let limit = if self.exchange.is_some() { 80 } else { 30 };
+        let limit = configured_step_limit(self.exchange.is_some());
         for i in 1..=limit {
             running(self.mode)?;
             ensure!(
@@ -1757,6 +2509,7 @@ impl Turn<'_> {
                 after_input = None;
                 previous = None;
                 cached_jpeg = None;
+                last_pointer = None;
                 changed = true;
                 unchanged = 0;
                 consecutive_replies = 0;
@@ -1764,7 +2517,7 @@ impl Turn<'_> {
                 last_action = None;
                 history.push("Switched to the exact, authorized application window or its file dialog. Reinspect.".to_owned());
             }
-            let frame = {
+            let mut frame = {
                 let _clear = if self.exchange.is_some() || (after_input.is_none() && hud_started) {
                     Some(InputWindow::acquire(self.emit, &self.updates, None, None).await?)
                 } else {
@@ -1772,6 +2525,11 @@ impl Turn<'_> {
                 };
                 if after_input.is_none() {
                     reclaim_self_focus(lease, self.mode, true).await?;
+                }
+                if *actions == 0 && !self.input_attempted {
+                    // Discard any incidental pointer motion latched while the
+                    // target app was opening or settling before step 1 begins.
+                    lease.reset_human_interrupt();
                 }
                 let observed = match after_input.take() {
                     Some(frame) => Ok(frame),
@@ -1785,14 +2543,72 @@ impl Turn<'_> {
                 };
                 match observed {
                     Ok(frame) => frame,
-                    Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
+                    Err(e) if e.is::<cua::HumanTakeover>() => {
+                        pending_spec = None;
+                        let pause_rect = previous
+                            .as_ref()
+                            .map(|f| f.rect)
+                            .unwrap_or([0, 0, 1280, 720]);
+                        let pause_overlay = lease.guide_overlay();
+                        self.handle_human_takeover(
+                            lease,
+                            &mut history,
+                            pause_overlay.as_ref(),
+                            pause_rect,
+                            "",
+                        )
+                        .await?;
                         previous = None;
                         last_action = None;
+                        last_pointer = None;
+                        continue;
+                    }
+                    Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
+                        pending_spec = None;
+                        previous = None;
+                        last_action = None;
+                        last_pointer = None;
                         continue;
                     }
                     Err(e) => return Err(e),
                 }
             };
+            // Continuous motion probe (~90 ms passive WGC pair): detects live animated
+            // surfaces right on Turn 1 (or right after clicking Start/Play) and computes
+            // signed actor velocity (vx, vy) + future +1.2s/+2.2s lead coordinates.
+            let scene_shifted_significantly = previous
+                .as_ref()
+                .is_some_and(|old| old.change_ratio(&frame) >= 0.14);
+            let mut motion_telemetry = motion::MotionTelemetry::default();
+            if self.exchange.is_none()
+                && !is_static_editor
+                && lease.is_native()
+                && !prev_was_reply
+                && pending_spec.is_none()
+                && (live_surface || i == 1 || scene_shifted_significantly)
+            {
+                let (probed, telemetry) = sample_live_motion(lease, &frame, self.mode, 95).await;
+                frame = probed;
+                if !live_surface && telemetry.is_live_motion {
+                    live_surface = true;
+                    timing::mark("live_surface_detected");
+                    crate::diag::record(
+                        "computer.live_surface_detected",
+                        json!({
+                            "step": i,
+                            "source": "motion_probe",
+                            "coherent_ratio": telemetry.coherent_change_ratio,
+                            "actors": telemetry.actors.len(),
+                        }),
+                    );
+                }
+                motion_telemetry = telemetry;
+            }
+            let guidekit_overlay = lease.guide_overlay();
+            let has_guidekit = guidekit_overlay.is_some();
+            if let Some(ref ov) = guidekit_overlay {
+                ov.show_thinking(frame.rect, &self.goal);
+            }
             if !hud_started {
                 hud_started = true;
                 (self.emit)(json!({
@@ -1802,6 +2618,7 @@ impl Turn<'_> {
                     "app": lease.target.app_name,
                     "goal": self.goal,
                     "rect": frame.rect,
+                    "guidekit": has_guidekit,
                 }));
             } else {
                 (self.emit)(json!({
@@ -1809,27 +2626,35 @@ impl Turn<'_> {
                     "phase": "thinking",
                     "goal": self.goal,
                     "rect": frame.rect,
+                    "guidekit": has_guidekit,
                 }));
             }
             let mut reuse_cached_jpeg = false;
+            let mut prev_for_delta: Option<Frame> = None;
             let was_reply = std::mem::take(&mut prev_was_reply);
             if let Some(old) = previous.take() {
                 let diff = old.changed(&frame);
+                let heard_new_audio = app_audio.as_ref().is_some_and(|a| a.has_new_speech());
                 changed |= diff;
-                if !diff {
+                if !diff && !heard_new_audio {
                     reuse_cached_jpeg = old.same_window(&frame);
                     if !was_reply {
                         unchanged += 1;
                     }
                 } else {
                     unchanged = 0;
-                    cached_jpeg = None;
+                    if diff {
+                        cached_jpeg = None;
+                        prev_for_delta = Some(old);
+                    }
                 }
                 if !was_reply {
                     ensure!(unchanged < 3, "{}", tr!("computer.no_change_too_many"));
                     history.push(
                         if diff {
                             "The window changed."
+                        } else if heard_new_audio {
+                            "New live desktop audio arrived; re-check APP_AUDIO_TRANSCRIPT."
                         } else {
                             "No measurable change. Reassess, do not repeat."
                         }
@@ -1842,6 +2667,8 @@ impl Turn<'_> {
             let effective_roi = active_roi.or(locked_roi);
             let profile = if locked_roi.is_some() && active_roi.is_none() {
                 frame::JpegProfile::FastRoi
+            } else if live_surface && effective_roi.is_none() {
+                frame::JpegProfile::LiveFast
             } else {
                 frame::JpegProfile::current()
             };
@@ -1851,48 +2678,121 @@ impl Turn<'_> {
                 "burst": false,
                 "coach": self.observe_only,
             }));
+
+            // Check whether an overlapped speculative lookahead call from the
+            // previous execution burst is already ready (or nearly ready) and
+            // passes our < 2 ms preemption fence (no scene cut, no user input).
+            let mut speculative_plan: Option<Vec<input::Next>> = None;
+            if let Some(spec) = pending_spec.take() {
+                let pre_fence_ok = !self.updates.has_pending()
+                    && !lease.human_interrupted()
+                    && effective_roi.is_none()
+                    && spec.goal == self.goal
+                    && spec.base_frame.same_window(&frame)
+                    && spec.base_frame.change_ratio(&frame) < 0.16
+                    && !motion_telemetry.is_scene_cut;
+                if !pre_fence_ok {
+                    timing::mark("speculative_preempted");
+                    crate::diag::record(
+                        "computer.speculative_preempted",
+                        json!({"step": i, "stage": "pre_await"}),
+                    );
+                    drop(spec);
+                } else {
+                    let (spec_goal, spec_base, spec_lane, mut handle) = spec.into_parts();
+                    let awaited = tokio::select! {
+                        biased;
+                        _ = self.mode.changed() => {
+                            handle.abort();
+                            bail!("{}", tr!("computer.stopped"))
+                        }
+                        res = &mut handle => res,
+                    };
+                    if let Ok(Ok(spec_reply)) = awaited
+                        && let Ok(parsed) = compact::parse_plan(&spec_reply)
+                        && speculative_plan_is_actionable(&parsed)
+                    {
+                        // Post-await fresh WGC fence (< 3 ms) to confirm no modal/game-over popped up.
+                        let fresh_now = Frame::read(lease).await.unwrap_or_else(|_| frame.clone());
+                        let post_fence_ok = !self.updates.has_pending()
+                            && spec_goal == self.goal
+                            && !lease.human_interrupted()
+                            && spec_base.same_window(&fresh_now)
+                            && spec_base.change_ratio(&fresh_now) < 0.18;
+                        if post_fence_ok {
+                            frame = fresh_now;
+                            active_lane = spec_lane;
+                            lane_opened[spec_lane] = true;
+                            lane_turns[spec_lane] += 1;
+                            lane_history_cursor[spec_lane] = history.cursor();
+                            lane_sent_goal[spec_lane] = self.goal.clone();
+                            timing::mark("speculative_hit");
+                            crate::diag::record(
+                                "computer.speculative_hit",
+                                json!({"step": i, "lane": spec_lane, "burst_len": parsed.len()}),
+                            );
+                            speculative_plan = Some(parsed);
+                        } else {
+                            timing::mark("speculative_preempted");
+                            crate::diag::record(
+                                "computer.speculative_preempted",
+                                json!({"step": i, "stage": "post_await"}),
+                            );
+                        }
+                    } else {
+                        timing::mark("speculative_discarded");
+                    }
+                }
+            }
+
+            let motion_actors = motion_telemetry.actors.clone();
+            let filmstrip_frames = if effective_roi.is_none() {
+                filmstrip_ring.take_for_upload(&frame)
+            } else {
+                filmstrip_ring.clear();
+                Vec::new()
+            };
+            let filmstrip_ages: Vec<String> = filmstrip_frames
+                .iter()
+                .map(|(_, session_ms, age_ms)| {
+                    format!(
+                        "t={:.1}s (-{:.1}s)",
+                        (*session_ms as f64 / 1000.0).min(999.9),
+                        (*age_ms as f64 / 1000.0).min(99.9)
+                    )
+                })
+                .collect();
             let jpeg_task = if let Some(roi) = effective_roi {
-                Some(frame.spawn_roi_jpeg(roi, profile))
+                Some(frame.spawn_roi_jpeg_with_marker(roi, profile, last_pointer.clone()))
             } else if reuse_cached_jpeg
+                && motion_actors.is_empty()
+                && filmstrip_frames.is_empty()
                 && cached_jpeg
                     .as_ref()
-                    .is_some_and(|(cached_profile, _)| *cached_profile == profile)
+                    .is_some_and(|(cached_profile, cached_ptr, _, _)| {
+                        *cached_profile == profile && *cached_ptr == last_pointer
+                    })
             {
                 timing::mark("frame_jpeg_cache_hit");
                 None
             } else {
-                // Start off-thread JPEG encoding immediately so prompt building
-                // and read-only numeric probes overlap with image compression.
-                Some(frame.spawn_jpeg(profile))
-            };
-            let mut prompt = format!(
-                "{}\nTurn {i}. Application: {}. Complete user goal: {}. Prior inputs and observations: {}",
-                compact::STEPS,
-                serde_json::to_string(&lease.target.app_name)?,
-                serde_json::to_string(&self.goal)?,
-                serde_json::to_string(history.as_slice())?
-            );
-            if self.observe_only {
-                prompt.push_str(
-                    "\nREAD_ONLY_COACH_MODE: Observe and give concise tactical advice with `reply` or `done`. NEVER click, drag, scroll, type, or press keys.",
-                );
-            }
-            if let Some(roi) = effective_roi {
-                let [x1, y1, x2, y2] = roi.norm;
-                prompt.push_str(&format!(
-                    "\nACTIVE_ZOOM_ROI: [{x1},{y1}..{x2},{y2}]. The attached image is a 1:1 native-resolution zoomed crop of that region; output 0..999 coordinates relative to this zoomed image (the host maps them back to full-window pixels automatically), or use `R zoom 0 0 999 999 \"返回全景\"` to zoom out." // i18n-allow
-                ));
-            }
-            if *actions == 0 {
-                prompt.push_str("\nPrefix this line with @\"literal app name\" (no square brackets, e.g. @\"Weixin.exe\" R click ...) or @\"\" if unspecified from the user's goal. If it differs from this window, ask instead of acting.");
-                if self.opening_wave.is_some() {
-                    prompt.push_str(" The audio is the original request. The text is a tentative transcript. Preserve the full spoken task and all numbers. If the task is ambiguous, ask.");
+                // Start off-thread JPEG encoding immediately so exact uploaded pixel
+                // dimensions (`upload_dims`) match the top main frame 1:1.
+                if !filmstrip_frames.is_empty() {
+                    timing::mark("filmstrip_attached");
+                    crate::diag::record(
+                        "computer.filmstrip_attached",
+                        json!({"step": i, "frames": filmstrip_frames.len(), "ages": filmstrip_ages}),
+                    );
                 }
-            }
+                Some(frame.spawn_jpeg_with_filmstrip(
+                    profile,
+                    last_pointer.clone(),
+                    motion_actors,
+                    filmstrip_frames,
+                ))
+            };
             status(self.emit, &tr!("computer.inspecting", i = i));
-            if let Some(stage) = &self.exchange {
-                stage.instruct(&mut prompt, &lease.target)?;
-            }
             let probe = if self
                 .exchange
                 .as_ref()
@@ -1911,24 +2811,245 @@ impl Turn<'_> {
             } else {
                 None
             };
-            let jpeg = match jpeg_task {
+            let uia_task = if !live_surface && effective_roi.is_none() && self.exchange.is_none() {
+                let (upid, uhwnd) = (lease.target.pid, lease.target.window_id);
+                Some(tokio::spawn(async move {
+                    cua::snapshot_ui_elements(upid, uhwnd).await
+                }))
+            } else {
+                None
+            };
+            let (jpeg, upload_dims) = match jpeg_task {
                 Some(handle) => {
-                    let encoded = handle.await??;
+                    let (encoded, dims) = handle.await??;
                     if effective_roi.is_none() {
-                        cached_jpeg = Some((profile, encoded.clone()));
+                        cached_jpeg = Some((profile, last_pointer.clone(), encoded.clone(), dims));
                     }
-                    encoded
+                    (encoded, dims)
                 }
-                None => cached_jpeg.as_ref().expect("checked cache hit").1.clone(),
+                None => {
+                    let (_, _, cached, dims) = cached_jpeg.as_ref().expect("checked cache hit");
+                    (cached.clone(), *dims)
+                }
+            };
+            let ui_snapshot = match uia_task {
+                Some(h) => h.await.ok().flatten(),
+                None => None,
             };
             timing::mark("frame_ready");
-            let reply = self.think_step(&prompt, Some(&jpeg)).await?;
-            let mut plan = compact::parse_plan(&reply)?;
+            let now_secs = started.elapsed().as_secs_f64();
+            // Skydive-style 0 ms context-window rollover: once a stateful visual
+            // lane hits VISUAL_WINDOW_TURN_LIMIT full-frame turns, swap to the
+            // already pre-warmed peer lane with a concise checkpoint instead of
+            // letting 11+ images bloat prefill latency on Codex/Claude/Antigravity.
+            let mut is_rollover = false;
+            if can_rollover_lanes
+                && lane_turns[active_lane] >= VISUAL_WINDOW_TURN_LIMIT
+                && speculative_plan.is_none()
+            {
+                let old_lane = active_lane;
+                active_lane = 1 - active_lane;
+                lane_opened[active_lane] = false;
+                lane_turns[active_lane] = 0;
+                lane_history_cursor[active_lane] = history.cursor().saturating_sub(2);
+                lane_sent_goal[active_lane].clear();
+                lane_dcc_sig[active_lane].clear();
+                self.agent.recycle_visual_lane_in_background(old_lane);
+                is_rollover = true;
+                crate::diag::record(
+                    "computer.context_window_rollover",
+                    json!({"step": i, "from_lane": old_lane, "to_lane": active_lane}),
+                );
+            }
+            let is_opening = !lane_opened[active_lane];
+            let delta_history = if is_opening && !is_rollover {
+                // First opening on a fresh lane carries only recent tail (at most 4 items).
+                history.tail(4)
+            } else {
+                history.since(lane_history_cursor[active_lane])
+            };
+            let rollover_checkpoint = if is_rollover {
+                let note = latest_working_note
+                    .as_deref()
+                    .unwrap_or("continue from current screen");
+                Some(format!(
+                    "working_note={note}; confirmed_actions={}",
+                    *actions
+                ))
+            } else {
+                None
+            };
+            let goal_changed = lane_sent_goal[active_lane] != self.goal;
+            let mut prompt = build_visual_turn_prompt(
+                is_opening,
+                i,
+                &lease.target.app_name,
+                &self.goal,
+                goal_changed,
+                delta_history,
+                rollover_checkpoint.as_deref(),
+                if is_opening {
+                    custom_instructions_block.as_deref()
+                } else {
+                    None
+                },
+                upload_dims,
+                lease.target.pid,
+                lease.target.window_id,
+                now_secs,
+                started.elapsed().as_millis(),
+                live_surface,
+                *actions,
+            )?;
+            if let Some(dcc_line) = crate::dcc_ecosystem::format_prompt_line(&live_dcc_instances)
+                && (is_opening || lane_dcc_sig[active_lane] != dcc_line)
+            {
+                prompt.push('\n');
+                prompt.push_str(&dcc_line);
+                lane_dcc_sig[active_lane] = dcc_line;
+            }
+            if is_opening
+                && i == 1
+                && let Some(mem_block) = crate::memory::format_prompt_block()
+            {
+                prompt.push('\n');
+                prompt.push_str(&mem_block);
+            }
+            if let Some(ref snap) = ui_snapshot
+                && let Some(ui_line) = snap.format_prompt_line(frame.rect, upload_dims)
+            {
+                prompt.push('\n');
+                prompt.push_str(&ui_line);
+            }
+            if let Some(motion_line) = motion_telemetry.prompt_line_for_space(upload_dims) {
+                prompt.push('\n');
+                prompt.push_str(&motion_line);
+            }
+            if !filmstrip_ages.is_empty() {
+                prompt.push_str(&format!(
+                    "\nTEMPORAL_FILMSTRIP: {} chronological intermediate frame(s) ({}) are appended BELOW the main frame (y>={}), stamped with the exact same session clock `t=X.Xs` as `APP_AUDIO_TRANSCRIPT` (match speech onset `t=X.Xs` to the tile at `t=X.Xs`). Read vanished briefings/slides/swaps from the bottom strip, but ALWAYS output action coordinates strictly inside the top main frame (x:0..{}, y:0..{}).",
+                    filmstrip_ages.len(),
+                    filmstrip_ages.join(", "),
+                    upload_dims[1],
+                    upload_dims[0].saturating_sub(1),
+                    upload_dims[1].saturating_sub(1),
+                ));
+            }
+            if let Some(audio_line) = app_audio
+                .as_ref()
+                .and_then(|listener| listener.snapshot_prompt_line())
+            {
+                prompt.push('\n');
+                prompt.push_str(&audio_line);
+            }
+            if effective_roi.is_none()
+                && let Some(ref prev_f) = prev_for_delta
+                && let Some(([x1, y1, x2, y2], ratio)) = prev_f.changed_bounds(&frame, upload_dims)
+            {
+                prompt.push_str(&format!(
+                    "\nCHANGED_RECT: [{x1},{y1}..{x2},{y2}] ({:.1}% changed)",
+                    ratio * 100.0
+                ));
+            }
+            if consecutive_waits >= 1 {
+                prompt.push_str("\nPRIOR_WAIT_DONE: You already waited locally. Act proactively ahead now or verify done; do NOT output `wait` again unless the entire visible path ahead is already solved.");
+            }
+            if self.observe_only {
+                prompt.push_str(
+                    "\nREAD_ONLY_COACH_MODE: Observe and give concise tactical advice with `reply` or `done`. NEVER click, drag, scroll, type, or press keys.",
+                );
+            }
             if let Some(roi) = effective_roi {
-                for item in &mut plan {
-                    roi.unmap_step(&mut item.step);
+                let [x1, y1, x2, y2] = roi.norm;
+                prompt.push_str(&format!(
+                    "\nACTIVE_ZOOM_ROI: [{x1},{y1}..{x2},{y2}]. The attached image is a 1:1 native-resolution zoomed crop ({}x{} px); output exact pixel coordinates 0..{}, 0..{} relative to this zoomed image (the host maps them back automatically), or use `R zoom 0 0 {} {} \"返回全景\"` to zoom out.", // i18n-allow
+                    upload_dims[0],
+                    upload_dims[1],
+                    upload_dims[0].saturating_sub(1),
+                    upload_dims[1].saturating_sub(1),
+                    upload_dims[0].saturating_sub(1),
+                    upload_dims[1].saturating_sub(1),
+                ));
+            }
+            if *actions == 0 {
+                if self.exchange.is_some() {
+                    prompt.push_str("\nPrefix this line with @\"literal app name\" (no square brackets, e.g. @\"Weixin.exe\" R click ...) or @\"\" if unspecified from the user's goal. If it differs from this window, ask instead of acting.");
+                } else {
+                    prompt.push_str("\nPrefix UI actions with @\"literal app name\" (e.g. @\"Weixin.exe\" R click ...) or @\"\" if unspecified; to switch/launch another app or use web_search/open_url/dcc_search/dcc_call/answer/handwrite, emit that verb directly instead of asking.");
+                }
+                if self.opening_wave.is_some() {
+                    prompt.push_str(" The audio is the original request. The text is a tentative transcript. Preserve the full spoken task and all numbers. If the task is ambiguous, ask.");
                 }
             }
+            if let Some(stage) = &self.exchange {
+                stage.instruct(&mut prompt, &lease.target)?;
+            }
+            let mut plan = if let Some(spec_ready) = speculative_plan {
+                parse_retries = 0;
+                spec_ready
+            } else {
+                let reply = if self.exchange.is_none() && lease.is_native() {
+                    let think_fut = self.think_step(&prompt, Some(&jpeg), active_lane);
+                    tokio::pin!(think_fut);
+                    let poll_interval_ms = if live_surface { 180 } else { 240 };
+                    let mut poll_tick =
+                        tokio::time::interval(Duration::from_millis(poll_interval_ms));
+                    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    poll_tick.tick().await; // consume immediate t=0 tick
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut think_fut => break res?,
+                            _ = poll_tick.tick() => {
+                                if let Ok(polled) = Frame::read(lease).await {
+                                    filmstrip_ring.observe(polled, &frame);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.think_step(&prompt, Some(&jpeg), active_lane).await?
+                };
+                lane_opened[active_lane] = true;
+                lane_turns[active_lane] += 1;
+                lane_history_cursor[active_lane] = history.cursor();
+                lane_sent_goal[active_lane] = self.goal.clone();
+                match compact::parse_plan_bounded(&reply) {
+                    Ok((parsed, dropped)) => {
+                        parse_retries = 0;
+                        if dropped > 0 {
+                            crate::diag::record(
+                                "computer.burst_clamped",
+                                json!({"step": i, "kept": parsed.len(), "dropped": dropped}),
+                            );
+                        }
+                        parsed
+                    }
+                    Err(err) if parse_retries < 2 => {
+                        parse_retries += 1;
+                        timing::mark("plan_format_retry");
+                        crate::diag::record(
+                            "computer.plan_format_retry",
+                            json!({"step": i, "retry": parse_retries, "err": err.to_string()}),
+                        );
+                        history.push(format!(
+                            "Format error ({err}). Output ONLY ONE single-line action without prose or `|` separators, e.g. R click 500 500 \"click button\"."
+                        ));
+                        prev_was_reply = true;
+                        previous = Some(frame);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let step_coord_space = if let Some(roi) = effective_roi {
+                for item in &mut plan {
+                    roi.unmap_step_from_space(&mut item.step, upload_dims);
+                }
+                [1000, 1000]
+            } else {
+                upload_dims
+            };
             let burst_tail = if plan.len() > 1 {
                 plan.split_off(1)
             } else {
@@ -1942,6 +3063,9 @@ impl Turn<'_> {
                 .note
                 .clone()
                 .or_else(|| burst_tail.iter().rev().find_map(|s| s.note.clone()));
+            if let Some(ref memo) = turn_note {
+                latest_working_note = Some(memo.clone());
+            }
             running(self.mode)?;
             if self.updates.merge(&mut self.goal) {
                 history.push(
@@ -1991,17 +3115,26 @@ impl Turn<'_> {
                 continue;
             }
             consecutive_replies = 0;
-            if *actions == 0 {
-                let app = next
-                    .requested_app
-                    .as_deref()
-                    .context(tr!("computer.app_not_verified"))?
-                    .trim();
-                if !app.is_empty() {
-                    decision::allowed_application(app)?;
-                    decision::choose(std::slice::from_ref(&lease.target), app, None)
-                        .context(tr!("computer.app_mismatch"))?;
-                }
+            let app_agnostic_step = matches!(
+                next.step,
+                Step::WebSearch { .. }
+                    | Step::OpenUrl { .. }
+                    | Step::OpenApp { .. }
+                    | Step::CloseApp { .. }
+                    | Step::Answer { .. }
+                    | Step::Handwrite { .. }
+                    | Step::ClearOverlay
+                    | Step::DccSearch { .. }
+                    | Step::DccCall { .. }
+            );
+            if *actions == 0
+                && !app_agnostic_step
+                && let Some(app) = next.requested_app.as_deref().map(str::trim)
+                && !app.is_empty()
+            {
+                decision::allowed_application(app)?;
+                decision::choose(std::slice::from_ref(&lease.target), app, None)
+                    .context(tr!("computer.app_mismatch"))?;
             }
             if let Step::Done { evidence } = &next.step {
                 ensure!(
@@ -2014,7 +3147,21 @@ impl Turn<'_> {
                 if self.exchange.is_none() {
                     self.updates.wait(self.mode).await?;
                 }
-                if !frame.same_surface(&latest)
+                if !live_surface
+                    && frame.same_window(&latest)
+                    && !frame.surface_admissible(&latest, false)
+                    && frame.change_ratio(&latest) < 0.30
+                {
+                    sleep(Duration::from_millis(60)).await;
+                    if let Ok(probe) = Frame::read(lease).await
+                        && latest.same_window(&probe)
+                        && latest.changed(&probe)
+                    {
+                        live_surface = true;
+                        timing::mark("live_surface_detected");
+                    }
+                }
+                if !frame.surface_admissible(&latest, live_surface)
                     || (self.exchange.is_none() && !self.updates.seal_if_idle())
                 {
                     history.push("Window changed during assessment, verify again.".into());
@@ -2030,17 +3177,17 @@ impl Turn<'_> {
                 return Ok((tr!("computer.done_verified", evidence = evidence), true));
             }
             if let Step::Zoom { rect } = next.step {
-                let roi = frame::RoiCrop { norm: rect };
+                let roi = frame::RoiCrop::from_space_rect(rect, step_coord_space);
                 if roi.is_full_window() {
                     active_roi = None;
                     history.push(format!("Step {i}: Returned to full window view."));
                 } else {
                     active_roi = Some(roi);
-                    crate::diag::record("computer.roi_zoom", json!({"rect": rect}));
+                    crate::diag::record("computer.roi_zoom", json!({"rect": roi.norm}));
                     status(self.emit, &tr!("computer.roi_zoom", purpose = next.purpose));
                     history.push(format!(
                         "Step {i}: Zoomed into ROI [{},{}..{},{}] ({}).",
-                        rect[0], rect[1], rect[2], rect[3], next.purpose
+                        roi.norm[0], roi.norm[1], roi.norm[2], roi.norm[3], next.purpose
                     ));
                 }
                 if let Some(ref memo) = turn_note {
@@ -2052,17 +3199,17 @@ impl Turn<'_> {
                 continue;
             }
             if let Step::LockRoi { rect } = next.step {
-                let roi = frame::RoiCrop { norm: rect };
+                let roi = frame::RoiCrop::from_space_rect(rect, step_coord_space);
                 if roi.is_full_window() {
                     locked_roi = None;
                     history.push(format!("Step {i}: Cleared locked ROI."));
                 } else {
                     locked_roi = Some(roi);
-                    crate::diag::record("computer.roi_locked", json!({"rect": rect}));
+                    crate::diag::record("computer.roi_locked", json!({"rect": roi.norm}));
                     status(self.emit, &tr!("computer.roi_zoom", purpose = next.purpose));
                     history.push(format!(
                         "Step {i}: Locked ROI [{},{}..{},{}] ({}).",
-                        rect[0], rect[1], rect[2], rect[3], next.purpose
+                        roi.norm[0], roi.norm[1], roi.norm[2], roi.norm[3], next.purpose
                     ));
                 }
                 if let Some(ref memo) = turn_note {
@@ -2080,6 +3227,186 @@ impl Turn<'_> {
                 after_input = Some(frame);
                 continue;
             }
+            // High-level Skydive / Freefall / Live DCC-MCP verbs executed directly
+            // in-process with zero sidecar spawn!
+            match &next.step {
+                Step::WebSearch { query } => {
+                    status(self.emit, &next.purpose);
+                    let res = match crate::memory::web_search(query).await {
+                        Ok(results) => results,
+                        Err(err) => format!("web_search error: {err:#}"),
+                    };
+                    history.push(format!("Step {i}: {res}"));
+                    prev_was_reply = true;
+                    after_input = Some(frame);
+                    continue;
+                }
+                Step::DccSearch { dcc, query } => {
+                    status(self.emit, &next.purpose);
+                    let res = match crate::dcc_ecosystem::search_tools(Some(dcc), query).await {
+                        Ok(hits) => format!("DCC_MCP_TOOLS ({dcc}):\n{hits}"),
+                        Err(err) => format!("dcc_search error: {err:#}"),
+                    };
+                    history.push(format!("Step {i}: {res}"));
+                    prev_was_reply = true;
+                    after_input = Some(frame);
+                    continue;
+                }
+                Step::DccCall {
+                    tool_slug,
+                    arguments_json,
+                } => {
+                    status(self.emit, &next.purpose);
+                    let parsed_args: serde_json::Value =
+                        serde_json::from_str(arguments_json).unwrap_or_else(|_| json!({}));
+                    match crate::dcc_ecosystem::call_tool(tool_slug, parsed_args).await {
+                        Ok(receipt) => {
+                            *actions += 1;
+                            changed = true;
+                            history.push(format!(
+                                "Step {i}: DCC-MCP `{tool_slug}` succeeded: {receipt}"
+                            ));
+                        }
+                        Err(err) => {
+                            history
+                                .push(format!("Step {i}: DCC-MCP `{tool_slug}` failed: {err:#}"));
+                        }
+                    }
+                    last_action = None;
+                    previous = Some(frame);
+                    continue;
+                }
+                Step::Answer { text } => {
+                    (self.emit)(json!({
+                        "op": "screen_answer",
+                        "title": tr!("ui.guide.screen_note_title"),
+                        "text": text,
+                    }));
+                    *actions += 1;
+                    changed = true;
+                    history.push(format!(
+                        "Step {i}: Displayed answer card on desktop screen ({}).",
+                        crate::diag::preview(text, 96)
+                    ));
+                    prev_was_reply = true;
+                    after_input = Some(frame);
+                    continue;
+                }
+                Step::Handwrite { text } => {
+                    (self.emit)(json!({
+                        "op": "screen_handwrite",
+                        "text": text,
+                    }));
+                    *actions += 1;
+                    changed = true;
+                    history.push(format!("Step {i}: Handwritten on desktop screen: {text}"));
+                    prev_was_reply = true;
+                    after_input = Some(frame);
+                    continue;
+                }
+                Step::ClearOverlay => {
+                    (self.emit)(json!({ "op": "screen_clear" }));
+                    *actions += 1;
+                    history.push(format!("Step {i}: Cleared desktop screen overlay."));
+                    prev_was_reply = true;
+                    after_input = Some(frame);
+                    continue;
+                }
+                Step::OpenUrl { url } => {
+                    status(self.emit, &next.purpose);
+                    match cua::open_url(url).await {
+                        Ok(()) => {
+                            *actions += 1;
+                            changed = true;
+                            sleep(Duration::from_millis(650)).await;
+                            history.push(format!("Step {i}: Opened URL {url} in browser."));
+                        }
+                        Err(err) => {
+                            history.push(format!("Step {i}: open_url failed: {err:#}"));
+                        }
+                    }
+                    last_action = None;
+                    previous = Some(frame);
+                    continue;
+                }
+                Step::CloseApp { app } => {
+                    status(self.emit, &next.purpose);
+                    match cua::close_app_windows(app).await {
+                        Ok(out) => {
+                            *actions += 1;
+                            changed = true;
+                            history.push(format!(
+                                "Step {i}: Closed {} ({} window(s) closed, {} remaining).",
+                                out.app_name, out.closed, out.remaining
+                            ));
+                        }
+                        Err(err) => {
+                            history.push(format!("Step {i}: close_app failed: {err:#}"));
+                        }
+                    }
+                    last_action = None;
+                    previous = Some(frame);
+                    continue;
+                }
+                Step::OpenApp { app } => {
+                    status(self.emit, &next.purpose);
+                    let target_proc = decision::process(app);
+                    let cur_windows = cua::matching_windows(None).await.unwrap_or_default();
+                    let found = cur_windows
+                        .iter()
+                        .find(|w| decision::process(&w.app_name) == target_proc)
+                        .cloned();
+                    let next_target = if let Some(w) = found {
+                        Some(w)
+                    } else if let Some(woken) =
+                        cua::wake_tray_window(std::slice::from_ref(app)).await
+                    {
+                        Some(woken)
+                    } else if let Ok((_lbl, pid)) = cua::launch_app_detached(app).await {
+                        self.wait_window(pid, Some(&target_proc), None, None)
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let Some(new_target) = next_target {
+                        let _ = cua::activate(&new_target).await;
+                        if let Ok(new_lease) =
+                            Lease::start(new_target.clone(), Scope::Computer).await
+                        {
+                            let _ = lease.stop().await;
+                            *lease = new_lease;
+                            let _ = lease.start_feed().await;
+                            (self.emit)(json!({
+                                "op": "computer_bound",
+                                "pid": lease.target.pid,
+                                "window": lease.target.window_id,
+                                "app": lease.target.app_name,
+                                "bounds": lease.target.bounds,
+                            }));
+                            *actions += 1;
+                            changed = true;
+                            previous = None;
+                            after_input = None;
+                            cached_jpeg = None;
+                            locked_roi = None;
+                            active_roi = None;
+                            last_pointer = None;
+                            last_action = None;
+                            history.push(format!(
+                                "Step {i}: Switched active target window to {}.",
+                                lease.target.app_name
+                            ));
+                            continue;
+                        }
+                    }
+                    history.push(format!("Step {i}: Could not open/switch to {app}."));
+                    prev_was_reply = true;
+                    after_input = Some(frame);
+                    continue;
+                }
+                _ => {}
+            }
             if observe_only_blocks_step(self.observe_only, &next.step) {
                 // Hard safety boundary: read-only coach mode never dispatches OS input.
                 let advice = if !next.purpose.trim().is_empty() {
@@ -2091,24 +3418,62 @@ impl Turn<'_> {
                 return Ok((advice, false));
             }
             active_roi = None;
-            if matches!(next.step, Step::Wait) {
-                // Poll locally for a visible pixel/window change before paying
-                // for another VLM turn on a static loading/splash screen.
+            if let Step::Wait { duration_ms } = next.step {
+                consecutive_waits = consecutive_waits.saturating_add(1);
                 let mut next_frame = None;
-                for &wait_ms in &WAIT_POLL_MS {
-                    tokio::select! {
-                        biased;
-                        _ = self.mode.changed() => bail!("{}", tr!("computer.stopped")),
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                if live_surface {
+                    // On live animated canvases, poll every 80 ms and wake early as
+                    // soon as a meaningful localized event/card/parcel appears
+                    // (>= 3.8% frame change) instead of sleeping past transient cues.
+                    let target_ms = duration_ms.unwrap_or(850).clamp(150, 950);
+                    let wait_started = Instant::now();
+                    while wait_started.elapsed() < Duration::from_millis(u64::from(target_ms)) {
+                        let slice = Duration::from_millis(80).min(
+                            Duration::from_millis(u64::from(target_ms))
+                                .saturating_sub(wait_started.elapsed()),
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = self.mode.changed() => bail!("{}", tr!("computer.stopped")),
+                            _ = sleep(slice) => {}
+                        }
+                        if self.updates.has_pending()
+                            || lease.human_interrupted()
+                            || app_audio.as_ref().is_some_and(|a| a.has_new_speech())
+                        {
+                            break;
+                        }
+                        if let Ok(polled) = Frame::read(lease).await {
+                            let event_arrived =
+                                !frame.same_window(&polled) || frame.change_ratio(&polled) >= 0.038;
+                            filmstrip_ring.observe(polled.clone(), &frame);
+                            next_frame = Some(polled);
+                            if event_arrived {
+                                break;
+                            }
+                        }
                     }
-                    if self.updates.has_pending() {
-                        break;
-                    }
-                    if let Ok(polled) = Frame::read(lease).await
-                        && (!frame.same_surface(&polled) || !frame.same_window(&polled))
-                    {
-                        next_frame = Some(polled);
-                        break;
+                } else {
+                    // Static UIs: poll until a meaningful visual change (> 1.2% luma grid)
+                    // or window switch occurs, ignoring single-pixel caret/clock blinks.
+                    for &wait_ms in &WAIT_POLL_MS {
+                        tokio::select! {
+                            biased;
+                            _ = self.mode.changed() => bail!("{}", tr!("computer.stopped")),
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        }
+                        if self.updates.has_pending()
+                            || app_audio.as_ref().is_some_and(|a| a.has_new_speech())
+                        {
+                            break;
+                        }
+                        if let Ok(polled) = Frame::read(lease).await
+                            && (!frame.same_window(&polled) || frame.change_ratio(&polled) >= 0.012)
+                        {
+                            filmstrip_ring.observe(polled.clone(), &frame);
+                            next_frame = Some(polled);
+                            break;
+                        }
                     }
                 }
                 if let Some(polled) = next_frame {
@@ -2119,11 +3484,21 @@ impl Turn<'_> {
                 }
                 continue;
             }
-            ensure!(
-                next.routine(),
-                "{}",
-                tr!("computer.review_needed", purpose = next.purpose)
-            );
+            consecutive_waits = 0;
+            let mut single_step_safety_approved = false;
+            if !next.routine() {
+                ensure!(
+                    matches!(next.risk, input::Risk::Review) && burst_tail.is_empty(),
+                    "{}",
+                    tr!("computer.review_needed", purpose = next.purpose)
+                );
+                let interactive = !timing::enabled();
+                let summary = format!("{:?}", next.step);
+                self.updates
+                    .request_safety(self.mode, self.emit, &next.purpose, &summary, interactive)
+                    .await?;
+                single_step_safety_approved = true;
+            }
             ensure!(
                 next.step.respects_user_limit(&self.goal, &next.purpose),
                 "{}",
@@ -2197,9 +3572,70 @@ impl Turn<'_> {
                 }
                 continue;
             }
-            let mut burst_steps = Vec::with_capacity(1 + burst_tail.len());
-            burst_steps.push(next);
-            burst_steps.extend(burst_tail);
+            // Resolve UIA `#id` element steps (`click #N` / `type #N "text"`) into
+            // exact DPI-proof pixel coordinates before dispatching through `dcc-cua-sdk`.
+            let resolved_steps: Vec<input::Next> = {
+                let mut resolved = Vec::with_capacity(2 + burst_tail.len());
+                let raw_list = std::iter::once(next).chain(burst_tail);
+                let mut uia_miss = None;
+                for item in raw_list {
+                    match item.step {
+                        Step::ClickElement { element_id } => {
+                            if let Some(pt) = ui_snapshot.as_ref().and_then(|s| {
+                                s.resolve_point_in_space(element_id, frame.rect, step_coord_space)
+                            }) {
+                                resolved.push(input::Next::new(
+                                    item.requested_app,
+                                    item.purpose,
+                                    item.risk,
+                                    Step::Click {
+                                        point: pt,
+                                        modifiers: Vec::new(),
+                                    },
+                                ));
+                            } else {
+                                uia_miss = Some(element_id);
+                                break;
+                            }
+                        }
+                        Step::TypeElement { element_id, text } => {
+                            if let Some(pt) = ui_snapshot.as_ref().and_then(|s| {
+                                s.resolve_point_in_space(element_id, frame.rect, step_coord_space)
+                            }) {
+                                resolved.push(input::Next::new(
+                                    item.requested_app.clone(),
+                                    item.purpose.clone(),
+                                    input::Risk::Routine,
+                                    Step::Click {
+                                        point: pt,
+                                        modifiers: Vec::new(),
+                                    },
+                                ));
+                                resolved.push(input::Next::new(
+                                    item.requested_app,
+                                    item.purpose,
+                                    item.risk,
+                                    Step::Type { text },
+                                ));
+                            } else {
+                                uia_miss = Some(element_id);
+                                break;
+                            }
+                        }
+                        _ => resolved.push(item),
+                    }
+                }
+                if let Some(missing_id) = uia_miss {
+                    history.push(format!(
+                        "Step {i}: UI element #{missing_id} was not in the latest UI_ELEMENTS snapshot; pick a valid #id or pixel coordinate."
+                    ));
+                    prev_was_reply = true;
+                    after_input = Some(frame);
+                    continue;
+                }
+                resolved
+            };
+            let burst_steps = resolved_steps;
             let burst_len = burst_steps.len();
             if burst_len > 1 {
                 timing::mark("burst_plan_started");
@@ -2211,17 +3647,47 @@ impl Turn<'_> {
                     "coach": self.observe_only,
                 }));
             }
+            let spec_candidate_summary: Option<Vec<String>> = if dual_lane_speculation
+                && effective_roi.is_none()
+                && pending_spec.is_none()
+                && should_launch_speculation(&burst_steps)
+            {
+                let desc: Vec<String> = burst_steps
+                    .iter()
+                    .filter_map(|item| {
+                        item.step
+                            .input_in_space(step_coord_space, frame.size, &self.goal, true)
+                            .ok()
+                            .map(|a| {
+                                format!("{} ({})", compact::summarize_action(&a), item.purpose)
+                            })
+                    })
+                    .collect();
+                (!desc.is_empty()).then_some(desc)
+            } else {
+                None
+            };
+            let mut spec_base_for_launch: Option<Frame> =
+                spec_candidate_summary.is_some().then(|| frame.clone());
             let mut cur_frame_opt = Some(frame);
             let mut cur_is_post_step = true;
             let mut cur_captured_at: Option<Instant> = None;
             let mut burst_aborted = false;
             let pacing = Pacing::current();
             let mut burst_clear: Option<InputWindow<'_>> = None;
-            for (sub_idx, step_item) in burst_steps.into_iter().enumerate() {
+            let mut burst_servo_shift: Option<(i32, i32)> = None;
+            if *actions == 0 && !self.input_attempted {
+                // Clear stale WH_MOUSE_LL events recorded during initial
+                // app launch or first-turn VLM thinking before the agent
+                // has sent any physical input. Takeovers during preview
+                // hold, waits, active input, or subsequent turns stay armed at < 1 ms.
+                lease.reset_human_interrupt();
+            }
+            for (sub_idx, mut step_item) in burst_steps.into_iter().enumerate() {
                 let step_started = Instant::now();
                 running(self.mode)?;
                 ensure!(
-                    step_item.routine(),
+                    step_item.routine() || (sub_idx == 0 && single_step_safety_approved),
                     "{}",
                     tr!("computer.review_needed", purpose = step_item.purpose)
                 );
@@ -2232,30 +3698,112 @@ impl Turn<'_> {
                     "{}",
                     tr!("computer.limit_hover_only")
                 );
-                if matches!(step_item.step, Step::Wait) {
-                    sleep(Duration::from_millis(120)).await;
+                if let Step::Wait { duration_ms } = step_item.step {
+                    let target = Duration::from_millis(u64::from(
+                        duration_ms.unwrap_or(160).clamp(80, 1500),
+                    ));
+                    let w_start = Instant::now();
+                    while w_start.elapsed() < target {
+                        let slice =
+                            Duration::from_millis(80).min(target.saturating_sub(w_start.elapsed()));
+                        tokio::select! {
+                            biased;
+                            _ = self.mode.changed() => bail!("{}", tr!("computer.stopped")),
+                            _ = sleep(slice) => {}
+                        }
+                        if lease.human_interrupted() {
+                            timing::mark("human_cursor_takeover");
+                            burst_clear = None;
+                            pending_spec = None;
+                            let pause_rect = cur_frame_opt
+                                .as_ref()
+                                .map(|f| f.rect)
+                                .unwrap_or([0, 0, 1280, 720]);
+                            self.handle_human_takeover(
+                                lease,
+                                &mut history,
+                                guidekit_overlay.as_ref(),
+                                pause_rect,
+                                &step_item.purpose,
+                            )
+                            .await?;
+                            last_action = None;
+                            last_pointer = None;
+                            burst_aborted = true;
+                            break;
+                        }
+                        if app_audio.as_ref().is_some_and(|a| a.has_new_speech()) {
+                            timing::mark("burst_audio_preempted");
+                            crate::diag::record(
+                                "computer.burst_audio_preempted",
+                                json!({"step": i, "sub_idx": sub_idx, "burst_len": burst_len}),
+                            );
+                            history.push(
+                                "Stopped remaining burst wait immediately because new live desktop audio arrived; re-check APP_AUDIO_TRANSCRIPT."
+                                    .into(),
+                            );
+                            burst_aborted = true;
+                            break;
+                        }
+                    }
                     cur_captured_at = None;
+                    if burst_aborted {
+                        break;
+                    }
                     continue;
+                }
+                if sub_idx > 0
+                    && let Some((sdx, sdy)) = burst_servo_shift
+                {
+                    step_item.step.shift_in_space(sdx, sdy, step_coord_space);
                 }
                 let cur_size = cur_frame_opt.as_ref().expect("cur_frame present").size;
                 let cur_rect = cur_frame_opt.as_ref().expect("cur_frame present").rect;
-                let action = match (&step_item.step, &mut self.exchange) {
+                let mut action = match (&step_item.step, &mut self.exchange) {
                     (Step::ExchangePath { part }, Some(stage)) => {
                         stage.path_input(*part, &lease.target)?
                     }
-                    (Step::Type { text }, Some(stage)) if stage.format_filter(text) => {
-                        step_item.step.input(cur_size, text)?
-                    }
-                    _ => step_item.step.input(cur_size, &self.goal)?,
+                    (Step::Type { text }, Some(stage)) if stage.format_filter(text) => step_item
+                        .step
+                        .input_in_space(step_coord_space, cur_size, text, live_surface)?,
+                    _ => step_item.step.input_in_space(
+                        step_coord_space,
+                        cur_size,
+                        &self.goal,
+                        live_surface,
+                    )?,
                 };
                 if sub_idx == 0 && unchanged > 0 && last_action.as_ref() == Some(&action) {
                     bail!("{}", tr!("computer.no_change_repeat_blocked"))
                 }
                 // Show trajectory / reticle / keycap / checklist note briefly on the
                 // click-through overlay BEFORE yielding for dcc-cua physical dispatch.
-                let (badge, point, from, to, key) = hud_step_meta(&step_item.step);
+                let (badge, point, from, to, key) =
+                    hud_step_meta(&step_item.step, step_coord_space);
                 let action_id = hud_step_action_id(&step_item.step);
                 let cursor_anchor = crate::platform::cursor_position();
+                if let Some(ref ov) = guidekit_overlay {
+                    let stroke_pts: Option<Vec<[u16; 2]>> = match &step_item.step {
+                        Step::Stroke { points, .. } => Some(
+                            points
+                                .iter()
+                                .map(|&p| norm_point_from_space(p, step_coord_space))
+                                .collect(),
+                        ),
+                        Step::Drag { from, to, .. } => Some(vec![
+                            norm_point_from_space(*from, step_coord_space),
+                            norm_point_from_space(*to, step_coord_space),
+                        ]),
+                        _ => None,
+                    };
+                    ov.show_preview(
+                        cur_rect,
+                        &badge,
+                        &step_item.purpose,
+                        point,
+                        stroke_pts.as_deref(),
+                    );
+                }
                 (self.emit)(json!({
                     "op": "computer_hud",
                     "phase": "preview",
@@ -2268,12 +3816,17 @@ impl Turn<'_> {
                     "to": to,
                     "key": key,
                     "rect": cur_rect,
+                    "guidekit": has_guidekit,
                 }));
                 let hold = pacing.preview_hold(sub_idx);
                 if !hold.is_zero() && !timing::enabled() {
                     sleep(hold).await;
                 }
-                if let Err(err) = ensure_cursor_not_taken_over(cursor_anchor, i, sub_idx) {
+                let cursor_taken_over = ensure_cursor_not_taken_over(cursor_anchor, i, sub_idx)
+                    .is_err()
+                    || lease.human_interrupted();
+                if cursor_taken_over {
+                    timing::mark("human_cursor_takeover");
                     (self.emit)(json!({
                         "op": "computer_hud",
                         "phase": "takeover",
@@ -2281,7 +3834,33 @@ impl Turn<'_> {
                         "point": point.or(to),
                         "rect": cur_rect,
                     }));
-                    return Err(err);
+                    burst_clear = None;
+                    pending_spec = None;
+                    self.handle_human_takeover(
+                        lease,
+                        &mut history,
+                        guidekit_overlay.as_ref(),
+                        cur_rect,
+                        &step_item.purpose,
+                    )
+                    .await?;
+                    last_action = None;
+                    last_pointer = None;
+                    burst_aborted = true;
+                    break;
+                }
+                if sub_idx > 0 && app_audio.as_ref().is_some_and(|a| a.has_new_speech()) {
+                    timing::mark("burst_audio_preempted");
+                    crate::diag::record(
+                        "computer.burst_audio_preempted",
+                        json!({"step": i, "sub_idx": sub_idx, "burst_len": burst_len}),
+                    );
+                    history.push(
+                        "Stopped remaining burst steps immediately because new live desktop audio arrived; re-check APP_AUDIO_TRANSCRIPT before continuing."
+                            .into(),
+                    );
+                    burst_aborted = true;
+                    break;
                 }
                 (self.emit)(json!({
                     "op": "computer_hud",
@@ -2299,7 +3878,7 @@ impl Turn<'_> {
                 // Reasoning does not grant input. Synchronously demote our own
                 // floating HUD once per burst before replacing the observation and
                 // dispatching so dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
-                let action_pt = action_screen_point(&step_item.step, cur_rect);
+                let action_pt = action_screen_point(&step_item.step, step_coord_space, cur_rect);
                 if burst_clear.is_none() {
                     burst_clear = Some(
                         InputWindow::acquire(self.emit, &self.updates, Some(cur_rect), action_pt)
@@ -2319,8 +3898,25 @@ impl Turn<'_> {
                 } else {
                     let fresh = match cur_frame.refresh(lease).await {
                         Ok(fresh) => fresh,
+                        Err(e) if e.is::<cua::HumanTakeover>() => {
+                            burst_clear = None;
+                            pending_spec = None;
+                            self.handle_human_takeover(
+                                lease,
+                                &mut history,
+                                guidekit_overlay.as_ref(),
+                                cur_rect,
+                                &step_item.purpose,
+                            )
+                            .await?;
+                            last_action = None;
+                            last_pointer = None;
+                            burst_aborted = true;
+                            break;
+                        }
                         Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
                             burst_clear = None;
+                            last_pointer = None;
                             burst_aborted = true;
                             break;
                         }
@@ -2328,10 +3924,35 @@ impl Turn<'_> {
                     };
                     running(self.mode)?;
                     let changed_goal = self.updates.merge(&mut self.goal);
+                    if !live_surface
+                        && cur_is_post_step
+                        && cur_frame.same_window(&fresh)
+                        && !cur_frame.surface_admissible(&fresh, false)
+                        && cur_frame.change_ratio(&fresh) < 0.30
+                    {
+                        // Up to two short liveness probes (65 ms + 85 ms) separate
+                        // continuous live canvases/games/countdowns from unexpected
+                        // static popups without discarding an in-flight planned stroke.
+                        for probe_delay_ms in [65u64, 85] {
+                            sleep(Duration::from_millis(probe_delay_ms)).await;
+                            if let Ok(probe) = Frame::read(lease).await
+                                && fresh.same_window(&probe)
+                                && fresh.changed(&probe)
+                            {
+                                live_surface = true;
+                                timing::mark("live_surface_detected");
+                                crate::diag::record(
+                                    "computer.live_surface_detected",
+                                    json!({"step": i, "ratio": cur_frame.change_ratio(&fresh)}),
+                                );
+                                break;
+                            }
+                        }
+                    }
                     if let Some(reason) = stale_view_reason(
                         changed_goal,
                         cur_frame.same_window(&fresh),
-                        cur_frame.same_surface(&fresh),
+                        cur_frame.surface_admissible(&fresh, live_surface),
                         cur_is_post_step,
                     ) {
                         timing::mark(reason);
@@ -2341,6 +3962,71 @@ impl Turn<'_> {
                         );
                         burst_aborted = true;
                         break;
+                    }
+                    // Sub-millisecond Local-Patch Visual Servoing on live scrolling/moving
+                    // surfaces: cancels out viewport pan/scroll that elapsed during VLM
+                    // inference so clicks, drags, and curves stay phase-locked to the target.
+                    if sub_idx == 0
+                        && live_surface
+                        && self.exchange.is_none()
+                        && cur_frame.same_window(&fresh)
+                        && cur_frame.changed(&fresh)
+                    {
+                        let anchors = step_item.step.servo_anchors();
+                        if !anchors.is_empty()
+                            && let Some(shift) = motion::estimate_local_patch_shift(
+                                &cur_frame.servo_grid(),
+                                &fresh.servo_grid(),
+                                &anchors,
+                                step_coord_space,
+                            )
+                        {
+                            step_item
+                                .step
+                                .shift_in_space(shift.dx, shift.dy, step_coord_space);
+                            burst_servo_shift = Some((shift.dx, shift.dy));
+                            action = step_item.step.input_in_space(
+                                step_coord_space,
+                                fresh.size,
+                                &self.goal,
+                                live_surface,
+                            )?;
+                            if let Some(ref ov) = guidekit_overlay {
+                                let (rb, rp, _, _, _) =
+                                    hud_step_meta(&step_item.step, step_coord_space);
+                                let stroke_pts: Option<Vec<[u16; 2]>> = match &step_item.step {
+                                    Step::Stroke { points, .. } => Some(
+                                        points
+                                            .iter()
+                                            .map(|&p| norm_point_from_space(p, step_coord_space))
+                                            .collect(),
+                                    ),
+                                    Step::Drag { from, to, .. } => Some(vec![
+                                        norm_point_from_space(*from, step_coord_space),
+                                        norm_point_from_space(*to, step_coord_space),
+                                    ]),
+                                    _ => None,
+                                };
+                                ov.show_preview(
+                                    fresh.rect,
+                                    &rb,
+                                    &step_item.purpose,
+                                    rp,
+                                    stroke_pts.as_deref(),
+                                );
+                            }
+                            timing::mark("visual_servo_relocked");
+                            crate::diag::record(
+                                "computer.visual_servo_relock",
+                                json!({
+                                    "step": i,
+                                    "dx": shift.dx,
+                                    "dy": shift.dy,
+                                    "imp": shift.improvement,
+                                    "best_sad": shift.best_sad,
+                                }),
+                            );
+                        }
                     }
                     (fresh, false)
                 };
@@ -2366,6 +4052,59 @@ impl Turn<'_> {
                 }
                 (self.emit)(json!({"op":"computer_dispatch"}));
                 timing::mark("dispatch_requested");
+                // True double-buffered speculative lookahead: launch the NEXT
+                // prediction on the opposite visual lane right as the first live
+                // stroke/drag/burst dispatches (after pre-dispatch liveness check!).
+                if sub_idx == 0
+                    && live_surface
+                    && pending_spec.is_none()
+                    && let (Some(in_flight_desc), Some(base_clone)) =
+                        (spec_candidate_summary.as_ref(), spec_base_for_launch.take())
+                {
+                    let next_lane = 1 - active_lane;
+                    let spec_base_prompt = if !lane_opened[next_lane] && !is_opening {
+                        format!(
+                            "{}\nApplication: {}. Complete user goal: {}.\n{prompt}",
+                            compact::STEPS,
+                            serde_json::to_string(&lease.target.app_name)?,
+                            serde_json::to_string(&self.goal)?,
+                        )
+                    } else {
+                        prompt.clone()
+                    };
+                    let spec_prompt = format!(
+                        "{spec_base_prompt}\nSPECULATIVE_LOOKAHEAD: The host is CURRENTLY EXECUTING right now: [{}]. Assume those actions land smoothly in ~0.4-0.9s. Predict the NEXT proactive step(s) FURTHER AHEAD along the live trajectory so execution flows continuously with zero pause! Do NOT repeat the in-flight actions; output `R wait 1300ms \"await next terrain\"` if nothing further ahead is visible yet.",
+                        in_flight_desc.join(" ; ")
+                    );
+                    let spec_jpeg = jpeg.clone();
+                    let spec_agent = self.agent.clone();
+                    let mut spec_mode = self.mode.clone();
+                    let silent_emit: Emit = Arc::new(|_| {});
+                    timing::mark("speculative_launched");
+                    crate::diag::record(
+                        "computer.speculative_launched",
+                        json!({"step": i, "lane": next_lane, "in_flight": in_flight_desc.len()}),
+                    );
+                    let handle = tokio::spawn(async move {
+                        decision::ask_stream_lane(
+                            &spec_agent,
+                            &spec_prompt,
+                            Some(&spec_jpeg),
+                            &mut spec_mode,
+                            &silent_emit,
+                            decision::planning_context("plan_only"),
+                            next_lane,
+                            Some(|line: &str| compact::parse_plan_bounded(line).is_ok()),
+                        )
+                        .await
+                    });
+                    pending_spec = Some(PendingSpeculation::new(
+                        self.goal.clone(),
+                        base_clone,
+                        next_lane,
+                        handle,
+                    ));
+                }
                 let pre_dispatch_ms = step_started.elapsed().as_millis() as u64;
                 let dispatch_started = Instant::now();
                 let receipt = if self.exchange.is_some() {
@@ -2380,9 +4119,43 @@ impl Turn<'_> {
                 };
                 let receipt = match receipt {
                     Ok(r) => r,
+                    Err(e) if e.is::<cua::HumanTakeover>() => {
+                        burst_clear = None;
+                        pending_spec = None;
+                        self.handle_human_takeover(
+                            lease,
+                            &mut history,
+                            guidekit_overlay.as_ref(),
+                            cur_rect,
+                            &step_item.purpose,
+                        )
+                        .await?;
+                        last_action = None;
+                        last_pointer = None;
+                        burst_aborted = true;
+                        break;
+                    }
                     Err(e) if self.recover_focus(lease, &e, &mut history).await? => {
                         burst_clear = None;
                         last_action = None;
+                        last_pointer = None;
+                        burst_aborted = true;
+                        break;
+                    }
+                    Err(e) if e.is::<cua::OverlayVerifyNeeded>() && overlay_verify_retries < 4 => {
+                        overlay_verify_retries += 1;
+                        timing::mark("overlay_verify_recheck");
+                        crate::diag::record(
+                            "cua.overlay_verify_recheck",
+                            json!({"step": i, "attempt": overlay_verify_retries}),
+                        );
+                        status(self.emit, &tr!("computer.cua_overlay_verify"));
+                        burst_clear = None;
+                        last_action = None;
+                        history.push(
+                            "Overlay click-through could not be verified on the last action. Re-inspect the fresh frame before deciding whether to retry or adjust."
+                                .to_owned(),
+                        );
                         burst_aborted = true;
                         break;
                     }
@@ -2413,6 +4186,13 @@ impl Turn<'_> {
                     }),
                 );
                 self.focus_recoveries = 0;
+                overlay_verify_retries = 0;
+                if let Some(marker) = step_item
+                    .step
+                    .pointer_marker_in_space(step_coord_space, fresh.size)
+                {
+                    last_pointer = Some(marker);
+                }
                 if self.exchange.is_some() {
                     timing::mark("dispatch_ack")
                 } else {
@@ -2441,9 +4221,24 @@ impl Turn<'_> {
                     burst_aborted = true;
                     break;
                 }
+                let is_click = matches!(
+                    step_item.step,
+                    Step::Click { .. } | Step::DoubleClick { .. }
+                );
+                let is_final_substep = sub_idx + 1 == burst_len;
                 let post = if self.exchange.is_none() {
-                    Some(Frame::after(lease, receipt, &fresh).await?)
-                } else if sub_idx + 1 < burst_len {
+                    Some(
+                        Frame::after(
+                            lease,
+                            receipt,
+                            &fresh,
+                            live_surface,
+                            is_click,
+                            is_final_substep,
+                        )
+                        .await?,
+                    )
+                } else if !is_final_substep {
                     // Read the post-action frame before the next burst substep so
                     // stale_view_reason compares against the actual post-step surface.
                     Some(Frame::read(lease).await?)
@@ -2456,6 +4251,7 @@ impl Turn<'_> {
                     "phase": "step_done",
                     "step": i * 10 + sub_idx,
                     "rect": post.as_ref().map(|f| f.rect).unwrap_or(fresh.rect),
+                    "guidekit": has_guidekit,
                 }));
                 let recorded = if matches!(step_item.step, Step::ExchangePath { .. }) {
                     "authorized file location".into()
@@ -2492,6 +4288,7 @@ impl Turn<'_> {
             }
             drop(burst_clear);
             if burst_aborted {
+                pending_spec = None;
                 continue;
             }
         }
@@ -2534,6 +4331,9 @@ pub async fn run_decision(
             SelectRoute::Ignored => return Ok(decision::Decision::Ignored),
             SelectRoute::Hangup => return Ok(decision::Decision::Hangup),
             SelectRoute::Reply(reply) => return Ok(decision::Decision::Reply(reply)),
+            SelectRoute::ScreenWrite(text) => return Ok(decision::Decision::ScreenWrite(text)),
+            SelectRoute::ClearScreen => return Ok(decision::Decision::ClearScreen),
+            SelectRoute::CloseApp(app) => return Ok(decision::Decision::CloseApp(app)),
             SelectRoute::Schedule { decision, raw } => {
                 return Ok(decision::Decision::Schedule { decision, raw });
             }
@@ -2979,7 +4779,10 @@ mod tests {
         ));
         assert!(observe_only_blocks_step(
             true,
-            &Step::Press { keys: "Up".into() }
+            &Step::Press {
+                keys: "Up".into(),
+                duration_ms: None,
+            }
         ));
         assert!(observe_only_blocks_step(
             true,
@@ -3089,5 +4892,79 @@ mod tests {
             }
             _ => panic!("expected SelectRoute::Schedule for mixed reminder"),
         }
+    }
+
+    #[test]
+    fn visual_turn_prompt_sends_opening_once_and_compact_delta_afterward() {
+        let opening = build_visual_turn_prompt(
+            true,
+            1,
+            "Blender",
+            "Create 10 spheres",
+            true,
+            &[],
+            None,
+            Some("User's custom instructions:\nPrefer meters"),
+            [1280, 720],
+            42,
+            99,
+            0.2,
+            200,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(opening.contains("COMPUTER_USE."));
+        assert!(opening.contains("Prefer meters"));
+        assert!(opening.contains("Create 10 spheres"));
+
+        // Subsequent turn on the same stateful lane omits compact::STEPS, custom
+        // instructions, and unchanged goal, sending only delta telemetry + Last.
+        let delta = build_visual_turn_prompt(
+            false,
+            2,
+            "Blender",
+            "Create 10 spheres",
+            false,
+            &["Step 1: deleted cube.".into()],
+            None,
+            None,
+            [1280, 720],
+            42,
+            99,
+            2.4,
+            2400,
+            false,
+            1,
+        )
+        .unwrap();
+        assert!(!delta.contains("COMPUTER_USE."));
+        assert!(!delta.contains("Create 10 spheres"));
+        assert!(delta.contains("Turn 2. Image: 1280x720 px"));
+        assert!(delta.contains("Step 1: deleted cube."));
+        assert!(delta.len() < opening.len() / 5);
+
+        // Rollover into fresh peer lane carries concise Checkpoint + Opening.
+        let rollover = build_visual_turn_prompt(
+            true,
+            11,
+            "Blender",
+            "Create 10 spheres",
+            true,
+            &["Step 10: placed sphere 6.".into()],
+            Some("working_note=6/10 spheres placed; confirmed_actions=10"),
+            None,
+            [1280, 720],
+            42,
+            99,
+            18.5,
+            18500,
+            false,
+            10,
+        )
+        .unwrap();
+        assert!(rollover.contains("COMPUTER_USE."));
+        assert!(rollover.contains("Checkpoint: working_note=6/10 spheres placed"));
+        assert!(rollover.contains("Step 10: placed sphere 6."));
     }
 }
