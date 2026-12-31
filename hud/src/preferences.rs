@@ -35,6 +35,10 @@ pub struct Preferences {
     pub call_control: bool,
     pub share_text: bool,
     pub sounds: bool,
+    /// Skydive-style voice-input-only default (`false`): listen by voice and
+    /// reply visually via GuideKit without spoken TTS/audio chatter unless the
+    /// user unmutes the speaker button.
+    pub voice_reply: bool,
     /// UI language: "auto" follows the OS, otherwise a supported locale tag.
     pub language: String,
     pub choice: Choice,
@@ -49,6 +53,7 @@ impl Default for Preferences {
             call_control: false,
             share_text: false,
             sounds: true,
+            voice_reply: false,
             language: "auto".into(),
             choice: Choice::initial(),
         }

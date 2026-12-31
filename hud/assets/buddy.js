@@ -47,7 +47,7 @@ let page='', kind='', ready=false, localDecoder=false, listening=false, muted=fa
 let busy=false, pending=false, online=false, localOnly=false, speaking=false, localSpeaking=false
 let activeMood='', activeStep='', moodTimer=null, lastUserText='', canUndo=false
 let partialPreview='', partialTimer=null, quickOpen=false, quickAgent='', quickCatalogs={}
-let draft=null, localHint=false, reviewId=0
+let draft=null, localHint=false, reviewId=0, reviewKind='review'
 const heliumAgent='dcc-buddy-helium'
 const speechName=s=>t('ui.speech.'+s)
 let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true,language:'auto'}, route='local', installed=false, armed=false, canArm=false
@@ -387,17 +387,24 @@ function notice(text='',style='',ms=4200){
 function stripReviewSuffix(text){
  return String(text||'').split(/\s*·\s*(?:请在|Please\b)/i)[0] // i18n-allow
 }
-function approval(text='',id=0){
+function approval(text='',id=0,kind='review',timeoutMs=0,code=''){
  reviewId=id
+ reviewKind=kind||(typeof id==='string'?'focus_review':'review')
  clearInterval(approvalTimer)
  pending=!!text;$('approval').hidden=!pending
- const resuming=typeof id==='string'
+ const resuming=reviewKind==='focus_review'
  $('confirm').textContent=resuming?t('ui.approval.resume'):t('ui.approval.confirm')
+ const badge=$('safetyCodeBadge')
+ if(badge){
+   badge.hidden=!pending||!code
+   badge.textContent=code?t('ui.takeover.code_prefix',{code}):''
+ }
  if(pending){
    $('pending').textContent=stripReviewSuffix(text)
    $('destination').textContent=target
    $('destination').title=target
-   const until=performance.now()+(resuming?60000:20000)
+   const waitMs=timeoutMs>0?timeoutMs:(resuming?60000:20000)
+   const until=performance.now()+waitMs
    const tick=()=>{
      const n=Math.ceil((until-performance.now())/1000)
      $('countdown').textContent=t('ui.approval.countdown',{n})
@@ -422,7 +429,7 @@ function consent(e){
  if(e)notice()
  shape()
 }
-let sampleOutput=false, queuedTasks=0, breathKey='', execIslandActive=false
+let sampleOutput=false, queuedTasks=0, breathKey='', execIslandActive=false, takeoverPause=null
 let schedules=[], activeAlert=null, islandDrawerOpen=false, islandMode={roi:false,burst:false,coach:false}, scheduleTickTimer=null
 function pendingSchedules(){
  return (schedules||[]).filter(s=>s&&s.enabled&&s.status==='pending')
@@ -550,20 +557,41 @@ function updatePhase(){
  if($('phase').textContent!==text)$('phase').textContent=text
 }
 function syncExecIsland(){
- const showStack=execIslandActive||!!activeAlert||islandDrawerOpen
+ const showStack=execIslandActive||!!activeAlert||islandDrawerOpen||!!takeoverPause
  document.body.classList.toggle('exec-island',showStack)
  $('islandStack').hidden=!showStack
- $('islandAlert').hidden=!activeAlert
- $('islandDrawer').hidden=!islandDrawerOpen
+ $('takeoverCard').hidden=!takeoverPause
+ $('execResume').hidden=!takeoverPause
+ $('islandAlert').hidden=!activeAlert||!!takeoverPause
+ $('islandDrawer').hidden=!islandDrawerOpen||!!takeoverPause
  renderSchedules()
  if(!showStack)return
- const state=activeAlert?'alert':islandMode.coach?'coach':(busy&&target)?'act':'think'
+ const state=takeoverPause?'paused':activeAlert?'alert':islandMode.coach?'coach':(busy&&target)?'act':'think'
  $('execIsland').dataset.state=state
- let text=activeAlert?(activeAlert.item?.title||activeAlert.message):activeStep?shortStep(activeStep,20):(target?shortStep(target.split(' · ')[0],16):t('ui.pill.working'))
- if(queuedTasks>0&&!activeAlert)text=t('ui.island.queued_suffix',{text:shortStep(text,12),n:queuedTasks})
- if($('execText').textContent!==text)$('execText').textContent=text
+ const appShort=target?shortStep(target.split(' · ')[0],18):''
+ let primary='', sub=''
+ if(takeoverPause){
+   primary=t('ui.takeover.title')
+   sub=takeoverPause.step?shortStep(takeoverPause.step,26):t('ui.takeover.sub')
+   const tag=$('takeoverApp')
+   const appName=takeoverPause.app||appShort
+   tag.hidden=!appName
+   tag.textContent=appName
+ }else if(activeAlert){
+   primary=activeAlert.item?.title||activeAlert.message
+   sub=appShort
+ }else{
+   primary=activeStep?shortStep(activeStep,22):(appShort||t('ui.pill.working'))
+   sub=activeStep&&appShort&&!primary.includes(appShort)?appShort:''
+ }
+ if(queuedTasks>0&&!activeAlert&&!takeoverPause)primary=t('ui.island.queued_suffix',{text:shortStep(primary,14),n:queuedTasks})
+ if($('execPrimary').textContent!==primary)$('execPrimary').textContent=primary
+ $('execSub').hidden=!sub
+ if(sub&&$('execSub').textContent!==sub)$('execSub').textContent=sub
+ $('execWave').hidden=!(listening||localSpeaking||speaking||kind==='rtc')
  const badge=$('execModeBadge')
- if(islandMode.coach){badge.hidden=false;badge.className='islandBadge coach';badge.textContent=t('ui.island.mode_coach')}
+ if(takeoverPause){badge.hidden=true}
+ else if(islandMode.coach){badge.hidden=false;badge.className='islandBadge coach';badge.textContent=t('ui.island.mode_coach')}
  else if(islandMode.burst){badge.hidden=false;badge.className='islandBadge';badge.textContent=t('ui.island.mode_burst')}
  else if(islandMode.roi){badge.hidden=false;badge.className='islandBadge';badge.textContent=t('ui.island.mode_roi')}
  else{badge.hidden=true}
@@ -572,7 +600,8 @@ function syncExecIsland(){
    $('islandAlertBody').textContent=activeAlert.item?.prompt||activeAlert.message||''
    $('islandAlertRun').hidden=!activeAlert.needs_confirm
  }
- $('execStop').hidden=!execIslandActive&&!busy
+ $('execStop').hidden=!execIslandActive&&!busy&&!takeoverPause
+ $('execDrawerBtn').hidden=!!takeoverPause
  icon($('execDrawerBtn'),islandDrawerOpen?'up':'down')
  const showMic=listening||kind==='rtc'
  $('execMic').hidden=!showMic
@@ -620,6 +649,25 @@ function refresh(){
  label('voice',voiceOn?t('ui.voice.stop'):nativeControl?t('ui.voice.start_codex_control'):t('ui.voice.start'))
  $('voice').setAttribute('aria-pressed',String(voiceOn))
  $('voice').disabled=!voiceOn&&!!kind
+ const cm=$('composerVoice')
+ if(cm){
+   cm.setAttribute('aria-pressed',String(voiceOn))
+   cm.disabled=!voiceOn&&!!kind
+   label('composerVoice',voiceOn?t('ui.voice.stop'):t('ui.voice.start'))
+   icon(cm,voiceOn?'hangup':'wave')
+ }
+ const sp=$('sheetStatusPill'), st=$('sheetStatusText')
+ if(sp&&st){
+   let pState='', pText=''
+   if(page==='chat'){
+     if(takeoverPause){pState='paused';pText=t('ui.island.mode_paused')}
+     else if(busy){pState='act';pText=t('ui.pill.working')}
+     else if(listening&&!muted){pState='listen';pText=t('ui.island.local_listening')}
+     else if(activeMood==='done'){pState='done';pText=t('ui.overlay.phase_done')}
+   }
+   sp.hidden=!pText
+   if(pText){sp.dataset.state=pState;st.textContent=pText}
+ }
  $('mic').disabled=kind==='ptt'
  $('mic').hidden=kind==='sample'
  label('mic',muted?t('ui.mic.unmute'):t('ui.mic.mute'))
@@ -629,7 +677,8 @@ function refresh(){
  icon($('mic'),muted?'mute':'mic')
  icon($('speaker'),silent?'silent':'volume')
  $('list').disabled=busy||pending||remote
- $('send').disabled=blocked&&!(busy&&prefs.computer&&!pending&&!remote)
+ const inCallControl=kind==='rtc'&&(prefs.computer||prefs.call_control)
+ $('send').disabled=pending||(remote&&!inCallControl)||(busy&&!prefs.computer&&!inCallControl)
  $('picker').disabled=busy||pending||remote||heliumCapture
  $('configure').disabled=$('direct').disabled=$('sounds').disabled=$('language').disabled=blocked||!!kind
  const undoReady=canUndo&&!busy&&!pending&&!remote
@@ -696,7 +745,9 @@ function drawOrb(t){
  const energy=active&&!reduceMotion.matches?meter.level:0
  meter.drift+=energy*dt*.008
  const css=$('orb').style
- css.setProperty('--energy',energy.toFixed(3))
+ const eStr=energy.toFixed(3)
+ css.setProperty('--energy',eStr)
+ document.documentElement.style.setProperty('--energy',eStr)
  css.setProperty('--angle',(meter.drift*57.296).toFixed(1)+'deg')
  css.setProperty('--x',(56+energy*36*Math.sin(meter.drift)).toFixed(2)+'%')
  css.setProperty('--y',(86-energy*(43+21*Math.cos(meter.drift))).toFixed(2)+'%')
@@ -710,7 +761,7 @@ function resetOrb(){
  drawOrb(performance.now())
 }
 function audioLevel(e){
- if((!listening&&!localSpeaking)||$('island').hidden||!Number.isFinite(e.value))return
+ if((!listening&&!localSpeaking)||($('island').hidden&&!execIslandActive)||!Number.isFinite(e.value))return
  if(e.output){
    if(silent||e.value<=.003)return
    if(!speaking){resetOrb();speaking=true;updatePhase()}
@@ -779,12 +830,26 @@ function renderCatalog(e){
      value:item.id,label:(item.name||item.id)+(item.status==='unavailable'?t('ui.runtime.unavailable'):item.status==='checking'?t('ui.runtime.checking'):''),
      disabled:item.status==='unavailable'
  })),requested)
- options($('effort'),e.efforts||[],e.choice.effort,hel?'':t('ui.effort.default'))
+ const syncEfforts=(modelVal,currentEffort)=>{
+   const picked=Array.isArray(e.models)?e.models.find(m=>m.value===modelVal):null
+   const list=Array.isArray(picked?.efforts)&&picked.efforts.length?picked.efforts:(e.efforts||[])
+   const allowed=list.map(item=>typeof item==='string'?item:item.value)
+   const next=currentEffort&&allowed.includes(currentEffort)?currentEffort:(hel?(allowed[0]||''):'')
+   e.choice.effort=next
+   options($('effort'),list,next,hel?'':t('ui.effort.default'))
+ }
  $('tier').hidden=hel||!e.tiers?.length
  $('models').hidden=hel
  options($('tier'),e.tiers||[],e.choice.tier,t('ui.tier.default'))
- const draw=()=>window.renderModels({models:e.models,model:e.choice.model},model=>{e.choice.model=model;draw()})
- draw()
+ const draw=(desiredEffort)=>{
+   syncEfforts(e.choice.model,desiredEffort)
+   window.renderModels({models:e.models,model:e.choice.model},model=>{
+     const chosenEffort=$('effort').value
+     e.choice.model=model
+     draw(chosenEffort)
+   })
+ }
+ draw(e.choice.effort)
  describeRoute()
 }
 function renderKeys(data){
@@ -874,6 +939,7 @@ window.receive=e=>{
      online=e.online;ready=e.inputs.length>0;localDecoder=e.available;exchange=e.exchange||''
      choice=e.choice;localOnly=e.localOnly;limit=e.only;hotkeys=e.hotkeys
      prefs={language:'auto',...e.prefs};installed=e.heliumInstalled;canArm=e.canArm;canUndo=!!e.canUndo
+     if(typeof e.outputMuted==='boolean'){silent=e.outputMuted;window.setBuddySpeechMuted?.(silent)}
      if(e.build?.display){$('buildVersion').textContent=t('ui.build.label',{version:e.build.display});$('buildVersion').title=e.build.display}
      $('language').value=prefs.language||'auto'
      $('device').add(new Option(e.inputs.length?t('ui.device.default'):t('ui.device.none'),''))
@@ -966,13 +1032,45 @@ window.receive=e=>{
      rawBinding=e.binding||'';formatRouteText()
      break
    case 'focus_review':
-     approval(msg,e.id);cancelPendingAck()
+     approval(msg,e.id,'focus_review',60000);cancelPendingAck()
      setMood('error',t('ui.result.focus_review'))
      say(window.buddySpeechStyle?window.buddySpeechStyle.focusReview():t('speech.focus_review'),{priority:'high'})
      log(msg,'warn')
      break
    case 'focus_review_ended':
      if(reviewId===e.id){approval();setMood('act',t('ui.result.continuing'))}
+     break
+   case 'safety_review':{
+     const code=String(e.code||'')
+     const secs=Number(e.timeout_secs)||10
+     const label=String(e.purpose||msg||'')
+     const prompt=code?`${label} [${code}]`:label
+     approval(label,e.id,'safety_review',secs*1000,code);cancelPendingAck()
+     setMood('error',prompt)
+     log(prompt,'warn')
+     break
+   }
+   case 'safety_review_ended':
+     if(reviewId===e.id){approval();setMood(e.approved?'act':'',e.approved?t('ui.result.continuing'):'')}
+     break
+   case 'human_takeover_paused':
+     takeoverPause={id:String(e.id||''),app:String(e.app||target.split(' · ')[0]||''),step:String(e.step||''),reason:String(e.reason||'')}
+     execIslandActive=true
+     islandDrawerOpen=false
+     closeQuickOverlay();cancelPendingAck()
+     if($('takeoverInput'))$('takeoverInput').value=''
+     setMood('error',t('ui.pill.paused'))
+     sound('pin-drop')
+     log(msg||t('ui.takeover.title'),'warn')
+     syncExecIsland();shape()
+     break
+   case 'human_takeover_resumed':
+     if(!e.id||takeoverPause?.id===String(e.id))takeoverPause=null
+     if(e.resumed){
+       setMood('act',t('ui.result.continuing'))
+       log(msg||t('ui.takeover.resumed'),'good')
+     }
+     syncExecIsland();shape()
      break
    case 'computer_status':
      setMood('act',msg)
@@ -1082,7 +1180,7 @@ window.receive=e=>{
      break
    case 'quiet':responsePending=false;stopLocalSpeech();resetOrb();notice(msg);break
    case 'result':
-     armed=false;localHint=false;clearTransientLog()
+     armed=false;localHint=false;takeoverPause=null;clearTransientLog()
      if(typeof e.can_undo==='boolean')canUndo=e.can_undo
      if(e.unbound){target='';rawBinding='';formatRouteText()}
      busy=false;approval(e.pending?msg:'',e.review_id)
@@ -1109,7 +1207,7 @@ window.receive=e=>{
      if(page==='modelsPanel')$('catalogStatus').textContent=msg
      break
    case 'plan_failed':
-     armed=false;clearTransientLog()
+     armed=false;takeoverPause=null;clearTransientLog()
      if(typeof e.can_undo==='boolean')canUndo=e.can_undo
      target='';rawBinding='';formatRouteText()
      busy=false;approval()
@@ -1126,7 +1224,7 @@ window.receive=e=>{
      if(e.error){if(page!=='chat')notice(e.error,'warn',6800);log(e.error,'warn')}
      break
    case 'stopped':
-     clearPartialPreview();clearTransientLog();stopRing();stopLocalSpeech()
+     clearPartialPreview();clearTransientLog();stopRing();stopLocalSpeech();takeoverPause=null
      if(busy||pending||draft||responsePending)sound('mic-off')
      armed=false;localHint=false;consent();resetOrb()
      target='';rawBinding='';formatRouteText();busy=responsePending=false;approval();$('clear').hidden=true
@@ -1143,7 +1241,7 @@ window.receive=e=>{
    case 'agent':target='';rawBinding=e.pid?t('ui.agent.bound_pid',{pid:e.pid}):t('ui.agent.unbound');formatRouteText();break
    case 'session':$('session').textContent=t('ui.session.label',{id:e.id});break
    case 'new_session':
-     sound('pin-drop');armed=false;canUndo=false;clearPartialPreview();clearTransientLog()
+     sound('pin-drop');armed=false;canUndo=false;takeoverPause=null;clearPartialPreview();clearTransientLog()
      localHint=false;consent();target='';rawBinding='';formatRouteText()
      for(const item of logs)item.remove()
      logs.length=notices.length=0;messagePart=null;limit=e.only||null
@@ -1209,8 +1307,21 @@ $('pickClaude').onclick=()=>selectRuntime('claude-code')
 $('pickCodex').onclick=()=>selectRuntime('codex')
 $('shareText').onchange=describeRoute
 $('stop').onclick=()=>dispatch('stop')
-$('execStop').onclick=()=>$('stop').click()
+$('execStop').onclick=()=>takeoverPause?sendTakeoverDecision(false):$('stop').click()
 $('execMic').onclick=()=>$('mic').click()
+$('composerVoice').onclick=()=>$('voice').click()
+function sendTakeoverDecision(resume){
+ if(!takeoverPause)return
+ const id=takeoverPause.id
+ const instruction=resume?($('takeoverInput')?.value||'').trim():''
+ takeoverPause=null
+ if($('takeoverInput'))$('takeoverInput').value=''
+ dispatch('takeover_resume',{id,resume,instruction:instruction||null})
+ syncExecIsland();shape()
+}
+$('takeoverResume').onclick=$('execResume').onclick=()=>sendTakeoverDecision(true)
+$('takeoverStop').onclick=()=>sendTakeoverDecision(false)
+$('takeoverInput').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();sendTakeoverDecision(true)}}
 $('execText').onclick=()=>{islandDrawerOpen=false;dispatch('expand_island')}
 $('execDrawerBtn').onclick=$('islandTimerChip').onclick=()=>{islandDrawerOpen=!islandDrawerOpen;syncExecIsland();shape()}
 $('restTimerChip').onclick=()=>{islandDrawerOpen=true;syncExecIsland();shape()}
@@ -1256,7 +1367,7 @@ $('help').onclick=()=>{
 }
 $('list').onclick=()=>{panel('chat');submit(t('ui.cmd.list'))}
 function sendReview(approve){
- if(pending)dispatch(typeof reviewId==='string'?'focus_review':'review',{id:reviewId,approve})
+ if(pending)dispatch(reviewKind,{id:reviewId,approve})
 }
 $('confirm').onclick=()=>sendReview(true)
 $('cancel').onclick=()=>sendReview(false)
@@ -1264,5 +1375,9 @@ $('clear').onclick=()=>submit(t('ui.cmd.clear'))
 $('send').onclick=()=>{const text=$('entry').value.trim();if(text){submit(text);$('entry').value='';$('entry').style.height=''}}
 $('entry').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(72,e.target.scrollHeight)+'px'}
 $('entry').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('send').click()}}
-document.onkeydown=e=>{if(e.key==='Escape'&&!e.isComposing){if(!$('petMenu').hidden||quickOpen){closeQuickOverlay();shape()}else if(busy||pending||draft||responsePending)dispatch('stop');else panel()}}
+document.onkeydown=e=>{
+ if(e.isComposing)return
+ if(e.key==='Tab'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&takeoverPause&&document.activeElement!==$('takeoverInput')){e.preventDefault();sendTakeoverDecision(true);return}
+ if(e.key==='Escape'){if(takeoverPause)sendTakeoverDecision(false);else if(!$('petMenu').hidden||quickOpen){closeQuickOverlay();shape()}else if(busy||pending||draft||responsePending)dispatch('stop');else panel()}
+}
 dispatch('ready')

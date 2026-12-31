@@ -359,6 +359,18 @@ impl Client {
         })
     }
 
+    pub async fn post_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> Result<T, Error> {
+        let value = self.request("POST", path, Some(body)).await?;
+        serde_json::from_value(value).map_err(|err| Error::InvalidResponse {
+            path: path.into(),
+            detail: err.to_string(),
+        })
+    }
+
     pub async fn attach_view(&self, session: &str, jpeg: &str) -> Result<String, Error> {
         if !self.is_loopback() || jpeg.is_empty() || jpeg.len() > 1_398_104 {
             return Err(Error::InvalidEndpoint("invalid scoped frame".into()));
@@ -554,6 +566,21 @@ impl Client {
             "/api/v1/live/sessions"
         };
         self.request("POST", route, Some(body)).await
+    }
+
+    /// Best-effort server-side live voice prewarm: warms both the Codex model
+    /// catalog cache and a standby `codex app-server` voice process so dialing
+    /// avoids cold-start latency.
+    pub async fn prewarm_live(&self, agent_id: &str, provider: &str) -> Result<Value, Error> {
+        self.request(
+            "POST",
+            "/api/v1/live/prewarm",
+            Some(json!({
+                "agentId": agent_id,
+                "provider": provider,
+            })),
+        )
+        .await
     }
 
     pub async fn end_call(&self, call: &str, interrupt: bool) -> Result<Value, Error> {

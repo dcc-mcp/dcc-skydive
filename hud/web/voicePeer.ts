@@ -2,14 +2,16 @@ import { dialVoiceCall, type VoiceDial, type PeerConnectionLike } from './deskto
 import { EchoGate, PcmPlayoutPlanner, applyFadeIn } from './audioBuffer'
 import { ResponseGate, mediaReady } from './responseGate'
 
-type Command = { op:string; id:number; sdp?:string; data?:string; muted?:boolean; silent?:boolean; interrupt?:boolean }
+type Command = { op:string; id:number; sdp?:string; data?:string; muted?:boolean; silent?:boolean; interrupt?:boolean; video?:boolean }
 type Call = {
   id:number; context:AudioContext; transmit:MediaStreamAudioDestinationNode;
   dial?:VoiceDial; pc?:RTCPeerConnection; output:GainNode; analyser:AnalyserNode;
   incoming?:MediaStreamAudioSourceNode; active:boolean; muted:boolean; playback:ResponseGate;
   speakerOff:boolean; connected:boolean; channel:boolean; admitted:boolean;
   planner:PcmPlayoutPlanner; echo:EchoGate; scheduled:Set<AudioBufferSourceNode>; frame:number;
-  sink?:HTMLAudioElement; stats?:number; statsTicks:number
+  sink?:HTMLAudioElement; stats?:number; statsTicks:number;
+  videoCanvas?:HTMLCanvasElement; videoCtx?:CanvasRenderingContext2D|null; videoStream?:MediaStream;
+  videoFramesSent:number;
 }
 let current:Call|undefined
 
@@ -36,6 +38,10 @@ function close(call:Call) {
   call.dial?.close()
   call.pc?.close()
   call.transmit.stream.getTracks().forEach(track=>track.stop())
+  call.videoStream?.getTracks().forEach(track=>track.stop())
+  call.videoStream=undefined
+  call.videoCanvas=undefined
+  call.videoCtx=undefined
   call.incoming?.disconnect()
   if(call.sink){call.sink.pause();call.sink.srcObject=null}
   void call.context.close().catch(()=>{})
@@ -85,13 +91,13 @@ export function readSelectedPairRttMs(stats: {
 function ready(c:Call){
   if(c.connected||!c.active||!c.channel||c.pc?.connectionState!=='connected')return
   c.connected=true
-  let gotPackets=false,hasEnergy=false
+  let gotPackets=false,hasEnergy=false,sentVideo=false
   c.stats=window.setInterval(async()=>{
     if(!c.active||!c.pc)return
     c.statsTicks+=1
     try{
       const stats=await c.pc.getStats()
-      let rxPackets=0,rxLost=0,jitterMs=0,energy=0,txPackets=0
+      let rxPackets=0,rxLost=0,jitterMs=0,energy=0,txPackets=0,txVideoPackets=0,txVideoFrames=0
       stats.forEach(item=>{
         if(item.type==='inbound-rtp'&&item.kind==='audio'){
           rxPackets=Number(item.packetsReceived||0)
@@ -102,12 +108,18 @@ function ready(c:Call){
           if(energy>.000001&&!hasEnergy){hasEnergy=true;report(c,'energy')}
         }else if(item.type==='outbound-rtp'&&item.kind==='audio'){
           txPackets=Number(item.packetsSent||0)
+        }else if(item.type==='outbound-rtp'&&item.kind==='video'){
+          txVideoPackets=Number(item.packetsSent||0)
+          txVideoFrames=Number(item.framesEncoded||0)
+          if(txVideoPackets>0&&!sentVideo){sentVideo=true;report(c,'video_rtp')}
         }
       })
       const rttMs=readSelectedPairRttMs(stats as unknown as {forEach:(cb:(item:Record<string,unknown>)=>void)=>void})
       if(c.statsTicks%6===0){
         reportMetrics(c,{
           tx_packets:txPackets,
+          tx_video_packets:txVideoPackets,
+          tx_video_frames:txVideoFrames,
           rx_packets:rxPackets,
           rx_lost:rxLost,
           jitter_ms:jitterMs,
@@ -125,16 +137,34 @@ function ready(c:Call){
   applyOutput(c)
   report(c,'connected')
 }
-async function open(id:number,silent:boolean){
+async function open(id:number,silent:boolean,enableVideo:boolean){
   if(current)close(current)
   const ctx=new AudioContext({latencyHint:'interactive',sampleRate:48000})
   const c:Call={id,context:ctx,transmit:ctx.createMediaStreamDestination(),output:ctx.createGain(),
     analyser:ctx.createAnalyser(),active:true,muted:false,playback:new ResponseGate(),speakerOff:silent,connected:false,
-    channel:false,admitted:false,planner:new PcmPlayoutPlanner(),echo:new EchoGate(),frame:0,scheduled:new Set(),statsTicks:0}
+    channel:false,admitted:false,planner:new PcmPlayoutPlanner(),echo:new EchoGate(),frame:0,scheduled:new Set(),statsTicks:0,
+    videoFramesSent:0}
   current=c
   c.output.gain.value=0
   c.analyser.fftSize=1024
   c.output.connect(c.analyser).connect(ctx.destination)
+  if(enableVideo&&typeof document!=='undefined'){
+    try{
+      const canvas=document.createElement('canvas')
+      canvas.width=836
+      canvas.height=540
+      const vctx=canvas.getContext('2d')
+      if(vctx){
+        vctx.fillStyle='#0e1116'
+        vctx.fillRect(0,0,canvas.width,canvas.height)
+      }
+      if(typeof canvas.captureStream==='function'){
+        c.videoCanvas=canvas
+        c.videoCtx=vctx
+        c.videoStream=canvas.captureStream(2)
+      }
+    }catch{/* Video track is best-effort; audio still proceeds cleanly. */}
+  }
   try{
     void ctx.resume().catch(()=>report(c,'autoplay'))
     // Inject a silent local track. Rust opens the selected microphone only once
@@ -143,9 +173,14 @@ async function open(id:number,silent:boolean){
       getUserMedia:async()=>c.transmit.stream,
       createPeerConnection:config=>{
         c.pc=new RTCPeerConnection(config)
+        const vtrack=c.videoStream?.getVideoTracks()[0]
+        if(vtrack&&c.videoStream){
+          c.pc.addTrack(vtrack,c.videoStream)
+        }
         return c.pc as unknown as PeerConnectionLike
       }
     },{
+      iceGatheringTimeoutMs:500,
       onRemoteTrack:track=>{
         if(!c.active||track.kind!=='audio')return
         c.incoming?.disconnect()
@@ -207,10 +242,16 @@ function feed(c:Call,data:string){
     sumSq+=sample*sample
   }
   const micRms=Math.sqrt(sumSq/960)
-  const slot=c.planner.schedule(c.context.currentTime,micRms)
-  if(slot.backlog){report(c,'backlog');return}
-  if(slot.skip)return
   const gain=c.echo.gain(micRms,performance.now())
+  const effectiveRms=micRms*gain
+  let slot=c.planner.schedule(c.context.currentTime,effectiveRms)
+  if(slot.backlog){
+    clearFrames(c)
+    slot=c.planner.schedule(c.context.currentTime,effectiveRms)
+    if(slot.backlog||slot.skip)return
+    report(c,'backlog_recovered')
+  }
+  if(slot.skip)return
   if(gain<1){
     for(let i=0;i<960;i++)pcm[i]*=gain
   }
@@ -222,9 +263,19 @@ function feed(c:Call,data:string){
   node.onended=()=>{c.scheduled.delete(node);node.disconnect()}
   node.start(slot.start)
 }
+function feedVideoFrame(c:Call,data:string){
+  if(!c.active||!c.videoCanvas||!c.videoCtx)return
+  const img=new Image()
+  img.onload=()=>{
+    if(!c.active||!c.videoCanvas||!c.videoCtx)return
+    c.videoCtx.drawImage(img,0,0,c.videoCanvas.width,c.videoCanvas.height)
+    c.videoFramesSent+=1
+  }
+  img.src=`data:image/jpeg;base64,${data}`
+}
 export function handleVoicePeer(e:Command){
   if(e.op==='rtc_open'){
-    void open(e.id,!!e.silent).catch(()=>window.ipc.postMessage(JSON.stringify({op:'rtc_event',id:e.id,state:'unsupported'})))
+    void open(e.id,!!e.silent,!!e.video).catch(()=>window.ipc.postMessage(JSON.stringify({op:'rtc_event',id:e.id,state:'unsupported'})))
     return
   }
   const c=current
@@ -237,6 +288,7 @@ export function handleVoicePeer(e:Command){
       if(c.dial&&e.sdp)void c.dial.applyAnswer(e.sdp).catch(()=>report(c,'invalid_answer'))
       break
     case 'rtc_frame':if(e.data)feed(c,e.data);break
+    case 'rtc_video_frame':if(e.data)feedVideoFrame(c,e.data);break
     case 'rtc_mute':
       c.muted=!!e.muted
       if(c.muted)clearFrames(c)

@@ -30,6 +30,17 @@ pub(super) enum Step {
         #[serde(default)]
         button: Option<String>,
         #[serde(default)]
+        duration_ms: Option<u32>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    Stroke {
+        points: Vec<[u16; 2]>,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        duration_ms: Option<u32>,
+        #[serde(default)]
         modifiers: Vec<String>,
     },
     Scroll {
@@ -40,6 +51,8 @@ pub(super) enum Step {
     },
     Press {
         keys: String,
+        #[serde(default)]
+        duration_ms: Option<u32>,
     },
     Type {
         text: String,
@@ -56,7 +69,55 @@ pub(super) enum Step {
         rect: [u16; 4],
     },
     ClearRoi,
-    Wait,
+    /// Open a validated `http://` or `https://` URL directly via `dcc-cua-sdk`.
+    OpenUrl {
+        url: String,
+    },
+    /// Open or switch to another desktop application mid-task and rebind target.
+    OpenApp {
+        app: String,
+    },
+    /// Gracefully close a desktop application mid-task.
+    CloseApp {
+        app: String,
+    },
+    /// Display a crisp GuideKit 60fps GPU answer/summary card on the desktop screen.
+    Answer {
+        text: String,
+    },
+    /// Handwrite concise text directly on the desktop screen via GuideKit GPU ink.
+    Handwrite {
+        text: String,
+    },
+    /// Clear active GuideKit desktop ink / screen notes.
+    ClearOverlay,
+    /// Fast in-process read-only web search returning titles/URLs/snippets into context.
+    WebSearch {
+        query: String,
+    },
+    /// Query the live local `dcc-mcp-gateway` semantic index for native DCC tools.
+    DccSearch {
+        dcc: String,
+        query: String,
+    },
+    /// Invoke a live DCC-MCP tool slug directly in-process via `dcc-mcp-gateway`.
+    DccCall {
+        tool_slug: String,
+        arguments_json: String,
+    },
+    /// Click an interactive Windows UIA control by `#id` from `UI_ELEMENTS`.
+    ClickElement {
+        element_id: u32,
+    },
+    /// Focus & type literal text into a Windows UIA control by `#id` from `UI_ELEMENTS`.
+    TypeElement {
+        element_id: u32,
+        text: String,
+    },
+    Wait {
+        #[serde(default)]
+        duration_ms: Option<u32>,
+    },
     Done {
         evidence: String,
     },
@@ -109,16 +170,241 @@ fn modifier_keys(words: &[String]) -> Result<Vec<String>> {
     crate::shortcut::modifiers(&words.join(" ")).context(tr!("computer.input_invalid_modifier"))
 }
 
+#[cfg(test)]
 fn pixel(n: u16, len: u32) -> Result<u32> {
+    pixel_in_space(n, 1000, len)
+}
+
+fn pixel_in_space(n: u16, space_len: u32, target_len: u32) -> Result<u32> {
+    let n_u32 = u32::from(n);
+    let in_bounds = if space_len == 1000 {
+        n_u32 < 1000
+    } else {
+        n_u32 <= space_len
+    };
     ensure!(
-        n < 1000 && len >= 2,
+        in_bounds && space_len >= 2 && target_len >= 2,
         "{}",
         tr!("computer.input_coord_out_of_range")
     );
-    Ok(((n as u64 * len as u64 + 500) / 1000).min(u64::from(len - 1)) as u32)
+    let clamped = n_u32.min(space_len - 1);
+    Ok(
+        ((u64::from(clamped) * u64::from(target_len) + u64::from(space_len / 2))
+            / u64::from(space_len))
+        .min(u64::from(target_len - 1)) as u32,
+    )
+}
+
+fn safe_spreadsheet_formula(text: &str, goal: &str) -> bool {
+    if !text.starts_with('=') || text.len() < 4 || text.len() > 64 {
+        return false;
+    }
+    let goal_lower = goal.to_lowercase();
+    let formula_intent = [
+        "公式", // i18n-allow
+        "求和", // i18n-allow
+        "汇总", // i18n-allow
+        "总计", // i18n-allow
+        "合计", // i18n-allow
+        "均值", // i18n-allow
+        "平均", // i18n-allow
+        "表格", // i18n-allow
+        "周报", // i18n-allow
+        "formula",
+        "sum",
+        "average",
+        "total",
+        "spreadsheet",
+        "excel",
+    ]
+    .iter()
+    .any(|kw| goal_lower.contains(kw));
+    if !formula_intent {
+        return false;
+    }
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"=:()+-*/., ".contains(&b))
+    {
+        return false;
+    }
+    let upper = text.to_ascii_uppercase();
+    for blocked in ["CMD", "HTTP", "HYPERLINK", "IMPORT", "WEBSERVICE", "CALL"] {
+        if upper.contains(blocked) {
+            return false;
+        }
+    }
+    let body = &upper[1..];
+    for func in ["SUM(", "AVERAGE(", "MIN(", "MAX(", "COUNT("] {
+        if let Some(inner) = body.strip_prefix(func).and_then(|s| s.strip_suffix(')')) {
+            return !inner.is_empty()
+                && !inner.contains(['(', ')'])
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b":,+-*/. ".contains(&b));
+        }
+    }
+    // Simple cell arithmetic like =B2+B3+B4 or =(B2+B3)*2 without arbitrary function calls.
+    !body.contains('(')
+        && !body.contains(')')
+        && body.bytes().any(|b| b.is_ascii_alphabetic())
+        && body.bytes().any(|b| b.is_ascii_digit())
+        && body.bytes().any(|b| b"+-*/".contains(&b))
+}
+
+/// Skydive-style universal security-boundary filter for `Step::Type`:
+/// instead of hardcoding app-specific operator allowlists or brittle trigger
+/// keywords, allow ANY ordinary human typing (essays, notes, search queries,
+/// DCC operator names, messages, numbers) whenever a non-empty user goal is
+/// active, while strictly blocking shell commands, code syntax, URLs, scripts,
+/// function calls, and credential/token leaks.
+///
+/// NOTE: `SetField` continues to enforce `literal_allowed` strictly.
+pub(super) fn safe_typed_text(text: &str, goal: &str) -> bool {
+    if safe_spreadsheet_formula(text, goal) {
+        return true;
+    }
+    let trimmed = text.trim();
+    if goal.trim().is_empty() || trimmed.is_empty() || trimmed.chars().count() > 1500 {
+        return false;
+    }
+    if trimmed.contains("()")
+        || trimmed
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0].is_ascii_alphanumeric() && w[1] == b'(')
+    {
+        return false;
+    }
+    // Allow clean web URLs and repo paths (e.g. `https://github.com/dcc-mcp`,
+    // `dcc-mcp/dcc-skydive`) ONLY when the user's goal explicitly involves
+    // browsing, searching, or opening a website/GitHub page (zero shell metachars).
+    let goal_lower = goal.to_lowercase();
+    let web_nav_goal = [
+        "chrome",
+        "edge",
+        "browser",
+        "github",
+        "search",
+        "google",
+        "bing",
+        "http",
+        "www.",
+        ".com",
+        ".org",
+        "\u{6D4F}\u{89C8}\u{5668}", // browser
+        "\u{641C}\u{7D22}",         // search
+        "\u{5B98}\u{7F51}",         // official site
+        "\u{7F51}\u{9875}",         // web page
+        "\u{7F51}\u{7AD9}",         // website
+        "\u{9996}\u{9875}",         // homepage
+        "\u{8BBF}\u{95EE}",         // visit
+    ]
+    .iter()
+    .any(|kw| goal_lower.contains(kw));
+    if web_nav_goal
+        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && trimmed.len() <= 512
+        && !trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\\' | '"' | '\''
+                )
+        })
+    {
+        return true;
+    }
+
+    // Reject any shell/code metacharacter or control character (allow standard
+    // whitespace and ordinary Chinese/English prose/search punctuation only).
+    for c in trimmed.chars() {
+        if c.is_alphanumeric() || matches!(c, ' ' | '\n' | '\r' | '\t') {
+            continue;
+        }
+        let ordinary_punct = matches!(
+            c,
+            '.' | ','
+                | '!'
+                | '?'
+                | ':'
+                | '-'
+                | '_'
+                | '+'
+                | '\''
+                | '"'
+                | '('
+                | ')'
+                | '\u{FF0C}' // ，
+                | '\u{3002}' // 。
+                | '\u{FF01}' // ！
+                | '\u{FF1F}' // ？
+                | '\u{3001}' // 、
+                | '\u{FF1B}' // ；
+                | '\u{FF1A}' // ：
+                | '\u{201C}' // “
+                | '\u{201D}' // ”
+                | '\u{2018}' // ‘
+                | '\u{2019}' // ’
+                | '\u{FF08}' // （
+                | '\u{FF09}' // ）
+                | '\u{300A}' // 《
+                | '\u{300B}' // 》
+                | '\u{300C}' // 「
+                | '\u{300D}' // 」
+                | '\u{2014}' // —
+                | '\u{2026}' // …
+                | '\u{00B7}' // ·
+        ) || (web_nav_goal && c == '/');
+        if !ordinary_punct {
+            return false;
+        }
+    }
+    let lower = trimmed.to_lowercase();
+    const BLOCKED_PATTERNS: &[&str] = &[
+        "http://",
+        "https://",
+        "powershell",
+        "cmd.exe",
+        "bash ",
+        "sh -c",
+        "curl ",
+        "wget ",
+        "rm -rf",
+        "sudo ",
+        "python -c",
+        "import ",
+        "from ",
+        "def ",
+        "function ",
+        "const ",
+        "let ",
+        "var ",
+        "class ",
+        "select ",
+        "drop table",
+        "eval(",
+        "exec(",
+        "system(",
+        ".py",
+        ".sh",
+        ".bat",
+        ".ps1",
+        ".exe",
+        "password",
+        "api_key",
+        "apikey",
+        "secret",
+        "bearer ",
+    ];
+    !BLOCKED_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
 pub(super) fn literal_allowed(text: &str, goal: &str) -> bool {
+    if safe_spreadsheet_formula(text, goal) {
+        return true;
+    }
     let numeric = text.len() <= 48
         && text
             .chars()
@@ -129,6 +415,26 @@ pub(super) fn literal_allowed(text: &str, goal: &str) -> bool {
         && text
             .chars()
             .all(|c| c.is_alphanumeric() || " .,-_+".contains(c))
+}
+
+pub(super) fn smart_drag_duration_ms_for(points: &[[u32; 2]], live_surface: bool) -> u32 {
+    let mut total_dist = 0.0_f64;
+    for pair in points.windows(2) {
+        let dx = pair[1][0] as f64 - pair[0][0] as f64;
+        let dy = pair[1][1] as f64 - pair[0][1] as f64;
+        total_dist += dx.hypot(dy);
+    }
+    if live_surface {
+        // Snappy, fluid 120Hz Hermite curves on live animated canvases so strokes
+        // finish ahead of moving targets without sacrificing smooth visual fidelity.
+        (165.0 + 42.0 * (1.0 + total_dist / 120.0).ln())
+            .round()
+            .clamp(165.0, 440.0) as u32
+    } else {
+        (160.0 + 75.0 * (1.0 + total_dist / 90.0).ln())
+            .round()
+            .clamp(160.0, 900.0) as u32
+    }
 }
 
 impl Next {
@@ -214,9 +520,33 @@ impl Step {
         .any(|phrase| words.contains(phrase));
         !hover_only || matches!(self, Self::Move { .. })
     }
-    pub fn input(&self, [w, h]: [u32; 2], goal: &str) -> Result<Value> {
-        let pt =
-            |p: &[u16; 2]| -> Result<Value> { Ok(json!({"x":pixel(p[0],w)?,"y":pixel(p[1],h)?})) };
+    pub fn input(&self, size: [u32; 2], goal: &str) -> Result<Value> {
+        self.input_in_space([1000, 1000], size, goal, false)
+    }
+
+    #[allow(dead_code)]
+    pub fn input_for_surface(
+        &self,
+        size: [u32; 2],
+        goal: &str,
+        live_surface: bool,
+    ) -> Result<Value> {
+        self.input_in_space([1000, 1000], size, goal, live_surface)
+    }
+
+    pub fn input_in_space(
+        &self,
+        [sw, sh]: [u32; 2],
+        [w, h]: [u32; 2],
+        goal: &str,
+        live_surface: bool,
+    ) -> Result<Value> {
+        let pt = |p: &[u16; 2]| -> Result<Value> {
+            Ok(json!({
+                "x": pixel_in_space(p[0], sw, w)?,
+                "y": pixel_in_space(p[1], sh, h)?
+            }))
+        };
         let mut a = match self {
             Self::Move { point } => {
                 let mut body = pt(point)?;
@@ -255,6 +585,7 @@ impl Step {
                 from,
                 to,
                 button,
+                duration_ms,
                 modifiers,
             } => {
                 let button = button.as_deref().unwrap_or("left");
@@ -263,7 +594,63 @@ impl Step {
                     "{}",
                     tr!("computer.input_invalid_drag")
                 );
-                let mut a = json!({"action":"drag","button":button,"path":[pt(from)?,pt(to)?],"duration_ms":220});
+                let from_px = [
+                    pixel_in_space(from[0], sw, w)?,
+                    pixel_in_space(from[1], sh, h)?,
+                ];
+                let to_px = [pixel_in_space(to[0], sw, w)?, pixel_in_space(to[1], sh, h)?];
+                let dur = duration_ms
+                    .map(|d| d.clamp(80, 4500))
+                    .unwrap_or_else(|| smart_drag_duration_ms_for(&[from_px, to_px], live_surface));
+                let mut a = json!({
+                    "action": "drag",
+                    "button": button,
+                    "path": [
+                        {"x": from_px[0], "y": from_px[1]},
+                        {"x": to_px[0], "y": to_px[1]}
+                    ],
+                    "duration_ms": dur
+                });
+                if !modifiers.is_empty() {
+                    a["modifiers"] = json!(modifier_keys(modifiers)?);
+                }
+                a
+            }
+            Self::Stroke {
+                points,
+                button,
+                duration_ms,
+                modifiers,
+            } => {
+                let button = button.as_deref().unwrap_or("left");
+                ensure!(
+                    matches!(button, "left" | "middle" | "right")
+                        && (2..=16).contains(&points.len()),
+                    "{}",
+                    tr!("computer.input_invalid_drag")
+                );
+                let mut px_points = Vec::with_capacity(points.len());
+                for p in points {
+                    px_points.push([pixel_in_space(p[0], sw, w)?, pixel_in_space(p[1], sh, h)?]);
+                }
+                ensure!(
+                    px_points.windows(2).any(|pair| pair[0] != pair[1]),
+                    "{}",
+                    tr!("computer.input_invalid_drag")
+                );
+                let dur = duration_ms
+                    .map(|d| d.clamp(80, 4500))
+                    .unwrap_or_else(|| smart_drag_duration_ms_for(&px_points, live_surface));
+                let path: Vec<Value> = px_points
+                    .iter()
+                    .map(|&[x, y]| json!({"x": x, "y": y}))
+                    .collect();
+                let mut a = json!({
+                    "action": "drag",
+                    "button": button,
+                    "path": path,
+                    "duration_ms": dur
+                });
                 if !modifiers.is_empty() {
                     a["modifiers"] = json!(modifier_keys(modifiers)?);
                 }
@@ -288,7 +675,7 @@ impl Step {
                 }
                 body
             }
-            Self::Press { keys } => {
+            Self::Press { keys, duration_ms } => {
                 let chord = crate::shortcut::chord(keys)
                     .context(tr!("computer.input_shortcut_unsupported"))?;
                 let main = chord.last().context(tr!("computer.input_key_missing"))?;
@@ -296,27 +683,35 @@ impl Step {
                     .iter()
                     .any(|k| k.to_lowercase().contains("ctrl") || k == "Cmd");
                 let alt = chord.iter().any(|k| k.eq_ignore_ascii_case("Alt"));
+                let shift = chord.iter().any(|k| k.eq_ignore_ascii_case("Shift"));
+                // Allow everyday browser/editor/DCC shortcuts (`Ctrl+L`, `Ctrl+T`,
+                // `Ctrl+R`, `Ctrl+N`, `Ctrl+O`, `Ctrl+C`, `Ctrl+Z`, `Ctrl+A`,
+                // `Ctrl+F`, `Escape`, plain `Delete`) while continuing to block
+                // OS-escaping, clipboard-exfil, or silent destructive chords.
                 ensure!(
-                    !chord.iter().any(|k| k.ends_with("Win")
-                        || matches!(k.as_str(), "Delete" | "PrintScreen" | "Escape"))
+                    !chord
+                        .iter()
+                        .any(|k| k.ends_with("Win") || matches!(k.as_str(), "PrintScreen"))
                         && !(alt && main.eq_ignore_ascii_case("F4"))
-                        && !(ctrl
-                            && matches!(
-                                main.as_str(),
-                                "O" | "N" | "S" | "P" | "W" | "Q" | "X" | "V" | "L" | "R"
-                            )),
+                        && !(shift && main.eq_ignore_ascii_case("Delete"))
+                        && !(ctrl && alt && main.eq_ignore_ascii_case("Delete"))
+                        && !(ctrl && matches!(main.as_str(), "S" | "P" | "Q" | "V")),
                     "{}",
                     tr!("computer.input_key_risky")
                 );
                 if !cfg!(windows) {
                     json!({"action":"key_sequence","keys":[chord.join("+")]})
                 } else {
-                    json!({"action":if chord.len()==1{"keypress"}else{"keyboard_shortcut"},"keys":chord})
+                    let mut body = json!({"action":if chord.len()==1{"keypress"}else{"keyboard_shortcut"},"keys":chord});
+                    if let Some(&d) = duration_ms.as_ref() {
+                        body["duration_ms"] = json!(d.clamp(50, 4000));
+                    }
+                    body
                 }
             }
             Self::Type { text } => {
                 ensure!(
-                    cfg!(windows) && literal_allowed(text, goal),
+                    cfg!(windows) && (literal_allowed(text, goal) || safe_typed_text(text, goal)),
                     "{}",
                     tr!("computer.input_literal_only")
                 );
@@ -328,6 +723,117 @@ impl Step {
         a["delivery_mode"] = json!("foreground");
         a["intent"] = json!("DCC Buddy user-delegated visual action in an exact window");
         Ok(a)
+    }
+
+    /// Compute the pixel landing marker for self-calibration crosshair rendering
+    /// on the next frame upload.
+    #[allow(dead_code)]
+    pub fn pointer_marker(&self, size: [u32; 2]) -> Option<super::frame::PointerMarker> {
+        self.pointer_marker_in_space([1000, 1000], size)
+    }
+
+    /// Return visual-servoing anchor points for local-patch re-lock right before
+    /// physical dispatch on live scrolling/moving surfaces.
+    pub fn servo_anchors(&self) -> Vec<[u16; 2]> {
+        match self {
+            Self::Click { point, .. }
+            | Self::DoubleClick { point }
+            | Self::RightClick { point }
+            | Self::MiddleClick { point } => vec![*point],
+            Self::Drag { from, to, .. } => vec![*from, *to],
+            Self::Stroke { points, .. } => match (points.first(), points.last()) {
+                (Some(&a), Some(&b)) if a != b => vec![a, b],
+                (Some(&a), _) => vec![a],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Translate all spatial coordinates in this step by `(dx, dy)` inside
+    /// `[0..sw-1, 0..sh-1]` to compensate for measured viewport pan/scroll.
+    pub fn shift_in_space(&mut self, dx: i32, dy: i32, [sw, sh]: [u32; 2]) {
+        if (dx == 0 && dy == 0) || sw < 2 || sh < 2 {
+            return;
+        }
+        let max_x = (sw - 1) as i32;
+        let max_y = (sh - 1) as i32;
+        let shift_pt = |p: &mut [u16; 2]| {
+            p[0] = (i32::from(p[0]) + dx).clamp(0, max_x) as u16;
+            p[1] = (i32::from(p[1]) + dy).clamp(0, max_y) as u16;
+        };
+        match self {
+            Self::Move { point }
+            | Self::Click { point, .. }
+            | Self::DoubleClick { point }
+            | Self::RightClick { point }
+            | Self::MiddleClick { point }
+            | Self::Scroll { point, .. } => shift_pt(point),
+            Self::Drag { from, to, .. } => {
+                shift_pt(from);
+                shift_pt(to);
+            }
+            Self::Stroke { points, .. } => {
+                for p in points {
+                    shift_pt(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn pointer_marker_in_space(
+        &self,
+        [sw, sh]: [u32; 2],
+        [w, h]: [u32; 2],
+    ) -> Option<super::frame::PointerMarker> {
+        let map = |p: &[u16; 2]| -> Option<[u32; 2]> {
+            Some([
+                pixel_in_space(p[0], sw, w).ok()?,
+                pixel_in_space(p[1], sh, h).ok()?,
+            ])
+        };
+        match self {
+            Self::Move { point }
+            | Self::Click { point, .. }
+            | Self::DoubleClick { point }
+            | Self::RightClick { point }
+            | Self::MiddleClick { point }
+            | Self::Scroll { point, .. } => {
+                let [x, y] = map(point)?;
+                Some(super::frame::PointerMarker {
+                    x,
+                    y,
+                    from: None,
+                    path: Vec::new(),
+                })
+            }
+            Self::Drag { from, to, .. } => {
+                let f = map(from)?;
+                let [x, y] = map(to)?;
+                Some(super::frame::PointerMarker {
+                    x,
+                    y,
+                    from: Some(f),
+                    path: vec![f, [x, y]],
+                })
+            }
+            Self::Stroke { points, .. } => {
+                let mut path = Vec::with_capacity(points.len());
+                for p in points {
+                    path.push(map(p)?);
+                }
+                let f = *path.first()?;
+                let [x, y] = *path.last()?;
+                Some(super::frame::PointerMarker {
+                    x,
+                    y,
+                    from: Some(f),
+                    path,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -399,7 +905,8 @@ mod tests {
         assert!(!click.respects_user_limit("点击确定，不要点击", "点击确定"));
         assert!(
             !Step::Press {
-                keys: "Enter".into()
+                keys: "Enter".into(),
+                duration_ms: None,
             }
             .respects_user_limit(goal, "点击确定")
         );
@@ -443,7 +950,8 @@ mod tests {
             );
             assert!(
                 !Step::Press {
-                    keys: "Enter".into()
+                    keys: "Enter".into(),
+                    duration_ms: None,
                 }
                 .respects_user_limit(goal, "按键")
             );
@@ -470,24 +978,136 @@ mod tests {
     }
     #[test]
     fn drag_uses_responsive_default_duration() {
-        let drag = Step::Drag {
+        let short = Step::Drag {
             from: [100, 200],
             to: [400, 200],
             button: None,
+            duration_ms: None,
             modifiers: vec![],
         }
         .input([1000, 1000], "")
         .unwrap();
-        assert_eq!(drag["action"], "drag");
-        assert_eq!(drag["duration_ms"], 220);
+        assert_eq!(short["action"], "drag");
+        let short_ms = short["duration_ms"].as_u64().unwrap();
+        assert!((200..=320).contains(&short_ms), "short_ms={short_ms}");
+
+        let explicit = Step::Drag {
+            from: [100, 200],
+            to: [900, 800],
+            button: Some("left".into()),
+            duration_ms: Some(640),
+            modifiers: vec![],
+        }
+        .input([1000, 1000], "")
+        .unwrap();
+        assert_eq!(explicit["duration_ms"], 640);
+
+        let stroke = Step::Stroke {
+            points: vec![[100, 500], [300, 420], [600, 460], [850, 500]],
+            button: None,
+            duration_ms: None,
+            modifiers: vec![],
+        };
+        let stroke_val = stroke.input([1000, 1000], "").unwrap();
+        assert_eq!(stroke_val["action"], "drag");
+        assert_eq!(stroke_val["path"].as_array().unwrap().len(), 4);
+        assert!(stroke_val["duration_ms"].as_u64().unwrap() >= short_ms);
+        let marker = stroke.pointer_marker([1000, 1000]).unwrap();
+        assert_eq!((marker.x, marker.y), (850, 500));
+        assert_eq!(marker.from, Some([100, 500]));
     }
+
+    #[test]
+    fn spreadsheet_formula_allowlist_permits_safe_totals_and_blocks_injection() {
+        assert!(literal_allowed("=SUM(B2:B5)", "用表格公式计算合计"));
+        assert!(literal_allowed("=AVERAGE(C2:C8)", "填写周报表格均值"));
+        assert!(literal_allowed("=B2+B3+B4", "calculate spreadsheet total"));
+        // Without spreadsheet intent, formulas remain rejected.
+        assert!(!literal_allowed("=SUM(B2:B5)", "打开画板"));
+        // Dangerous spreadsheet formula injections are always blocked.
+        for bad in [
+            "=CMD|' /C calc'!A0",
+            "=HYPERLINK(\"http://evil\")",
+            "=IMPORTXML(\"http://a\",\"//x\")",
+            "=WEBSERVICE(\"http://a\")",
+            "=SUM(B2:B5);calc",
+        ] {
+            assert!(!literal_allowed(bad, "spreadsheet formula sum"), "{bad}");
+        }
+    }
+    #[test]
+    fn safe_typed_text_allows_natural_prose_and_operators_while_blocking_code_and_shells() {
+        for ok in [
+            "Add UV Sphere",
+            "Add Text",
+            "Shade Smooth",
+            "Subdivide",
+            "Array Modifier",
+            "2027年的元旦清晨，阳光洒在窗台上，新的一年充满希望！", // i18n-allow
+            "Happy New Year 2027 (with friends)!",
+            "你好，今天北京天气怎么样", // i18n-allow
+        ] {
+            assert!(safe_typed_text(ok, "在记事本写内容"), "{ok}"); // i18n-allow
+            assert!(!safe_typed_text(ok, ""), "empty goal must reject {ok}");
+        }
+        for bad in [
+            "python -c print",
+            "powershell whoami",
+            "cmd.exe",
+            "import os",
+            "rm -rf",
+            "curl example.com",
+            "script.py",
+            "foo;bar",
+            "a=b+c",
+            "http://evil",
+            "const x = () => { return 1; }",
+            "my api_key is 12345",
+            "run()",
+        ] {
+            assert!(!safe_typed_text(bad, "写一篇小作文"), "should reject {bad}"); // i18n-allow
+        }
+        assert!(safe_typed_text(
+            "https://github.com/dcc-mcp/dcc-skydive",
+            "打开Chrome浏览器搜索DCC-MCP的GitHub官网" // i18n-allow
+        ));
+        assert!(safe_typed_text(
+            "dcc-mcp/dcc-skydive",
+            "search github dcc-mcp"
+        ));
+        assert!(!safe_typed_text(
+            "https://github.com/dcc-mcp;rm -rf /",
+            "search github dcc-mcp"
+        ));
+    }
+    #[test]
+    fn allows_everyday_browser_and_dcc_shortcuts() {
+        for keys in [
+            "Ctrl+L", "Ctrl+T", "Ctrl+R", "Ctrl+N", "Ctrl+C", "Ctrl+Z", "Ctrl+A", "Ctrl+F",
+            "Escape", "Delete", "Enter",
+        ] {
+            assert!(
+                Step::Press {
+                    keys: keys.into(),
+                    duration_ms: None,
+                }
+                .input([100, 100], "search in browser")
+                .is_ok(),
+                "everyday shortcut {keys} must be allowed"
+            );
+        }
+    }
+
     #[test]
     fn reject_commands_even_from_a_model() {
         for keys in ["Win+R", "Ctrl+V", "Alt+F4", "Ctrl+S", "Shift+Delete"] {
             assert!(
-                Step::Press { keys: keys.into() }
-                    .input([100, 100], "")
-                    .is_err(),
+                Step::Press {
+                    keys: keys.into(),
+                    duration_ms: None,
+                }
+                .input([100, 100], "")
+                .is_err(),
                 "{keys}"
             );
         }

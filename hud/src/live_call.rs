@@ -31,6 +31,7 @@ pub struct Conversation {
     session: Arc<Mutex<Option<BoundSession>>>,
     router_session: Arc<Mutex<Option<BoundSession>>>,
     visual_session: Arc<Mutex<Option<BoundSession>>>,
+    visual_session_b: Arc<Mutex<Option<BoundSession>>>,
     fresh: bool,
 }
 struct BoundSession {
@@ -40,10 +41,14 @@ struct BoundSession {
     computer_profile: bool,
     verified_at: Instant,
     dirty: bool,
+    turns_used: u32,
 }
 
 const CHIME_BLANK_FRAMES: usize = 24;
 const HANDSHAKE_TTL: Duration = Duration::from_secs(60);
+/// Maximum router turns kept in one stateful session before rotating to a
+/// fresh context window (keeps KV-cache prefix hot without unbounded growth).
+const ROUTER_WINDOW_TURN_LIMIT: u32 = 10;
 
 fn explicit_cuemesh_env() -> bool {
     [
@@ -63,6 +68,20 @@ fn should_skip_warm_session(
     explicit_env: bool,
 ) -> bool {
     !computer && choice.agent == "codex" && !desktop && !explicit_env
+}
+
+fn strip_unsupported_effort(body: &Value, err: &str) -> Option<(Value, String)> {
+    if !err.contains("unsupported_effort") {
+        return None;
+    }
+    let rejected = body
+        .get("effort")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let mut retry = body.clone();
+    retry.as_object_mut()?.remove("effort");
+    Some((retry, rejected))
 }
 
 fn chime_blank_frames(sounds_enabled: bool, output_muted: bool) -> usize {
@@ -183,6 +202,7 @@ impl Conversation {
         self.session = Arc::default();
         self.router_session = Arc::default();
         self.visual_session = Arc::default();
+        self.visual_session_b = Arc::default();
         self.audio_session = Default::default();
         self.fresh = true;
     }
@@ -197,6 +217,7 @@ impl Conversation {
                 self.session = Arc::default();
                 self.router_session = Arc::default();
                 self.visual_session = Arc::default();
+                self.visual_session_b = Arc::default();
                 self.audio_session = Default::default();
             }
         }
@@ -224,11 +245,17 @@ impl Conversation {
         let clone = self.clone();
         tokio::spawn(async move {
             let silent: Emit = Arc::new(|_| {});
-            let _ = tokio::join!(
+            let (attached, _, _, _) = tokio::join!(
                 clone.attach(None, &silent),
                 clone.attach_router(&silent),
-                clone.attach_visual(&silent),
+                clone.attach_visual_lane(0, &silent),
+                clone.attach_visual_lane(1, &silent),
             );
+            if let Ok((client, _session, _)) = attached
+                && let Ok(resp) = client.prewarm_live(&clone.choice.agent, "codex").await
+            {
+                crate::diag::record("live_call.prewarm", resp);
+            }
         });
     }
 
@@ -237,13 +264,39 @@ impl Conversation {
         *self.router_session.lock().await = None;
     }
 
+    /// Replace one specific visual lane (`0` or `1`) in the background after a
+    /// Skydive-style context-window rollover so the next rollover is 0 ms.
+    pub fn recycle_visual_lane_in_background(&self, lane: usize) {
+        if crate::host::local_only()
+            || crate::helium::selected(&self.choice)
+            || !self.computer
+            || self.host.desktop.is_some()
+            || std::env::var_os("DCC_BUDDY_SESSION").is_some()
+        {
+            return;
+        }
+        let clone = self.clone();
+        tokio::spawn(async move {
+            let slot_arc = if lane == 1 {
+                &clone.visual_session_b
+            } else {
+                &clone.visual_session
+            };
+            *slot_arc.lock().await = None;
+            let silent: Emit = Arc::new(|_| {});
+            let _ = clone.attach_visual_lane(lane, &silent).await;
+        });
+    }
+
     /// Reuse a clean pre-warmed visual session without cold-start latency; only
     /// drop it when a previous visual task already consumed it.
     pub async fn prepare_fresh_visual_session(&self) {
-        let mut slot = self.visual_session.lock().await;
-        match slot.as_mut() {
-            Some(active) if !active.dirty => active.dirty = true,
-            _ => *slot = None,
+        for slot_arc in [&self.visual_session, &self.visual_session_b] {
+            let mut slot = slot_arc.lock().await;
+            match slot.as_mut() {
+                Some(active) if !active.dirty => active.dirty = true,
+                _ => *slot = None,
+            }
         }
     }
 
@@ -260,18 +313,23 @@ impl Conversation {
         }
         let clone = self.clone();
         tokio::spawn(async move {
-            let should_recycle = {
-                let mut slot = clone.visual_session.lock().await;
-                if slot.as_ref().is_some_and(|s| s.dirty) {
-                    *slot = None;
-                    true
-                } else {
-                    false
+            let silent: Emit = Arc::new(|_| {});
+            for (lane, slot_arc) in [
+                (0usize, &clone.visual_session),
+                (1usize, &clone.visual_session_b),
+            ] {
+                let should_recycle = {
+                    let mut slot = slot_arc.lock().await;
+                    if slot.as_ref().is_some_and(|s| s.dirty) {
+                        *slot = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_recycle {
+                    let _ = clone.attach_visual_lane(lane, &silent).await;
                 }
-            };
-            if should_recycle {
-                let silent: Emit = Arc::new(|_| {});
-                let _ = clone.attach_visual(&silent).await;
             }
         });
     }
@@ -279,7 +337,15 @@ impl Conversation {
     /// Dedicated CueMesh session for visual Computer Use steps so image turns
     /// never bloat the live-call session, drift its JSON setup contract, or
     /// collide with voice turns via HTTP 409.
+    #[allow(dead_code)]
     pub async fn attach_visual(&self, emit: &Emit) -> Result<(Client, String)> {
+        self.attach_visual_lane(0, emit).await
+    }
+
+    /// Double-buffered visual session lanes (`lane = 0` primary, `lane = 1`
+    /// speculative lookahead) so the planner can infer batch `k+1` in parallel
+    /// while the native executor runs batch `k` without HTTP 409 collisions.
+    pub async fn attach_visual_lane(&self, lane: usize, emit: &Emit) -> Result<(Client, String)> {
         if self.host.desktop.is_some()
             || std::env::var_os("DCC_BUDDY_SESSION").is_some()
             || crate::helium::selected(&self.choice)
@@ -288,7 +354,12 @@ impl Conversation {
             return Ok((client, id));
         }
         let want_computer = self.computer;
-        let mut slot = self.visual_session.lock().await;
+        let slot_arc = if lane == 1 {
+            &self.visual_session_b
+        } else {
+            &self.visual_session
+        };
+        let mut slot = slot_arc.lock().await;
         let reusable = slot
             .as_ref()
             .is_some_and(|active| !want_computer || active.computer_profile);
@@ -338,6 +409,7 @@ impl Conversation {
             computer_profile: want_computer,
             verified_at: Instant::now(),
             dirty: false,
+            turns_used: 0,
         });
         Ok((client, session.id))
     }
@@ -345,15 +417,50 @@ impl Conversation {
     /// Dedicated lightweight session for full-duplex semantic turn routing so
     /// mid-execution speech classification never blocks behind an active VLM turn.
     pub async fn attach_router(&self, emit: &Emit) -> Result<(Client, String)> {
+        let (client, id, _) = self.attach_router_inner(emit, false).await?;
+        Ok((client, id))
+    }
+
+    /// Acquire the router session for one classification turn and report whether
+    /// this session needs its one-time protocol Opening (`turns_used == 0`).
+    /// Rotates automatically after `ROUTER_WINDOW_TURN_LIMIT` turns so the
+    /// router context window stays bounded across long conversations on every
+    /// runtime (Codex, Claude, Antigravity, etc.).
+    pub async fn attach_router_turn(&self, emit: &Emit) -> Result<(Client, String, bool)> {
+        self.attach_router_inner(emit, true).await
+    }
+
+    async fn attach_router_inner(
+        &self,
+        emit: &Emit,
+        consume_turn: bool,
+    ) -> Result<(Client, String, bool)> {
         if crate::helium::selected(&self.choice) {
             let (client, id, _) = self.attach(None, emit).await?;
-            return Ok((client, id));
+            // Single-session runtimes (e.g. Antigravity ACP) interleave visual
+            // and router turns in one thread, so always supply the compact schema.
+            return Ok((client, id, true));
         }
         let mut slot = self.router_session.lock().await;
-        if let Some(active) = slot.as_ref()
+        if consume_turn
+            && slot
+                .as_ref()
+                .is_some_and(|active| active.turns_used >= ROUTER_WINDOW_TURN_LIMIT)
+        {
+            crate::diag::record(
+                "router.context_window_rotated",
+                json!({"turns": ROUTER_WINDOW_TURN_LIMIT}),
+            );
+            *slot = None;
+        }
+        if let Some(active) = slot.as_mut()
             && active.verified_at.elapsed() < HANDSHAKE_TTL
         {
-            return Ok((active.client.clone(), active.id.clone()));
+            let needs_opening = active.turns_used == 0;
+            if consume_turn {
+                active.turns_used += 1;
+            }
+            return Ok((active.client.clone(), active.id.clone(), needs_opening));
         }
         let client = match slot.as_ref() {
             Some(active) => active.client.clone(),
@@ -375,7 +482,11 @@ impl Conversation {
                 tr!("voice.call.account_changed")
             );
             active.verified_at = Instant::now();
-            return Ok((client, active.id.clone()));
+            let needs_opening = active.turns_used == 0;
+            if consume_turn {
+                active.turns_used += 1;
+            }
+            return Ok((client, active.id.clone(), needs_opening));
         }
         let agent = self.choice.agent.clone();
         crate::host::wait_for_agent(&client, &agent, emit).await?;
@@ -393,8 +504,9 @@ impl Conversation {
             computer_profile: self.computer,
             verified_at: Instant::now(),
             dirty: false,
+            turns_used: u32::from(consume_turn),
         });
-        Ok((client, session.id))
+        Ok((client, session.id, true))
     }
     pub async fn attach(
         &self,
@@ -468,6 +580,7 @@ impl Conversation {
                 computer_profile: want_computer,
                 verified_at: Instant::now(),
                 dirty: false,
+                turns_used: 0,
             });
             session.id
         };
@@ -616,16 +729,19 @@ impl Conversation {
         Ok(())
     }
 
-    /// Start a silent network connection after identity verification. Neither
-    /// microphone frames nor playback are admitted until the planner is ready.
-    pub async fn negotiate(
+    /// Fast non-blocking voice negotiation (Skydive-style): delivers the SDP
+    /// answer and opens WebRTC media immediately once the Realtime provider
+    /// responds (~1–2s), while warming `prepare_role()` (`CALL_SETUP`) in the
+    /// background so `"正在连接"` never stalls for 15–23 seconds waiting on a
+    /// cold planning turn. Desktop execution enforces `ensure_role_ready()`.
+    pub async fn negotiate_fast(
         &self,
         client: &Client,
         body: Value,
         mode: &mut watch::Receiver<Mode>,
-        emit: &Emit,
+        _emit: &Emit,
         on_answer: impl FnOnce(&Value) + Send,
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         ensure!(
             !self.computer || body.get("dccTarget").is_none(),
             "{}",
@@ -635,20 +751,120 @@ impl Conversation {
             .as_str()
             .context(tr!("voice.call.session_id_missing"))?
             .to_owned();
+        let proactively_stripped = self.choice.agent == "codex"
+            && !self.choice.effort.is_empty()
+            && body.get("effort").is_none();
+
+        if self.computer {
+            let agent = self.clone();
+            let sid = session.clone();
+            let mut bg_mode = mode.clone();
+            let silent: Emit = Arc::new(|_| {});
+            tokio::spawn(async move {
+                let _ = agent.prepare_role(&sid, &mut bg_mode, &silent).await;
+            });
+        }
+
+        let dial = async {
+            match client.negotiate(body.clone()).await {
+                Ok(answer) => Ok((answer, false)),
+                Err(err) => {
+                    let detail = format!("{err:#}");
+                    if let Some((retry_body, rejected)) = strip_unsupported_effort(&body, &detail) {
+                        crate::diag::record(
+                            "live_call.unsupported_effort_fallback",
+                            json!({
+                                "agent": self.choice.agent,
+                                "model": self.choice.model,
+                                "rejected_effort": rejected,
+                            }),
+                        );
+                        Ok((client.negotiate(retry_body).await?, true))
+                    } else {
+                        Err(anyhow::Error::from(err))
+                    }
+                }
+            }
+        };
+        let (answer, retried_without_effort) = {
+            let ending = async {
+                let _ = mode
+                    .wait_for(|v| matches!(v, Mode::Stop | Mode::Hangup))
+                    .await;
+            };
+            tokio::pin!(dial, ending);
+            tokio::select! {
+                biased;
+                _ = &mut ending => bail!("{}", tr!("voice.call.cancelled")),
+                res = &mut dial => res?,
+            }
+        };
+        crate::timing::mark("voice_service_answer");
+        if mode.has_changed().is_ok() && !matches!(*mode.borrow(), Mode::Stop | Mode::Hangup) {
+            on_answer(&answer);
+        }
+        Ok((answer, proactively_stripped || retried_without_effort))
+    }
+
+    /// Start a silent network connection after identity verification. Neither
+    /// microphone frames nor playback are admitted until the planner is ready.
+    /// Returns `(answer, effort_stripped)` so `effective_choice` can reconcile
+    /// `effort` only when an unsupported value was proactively or reactively omitted.
+    #[allow(dead_code)]
+    pub async fn negotiate(
+        &self,
+        client: &Client,
+        body: Value,
+        mode: &mut watch::Receiver<Mode>,
+        emit: &Emit,
+        on_answer: impl FnOnce(&Value) + Send,
+    ) -> Result<(Value, bool)> {
+        ensure!(
+            !self.computer || body.get("dccTarget").is_none(),
+            "{}",
+            tr!("voice.call.single_executor")
+        );
+        let session = body["sessionId"]
+            .as_str()
+            .context(tr!("voice.call.session_id_missing"))?
+            .to_owned();
+        let proactively_stripped = self.choice.agent == "codex"
+            && !self.choice.effort.is_empty()
+            && body.get("effort").is_none();
         let agent = self.clone();
         let sid = session.clone();
         let notify = emit.clone();
-        let (answer, ready) = setup::connect(
+        let ((answer, retried_without_effort), ready) = setup::connect(
             mode.clone(),
             async {
-                let answer = client.negotiate(body).await?;
+                let (answer, retried) = match client.negotiate(body.clone()).await {
+                    Ok(answer) => (answer, false),
+                    Err(err) => {
+                        let detail = format!("{err:#}");
+                        if let Some((retry_body, rejected)) =
+                            strip_unsupported_effort(&body, &detail)
+                        {
+                            crate::diag::record(
+                                "live_call.unsupported_effort_fallback",
+                                json!({
+                                    "agent": self.choice.agent,
+                                    "model": self.choice.model,
+                                    "rejected_effort": rejected,
+                                }),
+                            );
+                            (client.negotiate(retry_body).await?, true)
+                        } else {
+                            return Err(err.into());
+                        }
+                    }
+                };
                 crate::timing::mark("voice_service_answer");
                 if mode.has_changed().is_ok()
                     && !matches!(*mode.borrow(), Mode::Stop | Mode::Hangup)
                 {
                     on_answer(&answer);
                 }
-                Ok(answer)
+                Ok((answer, retried))
             },
             move |mut stop| async move { agent.prepare_role(&sid, &mut stop, &notify).await },
         )
@@ -665,7 +881,14 @@ impl Conversation {
             }
             return Err(e);
         }
-        Ok(answer)
+        Ok((answer, proactively_stripped || retried_without_effort))
+    }
+    pub fn effective_choice(&self, answer: &Value, effort_stripped: bool) -> crate::host::Choice {
+        let mut choice = self.choice.clone();
+        if effort_stripped && choice.agent == "codex" {
+            choice.effort = answer["effort"].as_str().unwrap_or_default().to_owned();
+        }
+        choice
     }
     pub fn offer(
         &self,
@@ -676,23 +899,42 @@ impl Conversation {
     ) -> Value {
         let managed = self.computer || crate::helium::selected(&self.choice);
         // The voice provider never inherits the execution model identifier.
+        let has_video = sdp.contains("m=video");
         let mut body = json!({"sessionId":session,"agentId":self.choice.agent,"provider":"codex","sdp":sdp,
             "permissionMode":if managed||fixture{"read-only"}else{"approval"},"source":"dcc-buddy"});
-        if self.computer {
-            body["context"] = json!(
-                "DCC Buddy Computer Use. Primary spoken languages: Simplified Chinese (zh-CN) and English (en-US). Always transcribe and respond in Simplified Chinese or English matching the user's speech; never switch to unrelated scripts (such as Devanagari, Nepali, or Hindi) on room noise, chimes, or unclear audio—if unclear, briefly ask in Simplified Chinese to repeat. The local client alone controls the authorized window. When the user speaks, acknowledge briefly and warmly. Never claim a desktop change, result or completion without independent client readback. Never speak JSON, paths or tool parameters."
-            );
-        } else {
-            body["context"] = json!(
-                "DCC Buddy Voice. Primary spoken languages: Simplified Chinese (zh-CN) and English (en-US). Always transcribe and reply in Simplified Chinese or English matching the user's speech; if background noise or unclear audio is heard, briefly ask in Simplified Chinese to repeat instead of switching to another language."
-            );
+        if has_video {
+            body["liveVideo"] = json!({
+                "version": 1,
+                "mode": "webrtc_video",
+                "codec": "H264",
+                "shareId": format!("dcc-skydive-screen-{}", uuid::Uuid::new_v4().simple()),
+                "generation": 1,
+            });
         }
+        let mut ctx_str = if self.computer {
+            "DCC Buddy Computer Use (Skydive voice-input-only mode). Primary spoken languages: Simplified Chinese (zh-CN) and English (en-US). Always transcribe accurately in Simplified Chinese or English matching the user's speech; NEVER output Hindi/Devanagari, Arabic, Russian, Japanese, or random prose on silence or mic noise. Domain glossary (prefer exact spelling): DCC-MCP, DCC Skydive, DCC Buddy, GuideKit, CueMesh, Blender, Maya, Houdini, 3ds Max, Unreal Engine, Photoshop, Nuke, Godot, Chrome, Edge, GitHub, WeChat, Feishu, DingTalk. The local visual DCC-CUA client executes all desktop commands directly — DO NOT lecture, DO NOT ask verbal confirmation questions for clicking/closing/writing/permissions, and DO NOT speak lengthy replies. For desktop commands reply with at most 2 words (e.g. 'OK' or 'Got it'). Never claim a desktop change or completion without client readback. Never speak JSON, paths or tool parameters.".to_owned()
+        } else {
+            "DCC Buddy Voice. Primary spoken languages: Simplified Chinese (zh-CN) and English (en-US). Domain glossary: DCC-MCP, Blender, Maya, Houdini, 3ds Max, Unreal Engine, Photoshop, Chrome, GitHub, WeChat. Always transcribe and reply in Simplified Chinese or English matching the user's speech; ignore silence or room noise instead of switching to unrelated scripts.".to_owned()
+        };
+        if let Some(custom) = crate::duplex::custom_instructions() {
+            let trimmed: String = custom.chars().take(1024).collect();
+            if !trimmed.is_empty() {
+                ctx_str.push_str("\nUser's custom instructions: ");
+                ctx_str.push_str(&trimmed);
+            }
+        }
+        body["context"] = json!(ctx_str);
         if let Some(tag) = target {
             body["dccTarget"] = tag.clone()
         }
+        let effort = if self.choice.agent == "codex" {
+            crate::host::sanitize_codex_effort(&self.choice.model, &self.choice.effort)
+        } else {
+            self.choice.effort.clone()
+        };
         for (key, value) in [
-            ("model", &self.choice.model),
-            ("effort", &self.choice.effort),
+            ("model", self.choice.model.as_str()),
+            ("effort", effort.as_str()),
         ] {
             if !value.is_empty() {
                 body[key] = json!(value)
@@ -735,7 +977,8 @@ impl Conversation {
             let (sdp,(client,session,target))=tokio::try_join!(peer.offer(),self.attach(pid,emit))?;
             let body=self.offer(&session,sdp,&target,false);
             if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
-            let answer=self.negotiate(&client,body,&mut mode,emit, |_| {}).await?;
+            let (answer,effort_stripped)=self.negotiate_fast(&client,body,&mut mode,emit, |_| {}).await?;
+            let effective_choice=self.effective_choice(&answer,effort_stripped);
             let call=checked_id(answer["callId"].as_str().context(tr!("voice.call.call_id_missing"))?)?;
             let media=async{
                 let sdp=self.verify_answer(&answer,&session,&target,call)?;
@@ -781,7 +1024,7 @@ impl Conversation {
                 let mut meter=tokio::time::interval(Duration::from_millis(25));
                 meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let (mut captions,notify)=crate::voice::LiveCaption::start(self.computer,emit);
-                let events=follow(client.clone(),call.to_owned(),session.clone(),self.choice.clone(),self.computer,notify);
+                let events=follow(client.clone(),call.to_owned(),session.clone(),effective_choice.clone(),self.computer,notify);
                 tokio::pin!(events);
                 loop{
                     tokio::select!{
@@ -1280,6 +1523,67 @@ mod tests {
         assert!(plain_ctx.contains("Simplified Chinese (zh-CN)"));
     }
     #[test]
+    fn unsupported_effort_fallback_strips_only_effort_and_preserves_strict_model_check() {
+        let offer = json!({
+            "sessionId": "sess-1",
+            "agentId": "codex",
+            "model": "gpt-5",
+            "effort": "none",
+            "permissionMode": "read-only"
+        });
+        let err = "CueMesh request POST /api/v1/live/sessions failed: HTTP 422 Unprocessable Entity (unsupported_effort)";
+        let (retry, rejected) =
+            strip_unsupported_effort(&offer, err).expect("should strip unsupported effort");
+        assert_eq!(rejected, "none");
+        assert!(retry.get("effort").is_none());
+        assert_eq!(retry["model"], "gpt-5");
+        assert_eq!(retry["permissionMode"], "read-only");
+        // Other 422 errors or offers without effort do not trigger retry.
+        assert!(strip_unsupported_effort(&retry, err).is_none());
+        assert!(strip_unsupported_effort(&offer, "HTTP 422 (unsupported_model)").is_none());
+
+        let mut c = Conversation {
+            computer: true,
+            ..Default::default()
+        };
+        c.choose(crate::host::Choice {
+            agent: "codex".into(),
+            model: "gpt-5".into(),
+            effort: "none".into(),
+            tier: String::new(),
+        });
+        let answer = json!({"model": "gpt-5", "effort": "low"});
+        // Without explicit stripping, effective_choice keeps strict user effort.
+        let strict = c.effective_choice(&answer, false);
+        assert_eq!(strict.effort, "none");
+        assert!(
+            check_live_options(
+                &json!({"options": {"permission_mode": "read-only", "model": "gpt-5", "effort": "low"}}),
+                &strict
+            )
+            .is_err()
+        );
+        // After stripping unsupported effort, effective_choice aligns effort to the
+        // server-advertised default while keeping strict model + read-only checks.
+        let aligned = c.effective_choice(&answer, true);
+        assert_eq!(aligned.model, "gpt-5");
+        assert_eq!(aligned.effort, "low");
+        assert!(
+            check_live_options(
+                &json!({"options": {"permission_mode": "read-only", "model": "gpt-5", "effort": "low"}}),
+                &aligned
+            )
+            .is_ok()
+        );
+        assert!(
+            check_live_options(
+                &json!({"options": {"permission_mode": "read-only", "model": "other-model", "effort": "low"}}),
+                &aligned
+            )
+            .is_err()
+        );
+    }
+    #[test]
     fn codex_voice_and_helium_model_have_distinct_owners() {
         let mut c = Conversation::default();
         c.choose(crate::helium::choice());
@@ -1315,11 +1619,12 @@ mod tests {
     fn live_execution_cannot_accept_a_different_model_or_permission() {
         let choice = crate::host::Choice {
             agent: "codex".into(),
-            model: "gpt-6.1-terra".into(),
+            model: "gpt-5".into(),
             effort: "low".into(),
             tier: String::new(),
         };
-        let actual = json!({"options": {"model":"gpt-6.1-terra","effort":"low","permission_mode":"read-only"}});
+        let actual =
+            json!({"options": {"model":"gpt-5","effort":"low","permission_mode":"read-only"}});
         assert!(check_live_options(&actual, &choice).is_ok());
         for (key, wrong) in [
             ("model", "another"),

@@ -33,9 +33,15 @@ pub struct Dial {
     pub id: u64,
     pub agent: Conversation,
     pub pid: Option<u32>,
+    pub video_target: Option<crate::cua::Binding>,
     pub device: String,
     pub sample: Option<PathBuf>,
     pub events: mpsc::Receiver<Event>,
+}
+struct StreamSession<'a> {
+    call: &'a str,
+    session: &'a str,
+    choice: crate::host::Choice,
 }
 fn send_frame(emit: &Emit, id: u64, pcm: &[f32]) {
     let mut bytes = [0u8; FRAME * 2];
@@ -57,12 +63,14 @@ fn diagnostic(event: &str) -> Result<()> {
         "semantic_vad" => timing::mark("rtc_semantic_vad"),
         "server_vad" => timing::mark("rtc_server_vad"),
         "rtp" => timing::mark("rtc_inbound_packets"),
+        "video_rtp" => timing::mark("rtc_video_outbound_packets"),
         "energy" => timing::mark("rtc_inbound_energy"),
         "cancel_idle" => timing::mark("rtc_cancel_idle"),
         "cancel_race" => timing::mark("rtc_cancel_race"),
         "cancel_sent" => timing::mark("rtc_cancel_sent"),
         "cancel_unsent" => timing::mark("rtc_cancel_unsent"),
         "renderer_blocked" => timing::mark("rtc_playback_blocked"),
+        "backlog_recovered" => timing::mark("rtc_backlog_recovered"),
         "invalid_answer" => bail!("{}", tr!("voice.desktop.invalid_answer")),
         "unsupported" => bail!("{}", tr!("voice.desktop.unsupported")),
         "disconnected" => bail!("{}", tr!("voice.desktop.disconnected")),
@@ -81,8 +89,11 @@ impl Dial {
         muted_output: Arc<AtomicBool>,
     ) -> Result<()> {
         let id = self.id;
+        let video_on = self.video_target.is_some() && crate::realtime_cua::webrtc_video_enabled();
         timing::mark("desktop_peer_start");
-        emit(json!({"op":"rtc_open","id":id,"silent":muted_output.load(Ordering::Acquire)}));
+        emit(
+            json!({"op":"rtc_open","id":id,"silent":muted_output.load(Ordering::Acquire),"video":video_on}),
+        );
         let result = self.negotiate(&mut mode, emit).await;
         emit(json!({"op":"rtc_close","id":id}));
         result
@@ -100,6 +111,7 @@ impl Dial {
                 .context(tr!("voice.desktop.init_timeout"))?
                 .context(tr!("voice.desktop.window_closed"))?;
             diagnostic(&offer.state)?;
+            let allow_video = crate::realtime_cua::webrtc_video_enabled();
             let sdp = offer
                 .sdp
                 .filter(|s| {
@@ -107,7 +119,7 @@ impl Dial {
                         && s.starts_with("v=0")
                         && s.contains("m=audio")
                         && s.contains("m=application")
-                        && !s.contains("m=video")
+                        && (allow_video || !s.contains("m=video"))
                 })
                 .context(tr!("voice.desktop.channel_missing"))?;
             timing::mark("desktop_offer");
@@ -125,9 +137,9 @@ impl Dial {
         // Establish ICE in parallel with the remaining planner handshake.
         // The WebView starts with a silent source and a closed output gate.
         let id = self.id;
-        let answer = self
+        let (answer, effort_stripped) = self
             .agent
-            .negotiate(&client, body, mode, emit, |reply| {
+            .negotiate_fast(&client, body, mode, emit, |reply| {
                 if let Some(call) = reply["callId"].as_str().filter(|v| checked_id(v).is_ok())
                     && let Ok(sdp) = self.agent.verify_answer(reply, &session, &target, call)
                 {
@@ -136,6 +148,7 @@ impl Dial {
                 }
             })
             .await?;
+        let effective_choice = self.agent.effective_choice(&answer, effort_stripped);
         let call = checked_id(
             answer["callId"]
                 .as_str()
@@ -182,8 +195,18 @@ impl Dial {
             }
             emit(json!({"op":"rtc_admit","id":self.id}));
             timing::mark("desktop_connected");
-            self.stream(&client, call, &session, muted, mode, emit)
-                .await
+            self.stream(
+                &client,
+                StreamSession {
+                    call,
+                    session: &session,
+                    choice: effective_choice,
+                },
+                muted,
+                mode,
+                emit,
+            )
+            .await
         }
         .await;
         // Teardown the local media sinks before waiting on a network receipt.
@@ -197,8 +220,7 @@ impl Dial {
     async fn stream(
         &mut self,
         client: &Client,
-        call: &str,
-        session: &str,
+        live: StreamSession<'_>,
         mut muted: bool,
         mode: &mut watch::Receiver<Mode>,
         emit: &Emit,
@@ -250,9 +272,9 @@ impl Dial {
         let (mut captions, notify) = crate::voice::LiveCaption::start(self.agent.computer, emit);
         let events = live_call::follow(
             client.clone(),
-            call.into(),
-            session.into(),
-            self.agent.choice.clone(),
+            live.call.into(),
+            live.session.into(),
+            live.choice,
             self.agent.computer,
             Arc::new(move |event| {
                 if event["event"] == "live.transcript.done" {
@@ -282,8 +304,54 @@ impl Dial {
         let mut health_peak = 0.0f32;
         let mut health_clipped = 0u64;
         let mut health_silent = 0u64;
+        let mut silent_windows = 0u32;
+        let mut silent_hint_sent = false;
         emit(json!({"op":"mute","muted":muted}));
         emit(json!({"op":"rtc_mute","id":self.id,"muted":muted}));
+
+        let video_stop = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let _video_pump = if crate::realtime_cua::webrtc_video_enabled()
+            && let Some((vpid, vhwnd)) = self.video_target
+        {
+            let stop_flag = video_stop.clone();
+            let emit_v = emit.clone();
+            let call_id = self.id;
+            Some(std::thread::spawn(move || {
+                let cfg = dcc_cua_sdk::native::NativeSessionConfig {
+                    enable_human_takeover_hook: false,
+                    enable_persistent_wgc: true,
+                    ..Default::default()
+                };
+                let Ok(mut sess) = dcc_cua_sdk::native::NativeSession::open(vpid, vhwnd, cfg)
+                else {
+                    return;
+                };
+                let mut sent_first = false;
+                while !stop_flag.load(Ordering::Acquire) {
+                    if let Ok(frame) = sess.grab_frame(200)
+                        && (!frame.reused_cached || !sent_first)
+                        && let Ok(jpeg) = frame.encode_jpeg(0.70)
+                    {
+                        sent_first = true;
+                        emit_v(json!({
+                            "op": "rtc_video_frame",
+                            "id": call_id,
+                            "data": STANDARD.encode(&jpeg),
+                        }));
+                    }
+                    for _ in 0..10 {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         loop {
             tokio::select! {
                 biased;
@@ -303,7 +371,7 @@ impl Dial {
                             emit(json!({"op":"rtc_quiet","id":self.id,"interrupt":action==Mode::Interrupt}));
                             emit(json!({"op":"quiet","message":if action==Mode::Quiet{tr!("voice.desktop.quiet_only")}else{tr!("voice.desktop.quiet_and_cancel")}}));
                             if action==Mode::Interrupt{
-                                let (c,id,notify)=(client.clone(),call.to_owned(),emit.clone());
+                                let (c,id,notify)=(client.clone(),live.call.to_owned(),emit.clone());
                                 tokio::spawn(async move{live_call::interrupt(&c,&id,&notify).await;});
                             }
                         }
@@ -365,6 +433,10 @@ impl Dial {
                             health_silent += 1;
                         }
                         if health_at.elapsed() >= Duration::from_secs(5) && health_frames > 0 {
+                            let device_name = mic
+                                .as_ref()
+                                .map(|m| m.info.name.as_str())
+                                .unwrap_or("fixture");
                             crate::diag::record("audio.health", json!({
                                 "frames": health_frames,
                                 "rms_avg": (health_rms_sum / health_frames as f64 * 10000.0).round() / 10000.0,
@@ -372,8 +444,35 @@ impl Dial {
                                 "clipped_frames": health_clipped,
                                 "silent_frames": health_silent,
                                 "downmix": mic.as_ref().map(|m| m.downmix_mode().as_str()).unwrap_or("fixture"),
-                                "device": mic.as_ref().map(|m| m.info.name.as_str()).unwrap_or("fixture"),
+                                "device": device_name,
                             }));
+                            if sample.is_none() {
+                                if health_peak < 0.0005 && health_silent == health_frames {
+                                    silent_windows = silent_windows.saturating_add(1);
+                                    if !silent_hint_sent
+                                        && (health_peak == 0.0 || silent_windows >= 2)
+                                    {
+                                        silent_hint_sent = true;
+                                        crate::diag::record(
+                                            "audio.silent_mic_hint",
+                                            json!({
+                                                "device": device_name,
+                                                "windows": silent_windows,
+                                            }),
+                                        );
+                                        emit(json!({
+                                            "op": "status",
+                                            "message": tr!(
+                                                "voice.desktop.mic_silent_hint",
+                                                device = device_name
+                                            )
+                                        }));
+                                    }
+                                } else if health_peak >= 0.002 {
+                                    silent_windows = 0;
+                                    silent_hint_sent = false;
+                                }
+                            }
                             health_at = Instant::now();
                             health_frames = 0;
                             health_rms_sum = 0.0;
@@ -392,6 +491,7 @@ impl Dial {
                 }
             }
         }
+        video_stop.store(true, Ordering::Release);
         Ok(())
     }
 }

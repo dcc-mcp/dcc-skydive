@@ -112,3 +112,23 @@ test('applyFadeIn smoothly ramps the leading edge from 0 to prevent clicks', () 
   assert.ok(buf[48] > 0.2 && buf[48] < 0.3)
   assert.equal(buf[96], 0.5)
 })
+
+test('EchoGate-ducked speaker bleed allows PcmPlayoutPlanner to trim +1.5% RDP drift without backlog drops', () => {
+  const planner = new PcmPlayoutPlanner()
+  const gate = new EchoGate()
+  // Simulate 25 seconds of continuous remote AI chitchat with speaker echo
+  // leaking into the mic (0.02 RMS) while RDP capture runs 1.5% faster.
+  let nowSec = 0
+  let nowMs = 0
+  for (let i = 0; i < 1250; i++) {
+    nowSec += 0.0197
+    nowMs += 19.7
+    gate.noteOutput(0.05, nowMs, true)
+    const micRms = 0.02
+    const gain = gate.gain(micRms, nowMs)
+    const step = planner.schedule(nowSec, micRms * gain)
+    assert.equal(step.backlog, false, `unexpected backlog during TTS playback at frame ${i}`)
+  }
+  assert.ok(planner.driftTrims > 0, 'expected ducked frames to bleed off RDP drift')
+  assert.equal(planner.backlogDrops, 0)
+})

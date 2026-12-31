@@ -116,72 +116,24 @@ pub struct ScriptProfile {
     pub total_letters: usize,
 }
 
-fn unexpected_script_name(c: char) -> Option<&'static str> {
-    match c as u32 {
-        0x0900..=0x097F => Some("devanagari"),
-        0x0980..=0x09FF => Some("bengali"),
-        0x0A00..=0x0A7F => Some("gurmukhi"),
-        0x0A80..=0x0AFF => Some("gujarati"),
-        0x0B00..=0x0B7F => Some("oriya"),
-        0x0B80..=0x0BFF => Some("tamil"),
-        0x0C00..=0x0C7F => Some("telugu"),
-        0x0C80..=0x0CFF => Some("kannada"),
-        0x0D00..=0x0D7F => Some("malayalam"),
-        0x0E00..=0x0E7F => Some("thai"),
-        0x0600..=0x06FF | 0x0750..=0x077F => Some("arabic"),
-        0x0400..=0x04FF => Some("cyrillic"),
-        0x0590..=0x05FF => Some("hebrew"),
-        0x0370..=0x03FF => Some("greek"),
-        0xAC00..=0xD7AF | 0x1100..=0x11FF => Some("hangul"),
-        0x3040..=0x30FF => Some("kana"),
-        _ => None,
-    }
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
-    )
-}
-
-/// Classify the script profile of a live transcript. Used to detect Whisper /
-/// Realtime language-drift hallucinations (e.g. Nepali/Hindi Devanagari on
-/// noisy Mandarin audio) before they trap the planner in an ask loop.
+/// Classify the script profile of a live transcript via the shared
+/// `personal-agent-core::voice` kernel. Used to detect Whisper / Realtime
+/// language-drift hallucinations (e.g. Nepali/Hindi Devanagari on noisy Mandarin
+/// audio) before they trap the planner in an ask loop.
 pub fn classify_script(text: &str) -> ScriptProfile {
-    let mut cjk = 0usize;
-    let mut latin = 0usize;
-    let mut unexpected = 0usize;
-    let mut first_unexpected = None;
-    for c in text.chars() {
-        if is_cjk(c) {
-            cjk += 1;
-        } else if c.is_ascii_alphabetic() {
-            latin += 1;
-        } else if let Some(script) = unexpected_script_name(c) {
-            unexpected += 1;
-            first_unexpected.get_or_insert(script);
-        }
-    }
-    let total_letters = cjk + latin + unexpected;
-    let dominant = if total_letters == 0 {
-        "empty"
-    } else if unexpected > 0 && unexpected >= cjk && unexpected >= latin {
-        first_unexpected.unwrap_or("unexpected")
-    } else if cjk > 0 && latin > 0 {
+    let s = personal_agent_core::voice::classify_script(text);
+    let dominant = if s.dominant == "mixed" {
         "mixed_zh_en"
-    } else if cjk > 0 {
-        "zh"
     } else {
-        "en"
+        s.dominant
     };
     ScriptProfile {
         dominant,
-        cjk,
-        latin,
-        unexpected,
-        unexpected_script: first_unexpected,
-        total_letters,
+        cjk: s.cjk,
+        latin: s.latin,
+        unexpected: s.unexpected,
+        unexpected_script: s.unexpected_script,
+        total_letters: s.total_letters,
     }
 }
 

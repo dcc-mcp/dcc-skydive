@@ -8,17 +8,21 @@ mod computer;
 mod consent;
 mod cua;
 mod cursor_registry;
+mod dcc_ecosystem;
 mod decision;
 mod desktop_peer;
 mod diag;
 mod duplex;
+mod guide_overlay;
 mod helium;
 mod host;
 mod hotkeys;
 mod intent;
 mod interruption;
 mod live_call;
+mod loopback_audio;
 mod mandarin;
+mod memory;
 mod panel_position;
 #[cfg(windows)]
 #[path = "win_target.rs"]
@@ -27,6 +31,7 @@ mod platform;
 #[path = "unix_target.rs"]
 mod platform;
 mod preferences;
+mod realtime_cua;
 mod recognizer;
 mod rollback;
 mod session;
@@ -35,6 +40,7 @@ mod timing;
 use dcc_skydive::keyboard as shortcut;
 mod voice;
 mod webrtc_peer;
+mod webrtc_video;
 
 use crate::{
     cua::{Scope, Target},
@@ -185,6 +191,16 @@ enum Command {
         id: String,
         approve: bool,
     },
+    SafetyReview {
+        id: String,
+        approve: bool,
+    },
+    TakeoverResume {
+        id: String,
+        resume: bool,
+        #[serde(default)]
+        instruction: Option<String>,
+    },
     Dismiss {
         id: u64,
     },
@@ -272,6 +288,7 @@ enum EventMsg {
     Reopen(Arc<host::Desktop>),
     Decision(u64, Result<decision::Decision>),
     Foreground(Option<(u32, u64)>),
+    DoubleEscStop(u64),
 }
 
 struct App {
@@ -299,6 +316,7 @@ struct App {
     preview: Option<computer::Preview>,
     visual_goal: Option<String>,
     live_goal: String,
+    initial_prompt: Option<String>,
     consent: consent::Gate,
     start_listening: bool,
     hidden_for_input: bool,
@@ -340,6 +358,30 @@ struct App {
     schedules: Vec<dcc_skydive::cuemesh::ScheduleItem>,
     pending_fired_schedules: std::collections::HashMap<String, dcc_skydive::cuemesh::ScheduleItem>,
     schedule_listener_started: bool,
+    desktop_guide: Option<guide_overlay::DesktopGuideWriter>,
+    desktop_guide_clear_at: Option<Instant>,
+    screen_note_until: Option<Instant>,
+    last_screen_note: Option<String>,
+    live_reply_buf: String,
+    parallel_dispatched_utterance: Option<String>,
+}
+
+/// Filter out raw JSON / route envelopes so GuideKit's on-screen `Mark::Reply`
+/// card only ever writes clean human-readable replies.
+fn guide_readable_text(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with("```")
+        || trimmed.contains("\"permission_mode\"")
+        || trimmed.contains("\"ready\":true")
+    {
+        return None;
+    }
+    Some(trimmed)
 }
 
 impl App {
@@ -387,8 +429,282 @@ impl App {
             .hud
             .evaluate_script(&format!("window.receive({value})"));
     }
-    fn warn(&self, message: &str) {
+    fn warn(&mut self, message: &str) {
         self.show(json!({"op":"warning","message":message}));
+    }
+    fn ensure_desktop_guide(&mut self) -> Option<&guide_overlay::DesktopGuideWriter> {
+        if self.desktop_guide.is_none() {
+            self.desktop_guide = guide_overlay::DesktopGuideWriter::start();
+        }
+        self.desktop_guide.as_ref()
+    }
+    fn screen_note_active(&self) -> bool {
+        self.screen_note_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+    fn guide_handwrite_screen_note(&mut self, text: &str, ttl_secs: u64) {
+        duplex::remember_screen_note(text);
+        self.last_screen_note = Some(text.to_owned());
+        if let Some(writer) = self.ensure_desktop_guide() {
+            writer.handwrite_on_screen(text);
+            let until = Instant::now() + Duration::from_secs(ttl_secs);
+            self.screen_note_until = Some(until);
+            self.desktop_guide_clear_at = Some(until);
+        }
+    }
+    fn run_close_app(&mut self, app_query: String) {
+        let target_key = decision::process(&app_query);
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|t| decision::process(&t.app_name) == target_key)
+            && (self.busy || self.computer_updates.is_some())
+        {
+            self.withdraw(true, false);
+        }
+        self.guide_write_reply(
+            &tr!("ui.guide.reply_ack"),
+            &tr!("ui.guide.closing_app", app = app_query),
+            None,
+            Some(6),
+        );
+        let emit = self.callback(Lane::Schedule);
+        let query_owned = app_query;
+        tokio::spawn(async move {
+            match cua::close_app_windows(&query_owned).await {
+                Ok(outcome) if outcome.closed == 0 && outcome.remaining == 0 => {
+                    emit(json!({
+                        "op": "assistant",
+                        "message": tr!("ui.guide.close_app_not_running", app = query_owned),
+                    }));
+                }
+                Ok(outcome) if outcome.remaining == 0 => {
+                    emit(json!({
+                        "op": "assistant",
+                        "message": tr!("ui.guide.closed_app", app = outcome.app_name),
+                    }));
+                }
+                Ok(outcome) => {
+                    emit(json!({
+                        "op": "assistant",
+                        "message": tr!("ui.guide.close_app_prompt", app = outcome.app_name),
+                    }));
+                }
+                Err(err) => {
+                    emit(json!({
+                        "op": "warning",
+                        "message": tr!("ui.guide.close_app_failed", app = query_owned, error = format!("{err:#}")),
+                    }));
+                }
+            }
+        });
+    }
+    fn guide_write_reply(
+        &mut self,
+        title: &str,
+        body: &str,
+        status: Option<&str>,
+        ttl_secs: Option<u64>,
+    ) {
+        if self.screen_note_active() {
+            return;
+        }
+        let Some(clean) = guide_readable_text(body) else {
+            if let Some(st) = status.and_then(guide_readable_text) {
+                self.guide_update_status(title, st);
+            }
+            return;
+        };
+        let clean = clean.to_owned();
+        if let Some(writer) = self.ensure_desktop_guide() {
+            writer.write_reply(title, &clean, status);
+            self.desktop_guide_clear_at = ttl_secs.map(|s| Instant::now() + Duration::from_secs(s));
+        }
+    }
+    fn guide_stream_reply(&mut self, title: &str, body: &str, status: Option<&str>) {
+        if self.screen_note_active() {
+            return;
+        }
+        let Some(clean) = guide_readable_text(body) else {
+            return;
+        };
+        let clean = clean.to_owned();
+        if let Some(writer) = self.ensure_desktop_guide() {
+            writer.stream_reply(title, &clean, status);
+            self.desktop_guide_clear_at = None;
+        }
+    }
+    fn guide_update_status(&mut self, title: &str, status: &str) {
+        if self.screen_note_active() {
+            return;
+        }
+        let Some(clean) = guide_readable_text(status) else {
+            return;
+        };
+        let clean = clean.to_owned();
+        if let Some(writer) = self.ensure_desktop_guide() {
+            writer.update_status(title, &clean);
+            self.desktop_guide_clear_at = None;
+        }
+    }
+    fn guide_finish_stream(
+        &mut self,
+        title: &str,
+        final_text: Option<&str>,
+        ttl_secs: Option<u64>,
+    ) {
+        if self.screen_note_active() {
+            return;
+        }
+        let clean = final_text.and_then(guide_readable_text).map(str::to_owned);
+        if let Some(writer) = self.desktop_guide.as_ref() {
+            writer.finish_stream(title, clean.as_deref());
+            self.desktop_guide_clear_at = ttl_secs.map(|s| Instant::now() + Duration::from_secs(s));
+        } else if let Some(text) = clean {
+            self.guide_write_reply(title, &text, None, ttl_secs);
+        }
+    }
+    fn guide_clear(&mut self, reason: guidekit::presentation::CancelReason) {
+        self.desktop_guide_clear_at = None;
+        self.screen_note_until = None;
+        self.live_reply_buf.clear();
+        if let Some(writer) = self.desktop_guide.as_ref() {
+            writer.clear(reason);
+        }
+    }
+    /// Skydive-style `< 10 ms` local fast-path for instant desktop actions that
+    /// should never wait 5–25s on CueMesh/LLM turns or freeze a running task:
+    /// 1. Explicit on-screen handwriting / clear ink (`"手写 DCC MCP"`, `"手写的那种"`,
+    ///    `"把 DCC MCP 写在屏幕上"`, `"擦掉"`) -> 60fps GuideKit GPU ink overlay
+    /// 2. Explicit close/quit ANY desktop app (`"关闭 Discord"`, `"关闭飞书"`,
+    ///    `"关闭 Slack"`, `"退出 Maya"`) -> universal native `WM_CLOSE`
+    /// 3. Mid-turn parallel launch of another app (`"打开 Maya"` while Blender is busy)
+    ///    or instant mid-turn enqueue for a multi-step task on another app.
+    fn try_handle_instant_action(&mut self, text: &str, utterance_id: Option<&str>) -> bool {
+        // 1a. Clear on-screen GuideKit ink/note ("擦掉", "清屏").
+        if (self.screen_note_active() || self.desktop_guide_clear_at.is_some())
+            && duplex::is_clear_screen_ink(text)
+        {
+            if let Some(id) = utterance_id {
+                self.parallel_dispatched_utterance = Some(id.to_owned());
+            }
+            self.guide_clear(guidekit::presentation::CancelReason::Stop);
+            self.show(json!({
+                "op": "assistant",
+                "message": tr!("ui.guide.screen_cleared"),
+            }));
+            return true;
+        }
+        // 1b. Follow-up handwriting style request ("呃,手写的那种", "改成手写").
+        if duplex::is_handwrite_followup(text)
+            && let Some(prev) = self.last_screen_note.clone()
+        {
+            if let Some(id) = utterance_id {
+                self.parallel_dispatched_utterance = Some(id.to_owned());
+            }
+            diag::record(
+                "live.screen_handwrite_followup",
+                json!({
+                    "utterance_id": utterance_id,
+                    "text": diag::preview(&prev, 80),
+                }),
+            );
+            self.guide_handwrite_screen_note(&prev, 18);
+            self.show(json!({
+                "op": "assistant",
+                "message": tr!("ui.guide.screen_handwritten", text = prev),
+            }));
+            return true;
+        }
+        // 1c. On-screen handwriting via GuideKit 60fps GPU ink overlay (works during active tasks!).
+        if let Some(req) = duplex::parse_screen_write_request(text) {
+            if let Some(id) = utterance_id {
+                self.parallel_dispatched_utterance = Some(id.to_owned());
+            }
+            diag::record(
+                "live.screen_write",
+                json!({
+                    "utterance_id": utterance_id,
+                    "handwrite": req.handwrite,
+                    "text": diag::preview(&req.text, 80),
+                }),
+            );
+            self.last_screen_note = Some(req.text.clone());
+            self.guide_handwrite_screen_note(&req.text, 18);
+            self.show(json!({
+                "op": "assistant",
+                "message": tr!("ui.guide.screen_handwritten", text = req.text),
+            }));
+            return true;
+        }
+        if !self.files.is_empty() || self.consent.locked() {
+            return false;
+        }
+        // 2. Universal native fast close (`WM_CLOSE` / `osascript`, including minimized apps!)
+        // without redundant AI V-ask confirmation.
+        if let Some(app_query) = duplex::parse_close_app(text) {
+            if let Some(id) = utterance_id {
+                self.parallel_dispatched_utterance = Some(id.to_owned());
+            }
+            self.run_close_app(app_query);
+            return true;
+        }
+        // 3. Mid-turn parallel background launch or instant enqueue for a DIFFERENT app
+        // without calling `extra.hold()` or stalling the running task.
+        if self.busy
+            && self.prefs.direct
+            && (self.prefs.computer || self.computer_active())
+            && !self.pending
+            && let Some(fast) = duplex::fast_local_execute(text, &[])
+            && !fast.app.is_empty()
+        {
+            let active_proc = self
+                .target
+                .as_ref()
+                .map(|t| decision::process(&t.app_name))
+                .unwrap_or_default();
+            let req_proc = decision::process(&fast.app);
+            if !req_proc.is_empty() && req_proc != active_proc {
+                if let Some(id) = utterance_id {
+                    self.parallel_dispatched_utterance = Some(id.to_owned());
+                }
+                if fast.launch && duplex::is_pure_launch_goal(&fast.goal, &fast.app) {
+                    let app_label = fast.app.clone();
+                    self.guide_write_reply(
+                        &tr!("ui.guide.reply_ack"),
+                        &tr!("ui.guide.launching_bg", app = app_label),
+                        None,
+                        Some(6),
+                    );
+                    let emit = self.callback(Lane::Schedule);
+                    let host = self.agent.host.clone();
+                    tokio::spawn(async move {
+                        match cua::launch_app_detached(&app_label).await {
+                            Ok((resolved, _pid)) => {
+                                host.register_launched_app_in_background(
+                                    resolved.clone(),
+                                    Some(app_label.clone()),
+                                );
+                                emit(json!({
+                                    "op": "assistant",
+                                    "message": tr!("ui.guide.launched_bg", app = resolved),
+                                }));
+                            }
+                            Err(err) => {
+                                emit(json!({
+                                    "op": "warning",
+                                    "message": tr!("ui.guide.launch_bg_failed", app = app_label, error = format!("{err:#}")),
+                                }));
+                            }
+                        }
+                    });
+                    return true;
+                }
+                self.enqueue_routed_task(fast.goal, Some(fast.app), fast.launch, fast.observe_only);
+                return true;
+            }
+        }
+        false
     }
     fn handle_schedule_intent(&mut self, cls: duplex::TurnDecision, raw: &str) {
         if self.consent.locked() {
@@ -568,7 +884,12 @@ impl App {
             return;
         }
         self.saved_panel_pos = panel_position::dock_top_center(&self.panel);
-        platform::set_capture_excluded(&self.panel, true);
+        let allow_hud_capture = std::env::var("DCC_BUDDY_HUD_ALLOW_CAPTURE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        if !allow_hud_capture {
+            platform::set_capture_excluded(&self.panel, true);
+        }
         self.exec_docked = true;
         if !self.yielded && !self.hidden_for_input {
             platform::rejoin_topmost(&self.panel);
@@ -594,7 +915,11 @@ impl App {
         self.schedule_listener_started = true;
         let host = self.agent.host.clone();
         let emit = self.callback(Lane::Schedule);
+        let stagger = self.prefs.computer || self.prefs.controls_call() || self.prefs.share_text;
         tokio::spawn(async move {
+            if stagger {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
             let mut backoff_secs = 2u64;
             loop {
                 let connected = match host.connect().await {
@@ -643,16 +968,17 @@ impl App {
     }
     fn stop_voice(&mut self, mode: Mode) {
         let held = self.voice_kind == "rtc"
-            && self
-                .computer_updates
-                .as_ref()
-                .is_some_and(|u| u.held() || u.pending_focus());
+            && self.computer_updates.as_ref().is_some_and(|u| {
+                u.held() || u.pending_focus() || u.pending_safety() || u.pending_takeover()
+            });
         self.preview = None;
         if self.desktop_events.take().is_some() {
             self.show(json!({"op":"rtc_close","id":self.voice_epoch}))
         }
         self.live_utterance = None;
+        self.parallel_dispatched_utterance = None;
         self.live_goal.clear();
+        self.guide_clear(guidekit::presentation::CancelReason::Stop);
         self.cut_early = false;
         self.voice_epoch += 1;
         if let Some(v) = self.voice.take() {
@@ -836,7 +1162,7 @@ impl App {
             !audio_io::disabled()
                 || (!matches!(
                     &input,
-                    Source::Local(_) | Source::Push(_) | Source::Live(..)
+                    Source::Local(_) | Source::Push(_) | Source::Live(..) | Source::LiveVideo(_)
                 ) && !matches!(&input,Source::Desktop(d) if d.sample.is_none())),
             "{}",
             tr!("app.err.mic_disabled")
@@ -845,7 +1171,7 @@ impl App {
             self.files.is_empty()
                 || !matches!(
                     &input,
-                    Source::Local(_) | Source::Push(_) | Source::Live(..)
+                    Source::Local(_) | Source::Push(_) | Source::Live(..) | Source::LiveVideo(_)
                 ),
             "{}",
             tr!("app.err.verification_mode_no_mic")
@@ -859,7 +1185,7 @@ impl App {
         }
         let remote = matches!(
             &input,
-            Source::Live(..) | Source::Text(..) | Source::Desktop(_)
+            Source::Live(..) | Source::LiveVideo(_) | Source::Text(..) | Source::Desktop(_)
         );
         if remote {
             self.consent.require_network()?;
@@ -873,7 +1199,7 @@ impl App {
         self.voice_epoch += 1;
         self.workers += 1;
         let kind = match input {
-            Source::Live(..) | Source::Desktop(_) => "rtc",
+            Source::Live(..) | Source::LiveVideo(_) | Source::Desktop(_) => "rtc",
             Source::Local(_) => "mic",
             Source::Push(_) => "ptt",
             Source::File(_) => "file",
@@ -956,14 +1282,37 @@ impl App {
         let mut agent = self.agent.clone();
         agent.computer = self.prefs.controls_call();
         self.live_utterance = None;
+        if self.prefs.controls_call()
+            && sample.is_none()
+            && realtime_cua::webrtc_video_enabled()
+            && let Some(provider) = realtime_cua::RealtimeProvider::resolve_direct_video()
+            && let Some(bound_target) = self.target.clone()
+        {
+            return self.start(Source::LiveVideo(Box::new(voice::LiveVideoCall {
+                provider,
+                host: agent.host.clone(),
+                target: bound_target,
+                device,
+                initial_prompt: None,
+            })));
+        }
         if self.prefs.media == preferences::Media::Rust && sample.is_none() {
             return self.start(Source::Live(agent, target, device));
         }
         let (tx, events) = tokio::sync::mpsc::channel(32);
+        let video_target = self
+            .prefs
+            .controls_call()
+            .then(|| {
+                self.only
+                    .or_else(|| self.target.as_ref().map(|t| (t.pid, t.window_id)))
+            })
+            .flatten();
         let dial = desktop_peer::Dial {
             id: self.voice_epoch + 1,
             agent,
             pid: if sample.is_some() { None } else { target },
+            video_target,
             sample,
             device,
             events,
@@ -1060,6 +1409,9 @@ impl App {
                     self.show(json!({"op":"task_queue","count":0}));
                 }
                 timing::mark("replacement_received");
+                if !file && self.try_handle_instant_action(next, None) {
+                    return Ok(());
+                }
                 if self.prefs.direct
                     && (self.prefs.computer || self.prefs.share_text)
                     && !file
@@ -1096,8 +1448,12 @@ impl App {
             self.reset();
             return Ok(());
         }
+        let allow_in_call_typing =
+            allow_in_call_typing(file, self.remote, self.voice_kind, self.computer_active());
         ensure!(
-            !self.remote || matches!(cmd, Some(Intent::Confirm | Intent::Cancel | Intent::Clear)),
+            !self.remote
+                || allow_in_call_typing
+                || matches!(cmd, Some(Intent::Confirm | Intent::Cancel | Intent::Clear)),
             "{}",
             tr!("app.err.finish_call_or_task")
         );
@@ -1110,6 +1466,30 @@ impl App {
             return Ok(());
         }
         if self.busy {
+            if !file && self.try_handle_instant_action(text, None) {
+                self.show(json!({"op":"user","text":text}));
+                return Ok(());
+            }
+            if !file
+                && let Some(extra) = &self.computer_updates
+                && extra.pending_takeover()
+            {
+                if extra.answer_takeover_speech(text) {
+                    self.show(json!({"op":"user","text":text}));
+                }
+                return Ok(());
+            }
+            if !file
+                && let Some(extra) = &self.computer_updates
+                && extra.pending_safety()
+            {
+                if extra.answer_safety_speech(text) {
+                    self.show(json!({"op":"user","text":text}));
+                } else {
+                    self.show(json!({"op":"status","transient":true,"message":tr!("computer.review_needed", purpose = text)}));
+                }
+                return Ok(());
+            }
             if file {
                 if let Some(extra) = &self.computer_updates {
                     ensure!(
@@ -1212,6 +1592,15 @@ impl App {
         }
         self.clear_draft();
         self.show(json!({"op":"user","text":text}));
+        if !file && audio.is_none() && self.try_handle_instant_action(text, None) {
+            return Ok(());
+        }
+        self.guide_write_reply(
+            &tr!("ui.guide.reply_working"),
+            text,
+            Some(&tr!("ui.guide.starting_parallel")),
+            None,
+        );
         let is_audio = audio.is_some();
         if is_audio {
             self.consent.require_network()?;
@@ -1234,15 +1623,17 @@ impl App {
             from_file: file,
             replacement,
         };
-        self.plan(
-            audio
-                .map(|wave| decision::Goal::Audio {
-                    wave,
-                    transcript: text.to_owned(),
-                })
-                .unwrap_or_else(|| decision::Goal::Text(text.to_owned())),
-            routing,
-        );
+        let goal = audio
+            .map(|wave| decision::Goal::Audio {
+                wave,
+                transcript: text.to_owned(),
+            })
+            .unwrap_or_else(|| decision::Goal::Text(text.to_owned()));
+        if allow_in_call_typing {
+            self.plan_with_permission(goal, routing, true);
+        } else {
+            self.plan(goal, routing);
+        }
         Ok(())
     }
     fn plan(&mut self, goal: decision::Goal, routing: decision::Routing) {
@@ -1337,6 +1728,7 @@ impl App {
         self.plan_epoch += 1;
         let epoch = self.plan_epoch;
         let (tx, rx) = tokio::sync::watch::channel(Mode::Listen);
+        let esc_mode_tx = tx.clone();
         self.planning = Some(tx);
         self.busy = true;
         let goal_text = match &goal {
@@ -1351,14 +1743,16 @@ impl App {
         self.show(json!({"op":"working","goal":goal_text}));
         let proxy = self.proxy.clone();
         let speak = self.callback(Lane::Plan(epoch));
-        let agent = self.agent.clone();
+        let mut agent = self.agent.clone();
         let visual = (self.prefs.computer
             || computer_once
             || (matches!(&goal, decision::Goal::VisualCall { .. }) && self.computer_active()))
             && !self.consent.locked();
+        agent.computer |= visual;
         self.visual_goal = visual.then_some(goal_text);
         let authorized = self.run_direct;
-        self.computer_updates = visual.then(computer::Updates::default);
+        self.computer_updates =
+            visual.then(|| computer::Updates::with_tts_speaking(Arc::clone(&self.tts_speaking)));
         self.work_area = None;
         self.yielded = false;
         let updates = self.computer_updates.clone();
@@ -1370,8 +1764,15 @@ impl App {
             self.scope = None;
             self.clear();
         }
+        let esc_watcher_enabled = visual && !routing.from_file;
         self.workers += 1;
         tokio::spawn(async move {
+            let _double_esc = esc_watcher_enabled.then(|| {
+                let esc_proxy = proxy.clone();
+                computer::takeover::DoubleEscWatcher::start(esc_mode_tx, move || {
+                    let _ = esc_proxy.send_event(EventMsg::DoubleEscStop(epoch));
+                })
+            });
             let result = if let Some(updates) = updates {
                 if !authorized {
                     Err(anyhow::anyhow!("{}", tr!("app.err.unpermitted_input")))
@@ -1447,6 +1848,13 @@ impl App {
                         "actions": outcome.actions,
                     }),
                 );
+                memory::record_turn(
+                    &self.live_goal,
+                    &outcome.target.app_name,
+                    &self.live_goal,
+                    &outcome.message,
+                    outcome.observed,
+                );
                 self.prior = Some((outcome.target.pid, outcome.target.window_id));
                 if outcome.actions > 0 {
                     self.journal.record(
@@ -1484,6 +1892,12 @@ impl App {
                 if !self.hidden_for_input {
                     platform::ensure_topmost(&self.panel);
                 }
+                let guide_title = if outcome.observed {
+                    tr!("ui.guide.reply_done")
+                } else {
+                    tr!("ui.guide.reply_error")
+                };
+                self.guide_write_reply(&guide_title, &outcome.message, None, Some(6));
                 self.show(json!({"op":"result","message":outcome.message,"visual":true,"actions":outcome.actions,"warning":!outcome.observed,"can_undo":can_undo}));
                 if let Some(binding) = self.only
                     && self.voice_kind == "rtc"
@@ -1578,7 +1992,37 @@ impl App {
                         if !self.hidden_for_input {
                             platform::ensure_topmost(&self.panel);
                         }
+                        self.guide_write_reply(
+                            &tr!("ui.guide.reply_speaking"),
+                            &message,
+                            None,
+                            Some(8),
+                        );
                         self.show(json!({"op":"result","message":message,"unbound":true}))
+                    }
+                    Ok(decision::Decision::ScreenWrite(text)) => {
+                        self.clear();
+                        if !self.hidden_for_input {
+                            platform::ensure_topmost(&self.panel);
+                        }
+                        self.guide_handwrite_screen_note(&text, 20);
+                        let msg = tr!("ui.guide.screen_handwritten", text = text);
+                        self.show(json!({"op":"result","message":msg,"unbound":true}))
+                    }
+                    Ok(decision::Decision::ClearScreen) => {
+                        self.clear();
+                        self.guide_clear(guidekit::presentation::CancelReason::Stop);
+                        let msg = tr!("ui.guide.screen_cleared");
+                        self.show(json!({"op":"result","message":msg,"unbound":true}))
+                    }
+                    Ok(decision::Decision::CloseApp(app_query)) => {
+                        self.clear();
+                        if !self.hidden_for_input {
+                            platform::ensure_topmost(&self.panel);
+                        }
+                        if self.files.is_empty() && !self.consent.locked() {
+                            self.run_close_app(app_query);
+                        }
                     }
                     Err(e) => {
                         timing::mark("plan_failed");
@@ -1586,6 +2030,12 @@ impl App {
                         diag::record(
                             "plan.failed",
                             json!({"error": diag::preview(&err_text, 160)}),
+                        );
+                        self.guide_write_reply(
+                            &tr!("ui.guide.reply_error"),
+                            &err_text,
+                            None,
+                            Some(5),
                         );
                         if self.hud_active
                             && let Some(rect) = self.hud_rect
@@ -1664,6 +2114,26 @@ impl App {
                 if self
                     .computer_updates
                     .as_ref()
+                    .is_some_and(computer::Updates::pending_takeover) =>
+            {
+                if let Some(current) = &self.computer_updates {
+                    current.answer_takeover_ui(None, action == Approve, None);
+                }
+            }
+            Approve | Cancel
+                if self
+                    .computer_updates
+                    .as_ref()
+                    .is_some_and(computer::Updates::pending_safety) =>
+            {
+                if let Some(current) = &self.computer_updates {
+                    current.answer_safety_ui(None, action == Approve);
+                }
+            }
+            Approve | Cancel
+                if self
+                    .computer_updates
+                    .as_ref()
                     .is_some_and(computer::Updates::pending_focus) =>
             {
                 if let Some(current) = &self.computer_updates {
@@ -1722,6 +2192,8 @@ impl App {
                     tr!("app.err.stop_before_new_chat")
                 );
                 self.reset();
+                self.guide_clear(guidekit::presentation::CancelReason::Stop);
+                self.parallel_dispatched_utterance = None;
                 self.journal.clear();
                 self.agent.new_chat();
                 if !self.limit_from_host {
@@ -1772,24 +2244,58 @@ impl App {
                 self.show(
                     json!({"op":"ready","build":build_info(),"inputs":inputs,"files":names,"hotkeys":self.shortcuts.info(),
                     "available":recognizer::model_dir().join("tokens.txt").is_file(),
-                    "choice":self.agent.choice,"prefs":self.prefs,"localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only,
+                    "choice":self.agent.choice,"prefs":self.prefs,"outputMuted":self.output_muted.load(std::sync::atomic::Ordering::Acquire),
+                    "localOnly":self.consent.locked(),"online":!self.consent.locked(),"only":self.only,
                     "heliumInstalled":helium::installed(),"canArm":!self.files.is_empty()&&self.fixture_scoped(),
                     "exchange":computer::exchange::description(),"canUndo":self.journal.can_undo_for(self.only)}),
                 );
-                if !self.consent.locked() && self.files.is_empty() {
-                    cua::warm_apps_in_background();
-                    if self.prefs.computer || self.prefs.share_text {
+                if !self.consent.locked() {
+                    if (self.prefs.computer || self.prefs.controls_call() || self.prefs.share_text)
+                        && self.initial_prompt.is_none()
+                    {
+                        self.agent.computer = self.prefs.computer || self.prefs.controls_call();
                         self.agent.warm_in_background();
                     }
-                    let host = self.agent.host.clone();
-                    let choice = self.agent.choice.clone();
-                    let emit = self.callback(Lane::View);
-                    tokio::spawn(async move {
-                        if let Ok(data) = host.catalog(&choice).await {
-                            emit(data);
-                        }
-                    });
-                    self.start_schedule_listener();
+                    if self.files.is_empty() {
+                        cua::warm_apps_in_background();
+                        dcc_ecosystem::warm_in_background();
+                        let host = self.agent.host.clone();
+                        let choice = self.agent.choice.clone();
+                        let emit = self.callback(Lane::View);
+                        let defer_catalog = self.prefs.computer
+                            || self.prefs.controls_call()
+                            || self.prefs.share_text;
+                        tokio::spawn(async move {
+                            // Let standalone native-voice CueMesh prewarm finish without
+                            // competing against a second embedded catalog server at t = 0.
+                            if defer_catalog {
+                                tokio::time::sleep(Duration::from_secs(4)).await;
+                            }
+                            if let Ok(data) = host.catalog(&choice).await {
+                                emit(data);
+                            }
+                        });
+                        self.start_schedule_listener();
+                    }
+                }
+                if let Some(prompt) = self.initial_prompt.take()
+                    && self.only.is_some()
+                    && self.prefs.direct
+                    && self.prefs.computer
+                    && !self.consent.locked()
+                {
+                    let trimmed = prompt.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        self.show(json!({"op":"user","text":trimmed}));
+                        let routing = decision::Routing {
+                            known: None,
+                            only: self.only,
+                            allow_model: true,
+                            from_file: false,
+                            replacement: false,
+                        };
+                        self.plan_with_permission(decision::Goal::Text(trimmed), routing, true);
+                    }
                 }
                 if std::mem::take(&mut self.start_listening) {
                     if inputs.is_empty() {
@@ -1836,7 +2342,7 @@ impl App {
                 self.armed_fixture = !self.armed_fixture;
                 self.show(json!({"op":"armed","value":self.armed_fixture}));
             }
-            Command::Configure { prefs } => {
+            Command::Configure { mut prefs } => {
                 ensure!(
                     !self.busy && self.voice.is_none() && !self.pending,
                     "{}",
@@ -1853,6 +2359,9 @@ impl App {
                         "{}",
                         tr!("app.err.local_only_no_remote")
                     );
+                } else if prefs.choice.agent == "codex" {
+                    prefs.choice.effort =
+                        host::sanitize_codex_effort(&prefs.choice.model, &prefs.choice.effort);
                 }
                 let language_changed = prefs.language != self.prefs.language;
                 let next_locale = i18n::detect(Some(&prefs.language));
@@ -1869,8 +2378,9 @@ impl App {
                 self.prefs = prefs;
                 if !self.consent.locked()
                     && self.files.is_empty()
-                    && (self.prefs.computer || self.prefs.share_text)
+                    && (self.prefs.computer || self.prefs.controls_call() || self.prefs.share_text)
                 {
+                    self.agent.computer = self.prefs.computer || self.prefs.controls_call();
                     self.agent.warm_in_background();
                 }
                 if language_changed || locale_changed {
@@ -1978,6 +2488,9 @@ impl App {
                 } else if next_prefs.choice.agent == agent {
                     let mut c = next_prefs.choice.clone();
                     c.model = model;
+                    if c.agent == "codex" {
+                        c.effort = host::sanitize_codex_effort(&c.model, &c.effort);
+                    }
                     c
                 } else {
                     // Clear runtime-specific effort/tier when switching across
@@ -2012,6 +2525,20 @@ impl App {
                     current.answer_focus(Some(&id), approve);
                 }
             }
+            Command::SafetyReview { id, approve } => {
+                if let Some(current) = &self.computer_updates {
+                    current.answer_safety_ui(Some(&id), approve);
+                }
+            }
+            Command::TakeoverResume {
+                id,
+                resume,
+                instruction,
+            } => {
+                if let Some(current) = &self.computer_updates {
+                    current.answer_takeover_ui(Some(&id), resume, instruction);
+                }
+            }
             Command::Review { id, approve } => {
                 if self.pending && id == self.review_id {
                     self.submit(
@@ -2038,6 +2565,15 @@ impl App {
             }
             Command::Stop => self.reset(),
             Command::Close => {
+                diag::record(
+                    "app.closing",
+                    json!({
+                        "busy": self.busy,
+                        "executing": self.executing,
+                        "voice_kind": self.voice_kind,
+                        "workers": self.workers,
+                    }),
+                );
                 self.closing = Some(Instant::now() + Duration::from_secs(12));
                 self.stop_voice(Mode::Stop);
                 self.reset();
@@ -2268,6 +2804,18 @@ impl App {
                 if let Ok(rect) = serde_json::from_value::<[i32; 4]>(value["rect"].clone()) {
                     self.hud_rect = Some(rect);
                 }
+                if value["guidekit"] == true {
+                    // GuideKit owns the 60fps D3D11/D2D/DComp GPU canvas directly
+                    // with WDA_EXCLUDEFROMCAPTURE; keep the legacy WebView2 guide hidden.
+                    if self.hud_active {
+                        platform::overlay(&self.guide, None);
+                        self.hud_active = false;
+                    }
+                    if !self.yielded && !self.hidden_for_input {
+                        platform::ensure_topmost(&self.panel);
+                    }
+                    return Ok(());
+                }
                 self.hud_active = true;
                 self.hide = None;
                 let _ = self.overlay.evaluate_script(&format!("jarvis({value})"));
@@ -2373,10 +2921,76 @@ impl App {
             "focus_review" => {
                 self.exit_exec_island();
             }
-            "computer_status" | "listening" => {
+            "human_takeover_paused" => {
+                self.enter_exec_island();
+                if !self.yielded && !self.hidden_for_input {
+                    platform::rejoin_topmost(&self.panel);
+                }
+                let pause_msg = value["message"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&tr!("computer.human_takeover_paused_hint"))
+                    .to_owned();
+                self.guide_write_reply(&tr!("ui.guide.reply_paused"), &pause_msg, None, None);
+            }
+            "computer_status" => {
                 if !self.yielded && !self.hidden_for_input {
                     platform::ensure_topmost(&self.panel);
                 }
+                if let Some(msg) = value["message"].as_str() {
+                    self.guide_update_status(&tr!("ui.guide.reply_working"), msg);
+                }
+            }
+            "listening" => {
+                if !self.yielded && !self.hidden_for_input {
+                    platform::ensure_topmost(&self.panel);
+                }
+            }
+            "assistant" => {
+                if let Some(msg) = value["message"].as_str() {
+                    self.guide_write_reply(&tr!("ui.guide.reply_speaking"), msg, None, Some(6));
+                }
+            }
+            "screen_answer" => {
+                if let Some(text) = value["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let title = value["title"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| tr!("ui.guide.screen_note_title"));
+                    duplex::remember_screen_note(text);
+                    self.last_screen_note = Some(text.to_owned());
+                    if let Some(writer) = self.ensure_desktop_guide() {
+                        writer.write_reply(&title, text, None);
+                        let until = Instant::now() + Duration::from_secs(24);
+                        self.screen_note_until = Some(until);
+                        self.desktop_guide_clear_at = Some(until);
+                    }
+                    self.show(json!({"op":"assistant","message":text}));
+                }
+                return Ok(());
+            }
+            "screen_handwrite" => {
+                if let Some(text) = value["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    self.guide_handwrite_screen_note(text, 20);
+                    self.show(json!({
+                        "op": "assistant",
+                        "message": tr!("ui.guide.screen_handwritten", text = text),
+                    }));
+                }
+                return Ok(());
+            }
+            "screen_clear" => {
+                self.screen_note_until = None;
+                self.desktop_guide_clear_at = None;
+                if let Some(writer) = &self.desktop_guide {
+                    writer.clear(guidekit::presentation::CancelReason::Stop);
+                }
+                self.show(json!({
+                    "op": "assistant",
+                    "message": tr!("ui.guide.screen_cleared"),
+                }));
+                return Ok(());
             }
             "live"
                 if self.remote
@@ -2384,15 +2998,15 @@ impl App {
             {
                 match value["event"].as_str() {
                     Some("live.transcript.done") => {
-                        let text = value["data"]["text"].as_str().unwrap_or_default();
-                        let script = diag::classify_script(text);
+                        let raw_text = value["data"]["text"].as_str().unwrap_or_default();
+                        let script = diag::classify_script(raw_text);
                         diag::record(
                             "live.transcript",
                             json!({
                                 "utterance_id": value["data"]["utteranceId"],
                                 "script": script,
-                                "chars": text.chars().count(),
-                                "preview": diag::preview(text, 80),
+                                "chars": raw_text.chars().count(),
+                                "preview": diag::preview(raw_text, 80),
                             }),
                         );
                         if script.is_likely_drift() {
@@ -2401,13 +3015,64 @@ impl App {
                                 json!({
                                     "dominant": script.dominant,
                                     "unexpected": script.unexpected,
-                                    "preview": diag::preview(text, 80),
+                                    "preview": diag::preview(raw_text, 80),
                                 }),
                             );
+                            // Drop pure foreign-script noise hallucinations (e.g. Hindi Devanagari
+                            // on quiet remote mic static) before they can trigger bogus actions.
+                            if script.cjk == 0 && script.latin == 0 {
+                                diag::record(
+                                    "transcript.script_dropped",
+                                    json!({"dominant": script.dominant}),
+                                );
+                                return Ok(());
+                            }
                             self.warn(&tr!("app.warn.transcript_drift"));
+                        }
+                        let normalized_owned = duplex::normalize_asr_transcript(raw_text);
+                        let text = normalized_owned.as_str();
+                        if text != raw_text.trim() {
+                            diag::record(
+                                "transcript.asr_normalized",
+                                json!({
+                                    "raw": diag::preview(raw_text, 64),
+                                    "normalized": diag::preview(text, 64),
+                                }),
+                            );
                         }
                         use interruption::Request;
                         let cut = std::mem::take(&mut self.cut_early);
+                        if !cut
+                            && (self.busy || self.computer_updates.is_some())
+                            && duplex::is_isolated_fragment(text)
+                        {
+                            diag::record(
+                                "live.fragment_ignored",
+                                json!({"preview": diag::preview(text, 32)}),
+                            );
+                            return Ok(());
+                        }
+                        if !cut
+                            && self.files.is_empty()
+                            && (self.busy || self.computer_updates.is_some())
+                            && duplex::is_correction_utterance(text)
+                            && let Some(extra) = &self.computer_updates
+                        {
+                            // Mid-turn correction ("是DCC-MCP啊" / "不是，是..."): amend the
+                            // active task immediately and drop stale queued copies instead of
+                            // piling up duplicate tasks behind the wrong search.
+                            if !self.task_queue.is_empty() {
+                                self.task_queue.clear();
+                                self.show(json!({"op":"task_queue","count":0}));
+                            }
+                            diag::record(
+                                "live.mid_turn_correction_applied",
+                                json!({"correction": diag::preview(text, 80)}),
+                            );
+                            let _ = extra.accept(text);
+                            self.guide_write_reply(&tr!("ui.guide.reply_ack"), text, None, Some(3));
+                            return Ok(());
+                        }
                         match interruption::parse(text) {
                             Some(action @ (Request::Stop | Request::Pause)) => {
                                 if !self.task_queue.is_empty() {
@@ -2428,6 +3093,14 @@ impl App {
                                 }
                                 self.duplex.cancel_all();
                                 timing::mark("replacement_received");
+                                let replace_utt = value["data"]["utteranceId"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty());
+                                if self.files.is_empty()
+                                    && self.try_handle_instant_action(next, replace_utt)
+                                {
+                                    return Ok(());
+                                }
                                 if self.prefs.direct
                                     && (self.prefs.computer || self.prefs.share_text)
                                     && self.files.is_empty()
@@ -2464,7 +3137,10 @@ impl App {
                         if self.live_utterance.as_deref() == Some(id) {
                             return Ok(());
                         }
-                        if self.computer_active() && self.live_utterance.is_some() {
+                        if self.computer_active()
+                            && self.live_utterance.is_some()
+                            && self.parallel_dispatched_utterance.is_none()
+                        {
                             ensure!(
                                 self.live_goal.len() + text.len() <= 4096,
                                 "{}",
@@ -2476,10 +3152,88 @@ impl App {
                             self.live_goal = text.to_owned();
                         }
                         self.live_utterance = Some(id.into());
+                        self.live_reply_buf.clear();
+                        self.parallel_dispatched_utterance = None;
+                        if self.files.is_empty() && self.try_handle_instant_action(text, Some(id)) {
+                            return Ok(());
+                        }
                         if let Some(extra) = &self.computer_updates {
                             extra.hold();
                         } else if let Some(preview) = self.preview.take() {
                             self.preview = Some(preview.prepare_field(&self.live_goal));
+                        }
+                        // Parallel Action-First Execution (Skydive-style): immediately kick
+                        // off desktop commands at t = 0 ms straight into visual CUA instead
+                        // of waiting 3–5s for a blind text router (which has no screenshot
+                        // and often refuses with `{"ask":...}`).
+                        if self.computer_active()
+                            && self.files.is_empty()
+                            && !self.pending
+                            && !self.busy
+                            && self.computer_updates.is_none()
+                            && self.prefs.direct
+                            && !self.consent.locked()
+                        {
+                            if let Some(fast) = duplex::fast_local_execute(text, &[]) {
+                                self.parallel_dispatched_utterance = Some(id.to_owned());
+                                diag::record(
+                                    "live.parallel_dispatch",
+                                    json!({
+                                        "utterance_id": id,
+                                        "mode": "fast_app",
+                                        "app": fast.app,
+                                        "launch": fast.launch,
+                                        "goal": diag::preview(&fast.goal, 96),
+                                    }),
+                                );
+                                self.guide_write_reply(
+                                    &tr!("ui.guide.reply_ack"),
+                                    text,
+                                    Some(&tr!("ui.guide.starting_parallel")),
+                                    None,
+                                );
+                                self.plan_with_permission(
+                                    decision::Goal::Routed {
+                                        app: fast.app,
+                                        launch: fast.launch,
+                                        text: fast.goal,
+                                        observe_only: fast.observe_only,
+                                    },
+                                    decision::Routing {
+                                        only: self.only,
+                                        known: self.binding(),
+                                        from_file: false,
+                                        ..Default::default()
+                                    },
+                                    self.prefs.controls_call(),
+                                );
+                            } else if duplex::is_direct_visual_action(text) {
+                                self.parallel_dispatched_utterance = Some(id.to_owned());
+                                diag::record(
+                                    "live.parallel_dispatch",
+                                    json!({
+                                        "utterance_id": id,
+                                        "mode": "direct_visual",
+                                        "goal": diag::preview(text, 96),
+                                    }),
+                                );
+                                self.guide_write_reply(
+                                    &tr!("ui.guide.reply_ack"),
+                                    text,
+                                    Some(&tr!("ui.guide.starting_parallel")),
+                                    None,
+                                );
+                                self.plan(
+                                    decision::Goal::Text(text.to_owned()),
+                                    decision::Routing {
+                                        only: self.only,
+                                        known: self.binding(),
+                                        allow_model: true,
+                                        from_file: false,
+                                        replacement: false,
+                                    },
+                                );
+                            }
                         }
                     }
                     Some("live.approval.requested") if self.computer_active() => {
@@ -2491,7 +3245,9 @@ impl App {
                     Some("live.interrupted" | "live.transcript.rejected") => {
                         self.preview = None;
                         self.live_utterance = None;
+                        self.parallel_dispatched_utterance = None;
                         self.live_goal.clear();
+                        self.guide_clear(guidekit::presentation::CancelReason::Stop);
                         if self
                             .computer_updates
                             .as_ref()
@@ -2500,8 +3256,50 @@ impl App {
                             self.withdraw(true, true);
                         }
                     }
-                    Some("live.reply.delta") => return Ok(()),
+                    Some("live.reply.delta") => {
+                        if let Some(delta) = value["data"]["delta"].as_str()
+                            && !delta.is_empty()
+                            && self.live_reply_buf.len() < 2048
+                        {
+                            self.live_reply_buf.push_str(delta);
+                            let buf = self.live_reply_buf.clone();
+                            let title = if self.busy || self.computer_updates.is_some() {
+                                tr!("ui.guide.reply_ack")
+                            } else {
+                                tr!("ui.guide.reply_speaking")
+                            };
+                            self.guide_stream_reply(&title, &buf, None);
+                        }
+                        return Ok(());
+                    }
                     Some("live.reply.done") if value["proposal"].is_string() => {
+                        let utt_str = value["utterance"].as_str().unwrap_or_default();
+                        if !utt_str.is_empty()
+                            && self.parallel_dispatched_utterance.as_deref() == Some(utt_str)
+                        {
+                            self.parallel_dispatched_utterance = None;
+                            let _ = live_call::take_matching(
+                                &mut self.live_utterance,
+                                &value["utterance"],
+                            );
+                            self.live_goal.clear();
+                            self.live_reply_buf.clear();
+                            self.show(json!({"op":"live_plan"}));
+                            return Ok(());
+                        }
+                        let reply_text = value["data"]["text"].as_str();
+                        let still_running = self.busy || self.computer_updates.is_some();
+                        let done_title = if still_running {
+                            tr!("ui.guide.reply_ack")
+                        } else {
+                            tr!("ui.guide.reply_speaking")
+                        };
+                        self.guide_finish_stream(
+                            &done_title,
+                            reply_text,
+                            (!still_running).then_some(6),
+                        );
+                        self.live_reply_buf.clear();
                         if !live_call::take_matching(&mut self.live_utterance, &value["utterance"])
                         {
                             timing::mark("stale_live_reply_dropped");
@@ -2524,6 +3322,12 @@ impl App {
                                 self.live_goal.clear();
                                 match computer::interjection(proposal, active_app) {
                                     computer::Interjection::Reply(text) => {
+                                        self.guide_write_reply(
+                                            &tr!("ui.guide.reply_speaking"),
+                                            &text,
+                                            None,
+                                            Some(8),
+                                        );
                                         self.show(json!({"op":"assistant","message":text}));
                                     }
                                     computer::Interjection::Tasks(list) => {
@@ -2612,9 +3416,56 @@ impl App {
                         );
                         return Ok(());
                     }
+                    Some("live.reply.done") => {
+                        let cancelled = value["data"]["cancelled"] == true;
+                        if cancelled {
+                            self.guide_clear(guidekit::presentation::CancelReason::Stop);
+                        } else {
+                            let reply_text = value["data"]["text"].as_str();
+                            let still_running = self.busy || self.computer_updates.is_some();
+                            self.guide_finish_stream(
+                                &tr!("ui.guide.reply_speaking"),
+                                reply_text,
+                                (!still_running).then_some(6),
+                            );
+                            self.live_reply_buf.clear();
+                        }
+                    }
                     _ => (),
                 }
             }
+            "live" if self.remote => match value["event"].as_str() {
+                Some("live.transcript.done") => {
+                    self.live_reply_buf.clear();
+                }
+                Some("live.interrupted" | "live.transcript.rejected") => {
+                    self.guide_clear(guidekit::presentation::CancelReason::Stop);
+                }
+                Some("live.reply.delta") => {
+                    if let Some(delta) = value["data"]["delta"].as_str()
+                        && !delta.is_empty()
+                        && self.live_reply_buf.len() < 2048
+                    {
+                        self.live_reply_buf.push_str(delta);
+                        let buf = self.live_reply_buf.clone();
+                        self.guide_stream_reply(&tr!("ui.guide.reply_speaking"), &buf, None);
+                    }
+                }
+                Some("live.reply.done") => {
+                    if value["data"]["cancelled"] == true {
+                        self.guide_clear(guidekit::presentation::CancelReason::Stop);
+                    } else {
+                        let reply_text = value["data"]["text"].as_str();
+                        self.guide_finish_stream(
+                            &tr!("ui.guide.reply_speaking"),
+                            reply_text,
+                            Some(6),
+                        );
+                        self.live_reply_buf.clear();
+                    }
+                }
+                _ => (),
+            },
             "bound" => {
                 self.bound = true;
                 self.busy = false;
@@ -2757,13 +3608,63 @@ impl App {
                             cls.reply
                         };
                         if !msg.is_empty() {
+                            self.guide_write_reply(
+                                &tr!("ui.guide.reply_speaking"),
+                                &msg,
+                                None,
+                                Some(8),
+                            );
                             self.show(json!({"op":"assistant","message":msg}));
+                        }
+                    }
+                    duplex::DuplexKind::ScreenWrite => {
+                        let text = if !cls.goal.is_empty() {
+                            cls.goal
+                        } else if !cls.reply.is_empty() {
+                            cls.reply
+                        } else {
+                            self.last_screen_note
+                                .clone()
+                                .or_else(duplex::last_screen_note)
+                                .unwrap_or(raw)
+                        };
+                        if !text.trim().is_empty() {
+                            self.guide_handwrite_screen_note(&text, 20);
+                            self.show(json!({
+                                "op": "assistant",
+                                "message": tr!("ui.guide.screen_handwritten", text = text),
+                            }));
+                        }
+                    }
+                    duplex::DuplexKind::ClearScreen => {
+                        self.guide_clear(guidekit::presentation::CancelReason::Stop);
+                        self.show(json!({
+                            "op": "assistant",
+                            "message": tr!("ui.guide.screen_cleared"),
+                        }));
+                    }
+                    duplex::DuplexKind::CloseApp => {
+                        let app_query = if !cls.app.is_empty() {
+                            cls.app
+                        } else if !cls.goal.is_empty() {
+                            cls.goal
+                        } else {
+                            raw
+                        };
+                        if self.files.is_empty() && !self.consent.locked() {
+                            self.run_close_app(app_query);
                         }
                     }
                     duplex::DuplexKind::Stop => {
                         self.withdraw(false, true);
                     }
                     duplex::DuplexKind::Hangup => {
+                        let raw_utt = value["raw"].as_str().unwrap_or_default();
+                        // Guard against the LLM router confusing an external app close
+                        // request with hanging up the DCC Buddy voice call.
+                        if self.files.is_empty() && self.try_handle_instant_action(raw_utt, None) {
+                            return Ok(());
+                        }
                         self.command(Command::Hangup)?;
                         return Ok(());
                     }
@@ -2804,6 +3705,12 @@ impl App {
                             } else {
                                 cls.goal
                             };
+                            if cls.app.is_empty()
+                                && self.files.is_empty()
+                                && self.try_handle_instant_action(&new_goal, None)
+                            {
+                                return Ok(());
+                            }
                             let app = (!cls.app.is_empty()).then_some(cls.app);
                             self.enqueue_routed_task(new_goal, app, cls.launch, cls.observe_only);
                         }
@@ -3086,6 +3993,27 @@ fn smoke(args: &[String]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let prev_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        diag::record(
+            "app.panic",
+            json!({
+                "location": loc,
+                "message": diag::preview(msg, 240),
+            }),
+        );
+        prev_panic_hook(info);
+    }));
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--exchange") {
         ensure!(
@@ -3112,13 +4040,38 @@ fn main() -> Result<()> {
                 "--target"
                     | "--desktop"
                     | "--voice-files"
+                    | "--prompt"
                     | "--check-bundle"
                     | "--self-test"
                     | "--doctor"
+                    | "--probe-webrtc-video"
             ),
         "{}",
         tr!("app.err.invalid_launch_args")
     );
+    if args.first().is_some_and(|a| a == "--probe-webrtc-video") {
+        let mut explicit_provider: Option<String> = None;
+        let mut idx = 1;
+        while idx < args.len() {
+            if args[idx] == "--provider" {
+                ensure!(idx + 1 < args.len(), "--provider requires a value");
+                explicit_provider = Some(args[idx + 1].clone());
+                idx += 2;
+            } else {
+                bail!("unknown argument for --probe-webrtc-video: {}", args[idx]);
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?;
+        let report = runtime.block_on(realtime_cua::probe_webrtc_video(
+            explicit_provider.as_deref(),
+            only,
+        ))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     if args.first().is_some_and(|a| a == "--doctor") {
         let as_json = args.get(1).is_some_and(|flag| flag == "--json");
         ensure!(
@@ -3146,6 +4099,18 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|a| a == "--self-test") {
         return smoke(&args);
     }
+    let initial_prompt = if args.first().is_some_and(|a| a == "--prompt") {
+        ensure!(
+            only.is_some() && args.len() == 2 && !args[1].trim().is_empty(),
+            "--target PID WINDOW_ID --prompt TEXT"
+        );
+        timing::enable_for_fixture()?;
+        let p = args[1].clone();
+        args.drain(0..2);
+        Some(p)
+    } else {
+        None
+    };
     let files = if args.first().is_some_and(|a| a == "--voice-files") {
         ensure!(
             args.len() > 1,
@@ -3219,8 +4184,8 @@ fn main() -> Result<()> {
         let icon = Icon::from_resource(1, None).ok();
         panel
             .with_no_redirection_bitmap(true)
-            .with_window_icon(icon.clone())
-            .with_taskbar_icon(icon)
+            .with_skip_taskbar(true)
+            .with_window_icon(icon)
     };
     let panel = panel
         .with_decorations(false)
@@ -3231,8 +4196,11 @@ fn main() -> Result<()> {
         .with_inner_size(LogicalSize::new(WIDTH, OPEN))
         .build(&event_loop)?;
     #[cfg(windows)]
-    if is_standalone {
-        platform::mark_standalone(&panel);
+    {
+        platform::hide_from_taskbar(&panel);
+        if is_standalone {
+            platform::mark_standalone(&panel);
+        }
     }
     place_on_screen(&panel, true);
     let guide = WindowBuilder::new();
@@ -3290,6 +4258,7 @@ fn main() -> Result<()> {
     let mut agent = live_call::Conversation::default();
     let start_listening = desktop.as_ref().is_some_and(|d| d.listen);
     let prefs = preferences::Preferences::load(desktop.as_deref(), host::local_only());
+    let initial_output_muted = !prefs.voice_reply;
     agent.choose(prefs.choice.clone());
     agent.host.desktop = desktop;
     let mut app = App {
@@ -3317,9 +4286,10 @@ fn main() -> Result<()> {
         preview: None,
         visual_goal: None,
         live_goal: String::new(),
+        initial_prompt,
         start_listening,
         hidden_for_input: false,
-        output_muted: Default::default(),
+        output_muted: Arc::new(std::sync::atomic::AtomicBool::new(initial_output_muted)),
         tts_speaking: Default::default(),
         consent: consent::Gate::new(host::local_only()),
         target: None,
@@ -3358,6 +4328,12 @@ fn main() -> Result<()> {
         schedules: Vec::new(),
         pending_fired_schedules: std::collections::HashMap::new(),
         schedule_listener_started: false,
+        desktop_guide: None,
+        desktop_guide_clear_at: None,
+        screen_note_until: None,
+        last_screen_note: None,
+        live_reply_buf: String::new(),
+        parallel_dispatched_utterance: None,
     };
     event_loop.run(move |event, _, flow| {
         let result = match event {
@@ -3425,6 +4401,15 @@ fn main() -> Result<()> {
             Event::UserEvent(EventMsg::Shortcut(id, pressed)) if app.closing.is_none() => {
                 app.hotkey(id, pressed)
             }
+            Event::UserEvent(EventMsg::DoubleEscStop(epoch)) if app.closing.is_none() => {
+                if epoch == app.plan_epoch && (app.busy || app.computer_updates.is_some()) {
+                    app.withdraw(true, false);
+                    let note = tr!("computer.double_esc_stopped");
+                    app.guide_write_reply(&tr!("ui.guide.reply_error"), &note, None, Some(4));
+                    app.show(json!({"op":"status","message":note}));
+                }
+                Ok(())
+            }
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::ScaleFactorChanged { .. },
@@ -3477,6 +4462,12 @@ fn main() -> Result<()> {
             app.clear()
         }
         if app
+            .desktop_guide_clear_at
+            .is_some_and(|t| Instant::now() >= t)
+        {
+            app.guide_clear(guidekit::presentation::CancelReason::Stop);
+        }
+        if app
             .consent
             .expires()
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -3489,12 +4480,22 @@ fn main() -> Result<()> {
             } else {
                 ControlFlow::WaitUntil(deadline)
             }
-        } else if let Some(t) = app.hide.into_iter().chain(app.consent.expires()).min() {
+        } else if let Some(t) = app
+            .hide
+            .into_iter()
+            .chain(app.desktop_guide_clear_at)
+            .chain(app.consent.expires())
+            .min()
+        {
             ControlFlow::WaitUntil(t)
         } else {
             ControlFlow::Wait
         };
     });
+}
+
+fn allow_in_call_typing(file: bool, remote: bool, voice_kind: &str, computer_active: bool) -> bool {
+    !file && remote && voice_kind == "rtc" && computer_active
 }
 
 #[cfg(test)]
@@ -3512,6 +4513,21 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| s.contains(version) && s.starts_with('v'))
         );
+    }
+
+    #[test]
+    fn guide_readable_text_filters_raw_json_and_preserves_prose() {
+        assert_eq!(
+            guide_readable_text("好的，正在为你启动 Blender 并创建小球。"), // i18n-allow
+            Some("好的，正在为你启动 Blender 并创建小球。")                 // i18n-allow
+        );
+        assert_eq!(guide_readable_text("   "), None);
+        assert_eq!(guide_readable_text(r#"{"ready":true}"#), None);
+        assert_eq!(
+            guide_readable_text(r#"{"app":"blender","launch":true}"#),
+            None
+        );
+        assert_eq!(guide_readable_text("```json\n{\"ok\":true}\n```"), None);
     }
 
     #[test]
@@ -3661,5 +4677,14 @@ mod tests {
         let msg = parse_schedule_sse_event(&events[0].0, &events[0].1).unwrap();
         assert_eq!(msg["op"], "schedule_created");
         assert_eq!(msg["schedule"]["title"], "喝水提醒");
+    }
+
+    #[test]
+    fn in_call_typing_is_allowed_only_for_live_computer_calls_and_never_fixtures() {
+        assert!(allow_in_call_typing(false, true, "rtc", true));
+        assert!(!allow_in_call_typing(true, true, "rtc", true));
+        assert!(!allow_in_call_typing(false, true, "rtc", false));
+        assert!(!allow_in_call_typing(false, true, "text", true));
+        assert!(!allow_in_call_typing(false, false, "rtc", true));
     }
 }
