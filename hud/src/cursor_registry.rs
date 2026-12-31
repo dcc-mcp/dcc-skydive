@@ -40,6 +40,9 @@ pub const REQUIRED_SCHEMA_VERSION: u32 = 1;
 pub const REQUIRED_LOGICAL_SIZE: u32 = 32;
 pub const REQUIRED_LOGICAL_ANCHOR: [u32; 2] = [4, 4];
 pub const CLICK_POSE_DURATION_MS: u64 = 150;
+/// Safe upper bound for the final inline overlay HTML passed to WebView2
+/// `NavigateToString` (2 MiB hard limit on Windows).
+pub const MAX_OVERLAY_HTML_BYTES: usize = 1_800_000;
 
 pub const ARTWORK_ROOT_ENV: &str = "DCC_ARTWORK_ROOT";
 pub const CONTRACT_PATH_ENV: &str = "DCC_BUDDY_CURSOR_CONTRACT";
@@ -297,12 +300,18 @@ impl CursorRegistry {
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
 
+        let is_pinned_contract = self
+            .contract_sha256
+            .eq_ignore_ascii_case(ARTWORK_CONTRACT_SHA256);
+        let artwork_commit = is_pinned_contract.then_some(ARTWORK_COMMIT);
+        let source_pack_sha256 = is_pinned_contract.then_some(ARTWORK_SOURCE_PACK_SHA256);
+
         Some(json!({
             "schemaVersion": self.contract.schema_version,
             "contractVersion": self.contract.version,
             "contractSha256": self.contract_sha256,
-            "artworkCommit": ARTWORK_COMMIT,
-            "sourcePackSha256": ARTWORK_SOURCE_PACK_SHA256,
+            "artworkCommit": artwork_commit,
+            "sourcePackSha256": source_pack_sha256,
             "logicalSize": self.contract.logical_size,
             "logicalAnchor": self.contract.logical_anchor,
             "clickPoseMs": CLICK_POSE_DURATION_MS,
@@ -331,6 +340,26 @@ pub fn initial_overlay_payload_json() -> String {
         .and_then(|value| serde_json::to_string(&value).ok())
         .map(|json| json.replace('<', "\\u003c"))
         .unwrap_or_else(|| "null".to_owned())
+}
+
+/// Assemble the inline overlay HTML and fail closed to `"null"` when the
+/// rendered document exceeds `MAX_OVERLAY_HTML_BYTES` (protecting Windows
+/// WebView2 `NavigateToString` from failing startup on oversized skins).
+pub fn assemble_overlay_html(
+    template: &str,
+    tokens: &str,
+    i18n: &str,
+    cursor_skin: &str,
+) -> String {
+    let base = template
+        .replace("__TOKENS__", tokens)
+        .replace("__I18N__", i18n);
+    let candidate = base.replace("__CURSOR_SKIN__", cursor_skin);
+    if candidate.len() <= MAX_OVERLAY_HTML_BYTES {
+        candidate
+    } else {
+        base.replace("__CURSOR_SKIN__", "null")
+    }
 }
 
 /// Map a SkyDive overlay phase and optional action name to a contract state.
@@ -634,6 +663,10 @@ mod tests {
         assert_eq!(payload["profile"]["key"], "future-custom");
         assert_eq!(payload["logicalAnchor"], json!([4, 4]));
         assert_eq!(payload["clickPoseMs"], 150);
+        // Sample contract digest differs from ARTWORK_CONTRACT_SHA256, so pinned
+        // upstream provenance fields must remain null.
+        assert!(payload["artworkCommit"].is_null());
+        assert!(payload["sourcePackSha256"].is_null());
         assert!(
             payload["assets"]["takeover"]
                 .as_str()
@@ -642,6 +675,18 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn falls_back_to_null_when_overlay_html_exceeds_webview_limit() {
+        let template = "<style>__TOKENS__</style><script>__I18N__</script><script>window.__BUDDY_CURSOR_SKIN__=__CURSOR_SKIN__;</script>";
+        let small = assemble_overlay_html(template, "", "", "{\"ok\":true}");
+        assert!(small.contains("window.__BUDDY_CURSOR_SKIN__={\"ok\":true};"));
+
+        let huge_payload = format!("\"{}\"", "a".repeat(MAX_OVERLAY_HTML_BYTES));
+        let fallback = assemble_overlay_html(template, "", "", &huge_payload);
+        assert!(fallback.contains("window.__BUDDY_CURSOR_SKIN__=null;"));
+        assert!(fallback.len() <= MAX_OVERLAY_HTML_BYTES);
     }
 
     #[test]

@@ -52,7 +52,7 @@ body[data-phase=error] #statusDot{background:#f87171;box-shadow:0 0 10px #f87171
 @keyframes framePulse{0%,100%{opacity:.65}50%{opacity:1}}
 @keyframes dotPulse{0%,100%{opacity:.55;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
 </style><body><script>__I18N__</script><script>window.__BUDDY_CURSOR_SKIN__=__CURSOR_SKIN__;</script><script>
-let state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',clickTimer:null,compact:false}
+let state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',takeoverActive:false,clickTimer:null,compact:false}
 const tr=(k,p)=>window.t?window.t(k,p):k
 
 function resolveCursorState(phase,action){
@@ -174,19 +174,25 @@ function esc(s){return String(s??'')}
 function jarvis(e){
   if(state.clickTimer){clearTimeout(state.clickTimer);state.clickTimer=null}
   if(!e||e.clear){
-    state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',clickTimer:null,compact:false}
+    state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',takeoverActive:false,clickTimer:null,compact:false}
     document.body.className=''
     document.body.dataset.phase=''
     document.body.replaceChildren()
     updateBuddyCursorDebug({active:false,fallback:true,reason:'cleared',state:'idle',compact:false})
     return
   }
-  if(e.reset){state={goal:e.goal||'',app:e.app||'',phase:e.phase||'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',clickTimer:null,compact:Boolean(e.compact)}}
+  if(e.reset){state={goal:e.goal||'',app:e.app||'',phase:e.phase||'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',takeoverActive:false,clickTimer:null,compact:Boolean(e.compact)}}
   if(typeof e.compact==='boolean')state.compact=e.compact
   if(e.goal)state.goal=e.goal
   if(e.app)state.app=e.app
   if(e.phase)state.phase=e.phase
-  const nextCursorState=e.cursorState?String(e.cursorState):resolveCursorState(state.phase,e.action||e.badge)
+  const rawCursorState=e.cursorState?String(e.cursorState):resolveCursorState(state.phase,e.action)
+  if(rawCursorState==='takeover'){
+    state.takeoverActive=true
+  }else if(state.phase==='thinking'||state.phase==='acting'){
+    state.takeoverActive=false
+  }
+  const nextCursorState=(state.takeoverActive&&state.phase==='error')?'takeover':rawCursorState
   state.cursorState=nextCursorState
   if(nextCursorState!=='click'&&nextCursorState!=='takeover'){
     state.lastSemanticState=nextCursorState
@@ -288,6 +294,8 @@ function jarvis(e){
         renderBuddyCursor(target,restoreTo,state.compact)
       },restoreMs)
     }
+  }else if((state.phase==='done'||state.phase==='error'||state.phase==='takeover')&&state.prevPt){
+    renderBuddyCursor(state.prevPt,state.cursorState,state.compact)
   }
 
   if(e.key){

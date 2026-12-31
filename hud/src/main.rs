@@ -127,10 +127,12 @@ fn render_hud_html() -> String {
 fn render_overlay_html() -> String {
     let i18n = i18n_script();
     let cursor_skin = cursor_registry::initial_overlay_payload_json();
-    include_str!("../assets/overlay.html")
-        .replace("__TOKENS__", TOKENS)
-        .replace("__I18N__", &i18n)
-        .replace("__CURSOR_SKIN__", &cursor_skin)
+    cursor_registry::assemble_overlay_html(
+        include_str!("../assets/overlay.html"),
+        TOKENS,
+        &i18n,
+        &cursor_skin,
+    )
 }
 
 /// Normalize speech and call-control preferences when switching models or

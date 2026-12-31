@@ -542,6 +542,21 @@ type HudStepMeta = (
     Option<String>,
 );
 
+fn hud_step_action_id(step: &Step) -> &'static str {
+    match step {
+        Step::Click { .. } | Step::MiddleClick { .. } => "click",
+        Step::DoubleClick { .. } => "double_click",
+        Step::RightClick { .. } => "right_click",
+        Step::Move { .. } | Step::Zoom { .. } | Step::LockRoi { .. } | Step::ClearRoi => "observe",
+        Step::Scroll { .. } => "scroll",
+        Step::Drag { .. } => "drag",
+        Step::Press { .. } => "key",
+        Step::Type { .. } | Step::SetField(_) | Step::NumericFields(_) => "text",
+        Step::ExchangePath { .. } => "transfer",
+        _ => "app",
+    }
+}
+
 fn hud_step_meta(step: &Step) -> HudStepMeta {
     match step {
         Step::Click { point, modifiers } => (
@@ -2239,10 +2254,12 @@ impl Turn<'_> {
                 // Show trajectory / reticle / keycap / checklist note briefly on the
                 // click-through overlay BEFORE yielding for dcc-cua physical dispatch.
                 let (badge, point, from, to, key) = hud_step_meta(&step_item.step);
+                let action_id = hud_step_action_id(&step_item.step);
                 let cursor_anchor = crate::platform::cursor_position();
                 (self.emit)(json!({
                     "op": "computer_hud",
                     "phase": "preview",
+                    "action": action_id,
                     "step": i * 10 + sub_idx,
                     "note": step_item.purpose,
                     "badge": badge,
@@ -2256,7 +2273,29 @@ impl Turn<'_> {
                 if !hold.is_zero() && !timing::enabled() {
                     sleep(hold).await;
                 }
-                ensure_cursor_not_taken_over(cursor_anchor, i, sub_idx)?;
+                if let Err(err) = ensure_cursor_not_taken_over(cursor_anchor, i, sub_idx) {
+                    (self.emit)(json!({
+                        "op": "computer_hud",
+                        "phase": "takeover",
+                        "step": i * 10 + sub_idx,
+                        "point": point.or(to),
+                        "rect": cur_rect,
+                    }));
+                    return Err(err);
+                }
+                (self.emit)(json!({
+                    "op": "computer_hud",
+                    "phase": "acting",
+                    "action": action_id,
+                    "step": i * 10 + sub_idx,
+                    "note": step_item.purpose,
+                    "badge": badge,
+                    "point": point,
+                    "from": from,
+                    "to": to,
+                    "key": key,
+                    "rect": cur_rect,
+                }));
                 // Reasoning does not grant input. Synchronously demote our own
                 // floating HUD once per burst before replacing the observation and
                 // dispatching so dcc-cua's occlusion/focus fence never sees DCC Buddy on top.
