@@ -19,6 +19,11 @@ body[data-phase=error] #hudFrame{border-color:rgba(248,113,113,.9);box-shadow:in
 .trail-faded{fill:none;stroke:rgba(56,214,255,.32);stroke-width:1.6;stroke-linecap:round;stroke-dasharray:4 4}
 .reticle-outer{fill:rgba(56,214,255,.14);stroke:#38d6ff;stroke-width:2;transform-box:fill-box;transform-origin:center;animation:ringPulse 1.1s ease-out infinite}
 .reticle-core{fill:#7be8ff;stroke:#07131d;stroke-width:1.5}
+#buddyCursor{position:fixed;left:0;top:0;pointer-events:none;z-index:20;will-change:transform;filter:drop-shadow(0 2px 6px rgba(0,0,0,.38));transition:opacity .12s ease}
+#buddyCursor[hidden]{display:none}
+#buddyCursor .cursor-arrow{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+#buddyCursor .cursor-pet{position:absolute;right:-32%;bottom:-32%;width:82%;height:82%;object-fit:contain;display:block;pointer-events:none}
+#buddyCursor[data-state=takeover]{opacity:.92}
 .point-tag{position:fixed;transform:translate(-50%,-135%);padding:3px 9px;border-radius:999px;background:rgba(9,16,26,.88);border:1px solid rgba(56,214,255,.58);color:#d7f6ff;font-size:11px;font-weight:600;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 4px 14px rgba(0,0,0,.38)}
 
 #keyBadge{position:fixed;top:16px;left:50%;transform:translateX(-50%);padding:6px 14px;border-radius:999px;background:rgba(10,16,26,.88);border:1px solid rgba(94,218,255,.6);color:#e6f8ff;font-size:12px;font-weight:600;letter-spacing:.2px;box-shadow:0 6px 20px rgba(0,0,0,.4);display:flex;align-items:center;gap:8px;white-space:nowrap}
@@ -46,11 +51,115 @@ body[data-phase=error] #statusDot{background:#f87171;box-shadow:0 0 10px #f87171
 @keyframes ringPulse{0%{transform:scale(.85);opacity:.95}70%{transform:scale(1.45);opacity:.15}100%{transform:scale(1.45);opacity:0}}
 @keyframes framePulse{0%,100%{opacity:.65}50%{opacity:1}}
 @keyframes dotPulse{0%,100%{opacity:.55;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
-</style><body><script>__I18N__</script><script>
-let state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null}
+</style><body><script>__I18N__</script><script>window.__BUDDY_CURSOR_SKIN__=__CURSOR_SKIN__;</script><script>
+let state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',takeoverActive:false,clickTimer:null,compact:false}
 const tr=(k,p)=>window.t?window.t(k,p):k
 
+function resolveCursorState(phase,action){
+  if(phase==='takeover')return'takeover'
+  if(phase==='done'||phase==='step_done')return'done'
+  if(phase==='error'||phase==='failed')return'failed'
+  if(phase==='preview'||phase==='waiting')return'waiting'
+  if(phase==='thinking'||phase==='observe')return'observe'
+  if(phase==='idle')return'idle'
+  if(typeof action==='string'&&action.trim()){
+    const a=action.trim().toLowerCase()
+    if(a==='look')return'observe'
+    if(a==='double_click'||a==='right_click')return'click'
+    if(a==='type')return'text'
+    if(a==='hotkey')return'key'
+    if(a==='launch')return'app'
+    if(['idle','observe','click','drag','scroll','text','key','navigate','app','transfer','record','system'].includes(a))return a
+    return'app'
+  }
+  return phase==='acting'?'app':'observe'
+}
+
+function updateBuddyCursorDebug(snapshot){
+  window.__buddyCursorDebug=Object.freeze(snapshot)
+}
+
+function renderBuddyCursor(target,skinState,compact){
+  const skin=window.__BUDDY_CURSOR_SKIN__
+  const hasSkin=Boolean(skin&&skin.states&&skin.assets&&Array.isArray(skin.logicalAnchor)&&skin.logicalAnchor.length===2&&Number(skin.logicalSize)>0)
+  if(!hasSkin||!target){
+    updateBuddyCursorDebug({active:false,fallback:true,reason:!hasSkin?'missing_skin':'no_target',state:skinState,compact:Boolean(compact)})
+    return false
+  }
+  const slot=skin.states[skinState]||skin.states.idle
+  const src=slot&&skin.assets[slot]
+  if(!src){
+    updateBuddyCursorDebug({active:false,fallback:true,reason:'missing_asset',state:skinState,slot:slot||null,compact:Boolean(compact)})
+    return false
+  }
+  const isTakeover=skinState==='takeover'||slot==='takeover'
+  const isPortraitVariant=Boolean(skin.profile&&skin.profile.kind==='portrait_variant')
+  const logicalSize=Number(skin.logicalSize)
+  const basePx=compact?24:logicalSize
+  const dpr=Number(window.devicePixelRatio||1)
+  const scale=basePx/logicalSize
+  const anchorX=Number(skin.logicalAnchor[0])*scale
+  const anchorY=Number(skin.logicalAnchor[1])*scale
+  const pxX=(target[0]/1000)*window.innerWidth-anchorX
+  const pxY=(target[1]/1000)*window.innerHeight-anchorY
+
+  const wrap=document.createElement('div')
+  wrap.id='buddyCursor'
+  wrap.dataset.profile=skin.profile&&skin.profile.key?skin.profile.key:''
+  wrap.dataset.state=skinState
+  wrap.dataset.slot=slot
+  wrap.dataset.takeover=String(isTakeover)
+  wrap.dataset.compact=String(Boolean(compact))
+  wrap.dataset.anchor=skin.logicalAnchor.join(',')
+  wrap.style.width=basePx+'px'
+  wrap.style.height=basePx+'px'
+  wrap.style.transform=`translate3d(${pxX.toFixed(1)}px,${pxY.toFixed(1)}px,0)`
+
+  if(!isTakeover&&!isPortraitVariant&&skin.assets.takeover){
+    const arrow=document.createElement('img')
+    arrow.className='cursor-arrow'
+    arrow.alt=''
+    arrow.decoding='async'
+    arrow.src=skin.assets.takeover
+    const pet=document.createElement('img')
+    pet.className='cursor-pet'
+    pet.alt=''
+    pet.decoding='async'
+    pet.src=src
+    wrap.append(pet,arrow)
+  }else{
+    const img=document.createElement('img')
+    img.className='cursor-arrow'
+    img.alt=''
+    img.decoding='async'
+    img.src=src
+    wrap.append(img)
+  }
+  document.body.append(wrap)
+
+  updateBuddyCursorDebug({
+    active:true,
+    fallback:false,
+    profile:skin.profile&&skin.profile.key?skin.profile.key:null,
+    artworkCommit:skin.artworkCommit||null,
+    state:skinState,
+    slot,
+    takeover:isTakeover,
+    hidePortrait:isTakeover,
+    logicalSize,
+    logicalAnchor:skin.logicalAnchor.slice(),
+    renderSize:basePx,
+    scale,
+    dpr,
+    compact:Boolean(compact),
+    target:target.slice(),
+    position:[Number(pxX.toFixed(1)),Number(pxY.toFixed(1))],
+  })
+  return true
+}
+
 function hint(grid){
+  if(state.clickTimer){clearTimeout(state.clickTimer);state.clickTimer=null}
   document.body.dataset.phase=''
   document.body.className=grid?'grid':'box'
   document.body.replaceChildren()
@@ -63,17 +172,31 @@ function hint(grid){
 function esc(s){return String(s??'')}
 
 function jarvis(e){
+  if(state.clickTimer){clearTimeout(state.clickTimer);state.clickTimer=null}
   if(!e||e.clear){
-    state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null}
+    state={goal:'',app:'',phase:'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',takeoverActive:false,clickTimer:null,compact:false}
     document.body.className=''
     document.body.dataset.phase=''
     document.body.replaceChildren()
+    updateBuddyCursorDebug({active:false,fallback:true,reason:'cleared',state:'idle',compact:false})
     return
   }
-  if(e.reset){state={goal:e.goal||'',app:e.app||'',phase:e.phase||'thinking',steps:[],prevPt:null,lastTrail:null}}
+  if(e.reset){state={goal:e.goal||'',app:e.app||'',phase:e.phase||'thinking',steps:[],prevPt:null,lastTrail:null,cursorState:'idle',lastSemanticState:'idle',takeoverActive:false,clickTimer:null,compact:Boolean(e.compact)}}
+  if(typeof e.compact==='boolean')state.compact=e.compact
   if(e.goal)state.goal=e.goal
   if(e.app)state.app=e.app
   if(e.phase)state.phase=e.phase
+  const rawCursorState=e.cursorState?String(e.cursorState):resolveCursorState(state.phase,e.action)
+  if(rawCursorState==='takeover'){
+    state.takeoverActive=true
+  }else if(state.phase==='thinking'||state.phase==='acting'){
+    state.takeoverActive=false
+  }
+  const nextCursorState=(state.takeoverActive&&state.phase==='error')?'takeover':rawCursorState
+  state.cursorState=nextCursorState
+  if(nextCursorState!=='click'&&nextCursorState!=='takeover'){
+    state.lastSemanticState=nextCursorState
+  }
 
   if(e.note){
     const existing=state.steps.find(s=>s.id===e.step&&e.step>0)
@@ -158,6 +281,21 @@ function jarvis(e){
       tag.textContent=(state.phase==='step_done'?'✓ ':'')+(trailBadge?trailBadge+' · ':'')+trailNote
       document.body.append(tag)
     }
+    const rendered=renderBuddyCursor(target,state.cursorState,state.compact)
+    if(rendered&&state.cursorState==='click'){
+      const restoreMs=Number((window.__BUDDY_CURSOR_SKIN__&&window.__BUDDY_CURSOR_SKIN__.clickPoseMs)||150)
+      const restoreTo=state.lastSemanticState||'idle'
+      state.clickTimer=setTimeout(()=>{
+        state.clickTimer=null
+        const cur=document.getElementById('buddyCursor')
+        if(!cur)return
+        cur.remove()
+        state.cursorState=restoreTo
+        renderBuddyCursor(target,restoreTo,state.compact)
+      },restoreMs)
+    }
+  }else if((state.phase==='done'||state.phase==='error'||state.phase==='takeover')&&state.prevPt){
+    renderBuddyCursor(state.prevPt,state.cursorState,state.compact)
   }
 
   if(e.key){
