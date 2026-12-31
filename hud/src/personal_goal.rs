@@ -14,6 +14,12 @@
 //!    status polls because `GET /api/v1/runs/{id}` omits that field.
 //! 4. Completed tasks use explicit `UserTaskIntent::Reopen` rather than `Resume`, and a
 //!    completed task's `alias` cannot be reused for a different goal task.
+//!
+//!    Note (pinned CueMesh `aad6388d`): `GET /api/v1/user-tasks` and task-detail responses
+//!    intentionally omit `alias` and do not expose expired alias bindings, so the
+//!    completed-alias guard is currently scoped to the active HUD session. Cross-restart
+//!    enforcement after CueMesh's 30-minute alias expiry requires upstream alias-ownership
+//!    lookup support.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -297,12 +303,26 @@ impl GoalAuthority {
         }
     }
 
+    /// In-session alias ownership guard paired with idempotent retry hint replay.
+    ///
+    /// On pinned CueMesh `aad6388d`, `GET /api/v1/user-tasks` omits `alias` and
+    /// expired alias bindings, so alias ownership tracking here protects only the
+    /// current HUD session. Idempotent retries with an already-recorded key replay
+    /// the original `UserTaskHint` before state-dependent intent normalization so
+    /// CueMesh returns the original receipt rather than an idempotency conflict.
     async fn resolve_submit_hint(
         &self,
         goal_id: &str,
+        idempotency_key: &str,
         requested: Option<&UserTaskHint>,
         known_aliases: &HashMap<String, ObservedAlias>,
+        submitted_hints: &HashMap<String, UserTaskHint>,
     ) -> Result<Option<UserTaskHint>, GoalError> {
+        // Replay the exact hint used for a previous submission under the same key
+        // before running state-dependent alias/intent normalization.
+        if let Some(original) = submitted_hints.get(idempotency_key) {
+            return Ok(Some(original.clone()));
+        }
         let Some(hint) = requested else {
             return Ok(None);
         };
@@ -343,10 +363,20 @@ impl GoalAuthority {
             }
         }
 
-        // 2. Also inspect CueMesh's user-task list if it exposes alias fields.
-        if let Ok(list) = self.client.get::<Value>("/api/v1/user-tasks").await
-            && let Some(items) = list["items"].as_array()
-        {
+        // 2. Forward-compatible paginated lookup across `/api/v1/user-tasks` in case an
+        //    upstream authority exposes `alias` on task records. Fails closed on error.
+        let page_size: usize = 100;
+        let mut offset: usize = 0;
+        loop {
+            let path = format!("/api/v1/user-tasks?limit={page_size}&offset={offset}");
+            let list: Value = self
+                .client
+                .get(&path)
+                .await
+                .map_err(|e| GoalError::Runtime(format!("failed to list user tasks: {e}")))?;
+            let items = list["items"].as_array().ok_or_else(|| {
+                GoalError::Runtime("invalid user-tasks response: missing items array".into())
+            })?;
             for item in items {
                 let item_alias = item["alias"].as_str().map(str::trim);
                 if let Some(existing_alias) = item_alias
@@ -367,18 +397,27 @@ impl GoalAuthority {
                     )?;
                 }
             }
+            if items.len() < page_size {
+                break;
+            }
+            offset = offset.saturating_add(page_size);
         }
 
         Ok(Some(resolved))
     }
 
-    /// Evaluate policy first, enforce completed-alias ownership, then submit
-    /// the run to CueMesh and preserve `user_task_id`.
-    pub async fn submit_goal_checked(
+    /// Evaluate policy first, enforce in-session completed-alias ownership (replaying
+    /// the original hint for idempotent retries), then submit the run to CueMesh and
+    /// preserve `user_task_id`.
+    ///
+    /// Returns `(receipt, resolved_hint)` so callers can record the exact hint sent
+    /// for subsequent idempotent retries under the same `idempotency_key`.
+    pub async fn submit_goal_checked_with_hints(
         &self,
         req: GoalSubmitRequest,
         known_aliases: &HashMap<String, ObservedAlias>,
-    ) -> Result<GoalReceipt, GoalError> {
+        submitted_hints: &HashMap<String, UserTaskHint>,
+    ) -> Result<(GoalReceipt, Option<UserTaskHint>), GoalError> {
         let outcome = evaluate_goal_policy(&req.goal, &req.trigger);
         if outcome.decision != Decision::ProposeDelegation {
             return Err(GoalError::PolicyDenied {
@@ -386,10 +425,17 @@ impl GoalAuthority {
             });
         }
         let user_task = self
-            .resolve_submit_hint(&req.goal.id, req.user_task.as_ref(), known_aliases)
+            .resolve_submit_hint(
+                &req.goal.id,
+                &req.trigger.idempotency_key,
+                req.user_task.as_ref(),
+                known_aliases,
+                submitted_hints,
+            )
             .await?;
+        let hint_for_caller = user_task.clone();
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let receipt = tokio::task::spawn_blocking(move || {
             let auth = this.authority()?;
             let receipt = auth.submit_personal_run(
                 &req.content,
@@ -397,10 +443,25 @@ impl GoalAuthority {
                 Some(req.notification),
                 user_task.as_ref(),
             )?;
-            Ok(GoalReceipt::from_run_receipt(receipt, None))
+            Ok::<_, GoalError>(GoalReceipt::from_run_receipt(receipt, None))
         })
         .await
-        .map_err(|e| GoalError::Runtime(e.to_string()))?
+        .map_err(|e| GoalError::Runtime(e.to_string()))??;
+        Ok((receipt, hint_for_caller))
+    }
+
+    /// Evaluate policy first, enforce completed-alias ownership, then submit
+    /// the run to CueMesh and preserve `user_task_id`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn submit_goal_checked(
+        &self,
+        req: GoalSubmitRequest,
+        known_aliases: &HashMap<String, ObservedAlias>,
+    ) -> Result<GoalReceipt, GoalError> {
+        let (receipt, _) = self
+            .submit_goal_checked_with_hints(req, known_aliases, &HashMap::new())
+            .await?;
+        Ok(receipt)
     }
 
     /// Evaluate policy first, then submit the run to CueMesh and preserve `user_task_id`.
@@ -492,6 +553,7 @@ impl GoalAuthority {
             "target_dcc": existing_target_dcc,
         });
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.config.timeout)
             .build()
@@ -997,17 +1059,22 @@ mod tests {
                                 }),
                             )
                         }
-                        ("GET", "/api/v1/user-tasks") => (
-                            "200 OK",
-                            serde_json::json!({
-                                "items": [{
-                                    "id": "ut-1",
-                                    "status": "completed"
-                                }],
-                                "limit": 30,
-                                "offset": 0
-                            }),
-                        ),
+                        ("GET", p)
+                            if p == "/api/v1/user-tasks"
+                                || p.starts_with("/api/v1/user-tasks?") =>
+                        {
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "items": [{
+                                        "id": "ut-1",
+                                        "status": "completed"
+                                    }],
+                                    "limit": 100,
+                                    "offset": 0
+                                }),
+                            )
+                        }
                         ("GET", "/api/v1/user-tasks/ut-1") => (
                             "200 OK",
                             serde_json::json!({"task": {"id": "ut-1", "status": "completed"}}),
@@ -1264,7 +1331,7 @@ mod tests {
         }
         assert_eq!(state.lock().unwrap().fallback_cancels, 0);
 
-        // 5b. Completed-alias guard blocks a different goal at the submit boundary.
+        // 5b. Completed-alias guard blocks a different goal at the submit boundary (in-session).
         let mut known_aliases = HashMap::new();
         known_aliases.insert(
             "daily".to_string(),
@@ -1298,6 +1365,54 @@ mod tests {
                 .await,
             Err(GoalError::CompletedAliasReuse(_))
         ));
+
+        // 5b-2. Idempotent retry preserves the original UserTaskHint before state-dependent rewrite.
+        let mut retry_trigger = sample_trigger();
+        retry_trigger.idempotency_key = "idem-alias-first".into();
+        let first_hint = UserTaskHint {
+            intent: UserTaskIntent::New,
+            alias: Some("daily".into()),
+            target_id: None,
+            summary: None,
+        };
+        let mut submitted_hints = HashMap::new();
+        submitted_hints.insert(retry_trigger.idempotency_key.clone(), first_hint.clone());
+        let (retry_receipt, replayed_hint) = auth_b
+            .submit_goal_checked_with_hints(
+                GoalSubmitRequest {
+                    goal: sample_goal(),
+                    trigger: retry_trigger,
+                    content: "check rig".into(),
+                    notification: NotificationMode::Silent,
+                    user_task: Some(first_hint.clone()),
+                },
+                &known_aliases,
+                &submitted_hints,
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed_hint.as_ref(), Some(&first_hint));
+        assert_eq!(retry_receipt.user_task_id.as_deref(), Some("ut-1"));
+
+        // 5b-3. With an empty session map and a CueMesh-faithful `/api/v1/user-tasks`
+        //       list (no `alias` field), the lookup succeeds cleanly without fabricating ownership.
+        let mut empty_map_trigger = sample_trigger();
+        empty_map_trigger.idempotency_key = "idem-empty-session-map".into();
+        let (empty_map_receipt, _) = auth_b
+            .submit_goal_checked_with_hints(
+                GoalSubmitRequest {
+                    goal: sample_goal(),
+                    trigger: empty_map_trigger,
+                    content: "new session check".into(),
+                    notification: NotificationMode::Silent,
+                    user_task: Some(first_hint),
+                },
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_map_receipt.user_task_id.as_deref(), Some("ut-1"));
 
         // 5c. Explicit cancel + reopen generates a new run_id.
         let cancelled = auth_b

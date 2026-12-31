@@ -1041,7 +1041,7 @@ window.receive=e=>{
      const line=parts.join(' · ')
      if(line){
        log(line,'good')
-       if($('island').hidden)notice(line,'good',4200)
+       if($('island').hidden&&page!=='chat')notice(line,'good',4200)
      }
      break
    }

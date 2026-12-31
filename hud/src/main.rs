@@ -390,6 +390,11 @@ struct App {
     schedule_listener_started: bool,
     goal_aliases:
         Arc<std::sync::Mutex<std::collections::HashMap<String, personal_goal::ObservedAlias>>>,
+    goal_submitted_hints: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, personal_agent_core::http_adapter::UserTaskHint>,
+        >,
+    >,
     desktop_guide: Option<guide_overlay::DesktopGuideWriter>,
     desktop_guide_clear_at: Option<Instant>,
     screen_note_until: Option<Instant>,
@@ -2503,12 +2508,18 @@ impl App {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
                     let goal_aliases = Arc::clone(&self.goal_aliases);
+                    let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
                     let emit = self.callback(Lane::Schedule);
                     tokio::spawn(async move {
                         let observed_alias = alias.clone();
                         let observed_goal_id = goal_id.clone();
+                        let observed_idem_key = idempotency_key.clone();
                         let known_aliases =
                             goal_aliases.lock().map(|m| m.clone()).unwrap_or_default();
+                        let submitted_hints = goal_submitted_hints
+                            .lock()
+                            .map(|m| m.clone())
+                            .unwrap_or_default();
                         let result = async {
                             let client = host.connect().await?;
                             let authority =
@@ -2533,7 +2544,7 @@ impl App {
                                 summary: None,
                             });
                             authority
-                                .submit_goal_checked(
+                                .submit_goal_checked_with_hints(
                                     personal_goal::GoalSubmitRequest {
                                         goal,
                                         trigger,
@@ -2544,13 +2555,20 @@ impl App {
                                         user_task,
                                     },
                                     &known_aliases,
+                                    &submitted_hints,
                                 )
                                 .await
                                 .map_err(anyhow::Error::from)
                         }
                         .await;
                         match result {
-                            Ok(receipt) => {
+                            Ok((receipt, resolved_hint)) => {
+                                if let Some(hint) = resolved_hint
+                                    && !observed_idem_key.is_empty()
+                                    && let Ok(mut hints) = goal_submitted_hints.lock()
+                                {
+                                    hints.entry(observed_idem_key).or_insert(hint);
+                                }
                                 if let (Some(a), Some(task_id)) =
                                     (observed_alias.as_deref(), receipt.user_task_id.as_deref())
                                 {
@@ -4580,6 +4598,7 @@ fn main() -> Result<()> {
         pending_fired_schedules: std::collections::HashMap::new(),
         schedule_listener_started: false,
         goal_aliases: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        goal_submitted_hints: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         desktop_guide: None,
         desktop_guide_clear_at: None,
         screen_note_until: None,
