@@ -1743,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "dcc-buddy-voice"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "dcc-skydive"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap",
  "reqwest 0.12.28",
