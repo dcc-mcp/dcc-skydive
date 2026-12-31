@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.6](https://github.com/dcc-mcp/dcc-skydive/compare/v0.1.5...v0.1.6) (2026-12-31)
+
+
+### Features
+
+* **hud,computer:** pure-DLL SDKs, temporal filmstrip, shared voice kernel, and safety gates ([#38](https://github.com/dcc-mcp/dcc-skydive/issues/38)) ([96fb07a](https://github.com/dcc-mcp/dcc-skydive/commit/96fb07a840347979556cd72686a75251a7b4dcc1))
+* **hud:** consume shared Artwork Buddy cursor contract dynamically ([#41](https://github.com/dcc-mcp/dcc-skydive/issues/41)) ([1625bbd](https://github.com/dcc-mcp/dcc-skydive/commit/1625bbd25782d0175affeee391487e0c54e2fa5a))
+
+
+### Bug Fixes
+
+* align standalone CueMesh source pin and compatibility gates ([435ebbd](https://github.com/dcc-mcp/dcc-skydive/commit/435ebbd9a3f1eee24da6c9fb6f3f2e465dd7bb73))
+* **voice:** preserve runtime-selected model defaults ([#34](https://github.com/dcc-mcp/dcc-skydive/issues/34)) ([e392707](https://github.com/dcc-mcp/dcc-skydive/commit/e392707241f24123675e18ff43c7d5ec1dcd48c2))
+
 ## [0.1.5](https://github.com/dcc-mcp/dcc-skydive/compare/v0.1.4...v0.1.5) (2026-12-27)
 
 
