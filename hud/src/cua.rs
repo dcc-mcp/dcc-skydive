@@ -514,12 +514,129 @@ pub fn warm_apps_in_background() {
     });
 }
 
+/// Non-blocking snapshot of up to `limit` user-facing installed desktop app
+/// names from the warm OS catalog cache (`0 ms`, never blocks on disk scan).
+/// Injected dynamically into the semantic router so the model resolves any
+/// installed app on the user's machine (including spoken ASR homophones)
+/// without hardcoded per-app prompt rules.
+pub fn cached_installed_app_names(limit: usize) -> Vec<String> {
+    let Ok(guard) = app_catalog_cache().try_lock() else {
+        return Vec::new();
+    };
+    let Some((_, list)) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(limit.min(list.len()));
+    let mut seen = std::collections::HashSet::new();
+    for entry in list {
+        let Some(name) = entry["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if lower.starts_with("卸载") // i18n-allow
+            || lower.contains("uninstall")
+            || lower.contains("bugreporter")
+            || lower.contains("输入法") // i18n-allow
+            || crate::decision::allowed_application(name).is_err()
+        {
+            continue;
+        }
+        if seen.insert(lower) {
+            out.push(name.to_owned());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Dynamically look up executable stems for `query` from the warm OS catalog
+/// cache (Start Menu `.lnk` targets + Registry `App Paths`), so any installed
+/// application hidden in the Windows System Tray can be woken by its localized
+/// display name without hardcoded per-app alias tables.
+pub fn cached_catalog_exe_stems(query: &str) -> Vec<String> {
+    let q_norm = crate::intent::normalize(query);
+    let q_proc = crate::decision::process(query);
+    if q_norm.is_empty() && q_proc.is_empty() {
+        return Vec::new();
+    }
+    let Ok(guard) = app_catalog_cache().try_lock() else {
+        return Vec::new();
+    };
+    let Some((_, list)) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut stems = Vec::new();
+    for entry in list {
+        let name = entry["name"].as_str().unwrap_or_default();
+        let name_norm = crate::intent::normalize(name);
+        let name_proc = crate::decision::process(name);
+        let proc_field = entry["process_name"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_end_matches(".exe")
+            .to_ascii_lowercase();
+        let path_stem = entry["launch_path"]
+            .as_str()
+            .and_then(extract_windows_exe)
+            .as_deref()
+            .and_then(windows_exe_stem)
+            .map(strip_launcher_suffix)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let matches_entry = (!q_norm.is_empty() && name_norm == q_norm)
+            || (!q_proc.is_empty()
+                && (name_proc == q_proc || proc_field == q_proc || path_stem == q_proc));
+        if matches_entry {
+            for cand in [proc_field, path_stem] {
+                if !cand.is_empty() && !stems.contains(&cand) {
+                    stems.push(cand);
+                }
+            }
+        }
+    }
+    stems
+}
+
+#[cfg(windows)]
+fn surface_hwnd_win32(hwnd_u64: u64) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    };
+    let hwnd = hwnd_u64 as usize as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    crate::platform::foreground_hwnd() == Some(hwnd_u64)
+}
+
 pub async fn activate(target: &Target) -> Result<()> {
     #[cfg(windows)]
     if use_native_sdk() {
         let (pid, hwnd) = (target.pid, target.window_id);
         let fg = tokio::task::spawn_blocking(move || {
-            dcc_cua_sdk::native::activate_window_by_id(pid, hwnd)
+            let ok = dcc_cua_sdk::native::activate_window_by_id(pid, hwnd)?;
+            if ok || crate::platform::foreground_hwnd() == Some(hwnd) {
+                return Ok::<bool, anyhow::Error>(true);
+            }
+            Ok(surface_hwnd_win32(hwnd))
         })
         .await??;
         if fg || crate::platform::foreground_hwnd() == Some(hwnd) {
@@ -1662,6 +1779,7 @@ pub fn tray_process_aliases(raw: &str) -> Vec<String> {
     push(&canonical);
     let extras: &[&str] = match canonical.as_str() {
         "wechat" => &["weixin", "wechat"],
+        "qidian" => &["qidian", "qqqidian", "qidianclient"],
         "feishu" => &["feishu", "lark"],
         "dingtalk" => &["dingtalk", "dingtalklauncher"],
         "qq" => &["qq", "qqnt"],
@@ -1673,7 +1791,224 @@ pub fn tray_process_aliases(raw: &str) -> Vec<String> {
     for alias in extras {
         push(alias);
     }
+    for dynamic_stem in cached_catalog_exe_stems(raw) {
+        push(&dynamic_stem);
+    }
     out
+}
+
+/// Returns `true` when two process/display names belong to the same logical
+/// desktop application family (including companion tray/updater processes such
+/// as `Weixin.exe` <-> `WeChat.exe` or `QiDian.exe` <-> `QQQiDian.exe`).
+pub fn same_app_family(a: &str, b: &str) -> bool {
+    let pa = crate::decision::process(a);
+    let pb = crate::decision::process(b);
+    if !pa.is_empty() && pa == pb {
+        return true;
+    }
+    let aliases_a = tray_process_aliases(a);
+    let aliases_b = tray_process_aliases(b);
+    aliases_a
+        .iter()
+        .any(|x| aliases_b.iter().any(|y| !x.is_empty() && x == y))
+}
+
+/// Returns `true` when `candidate` is a valid interactive sub-window, modal
+/// settings dialog (e.g. WeChat `设置`, Blender `Preferences`), or OS file
+/// picker owned by `current` (or returning to one of `ancestors`).
+/// Tiny transient tooltip/menu strips (`< 180×120`) return `false` so they stay
+/// composited onto the main window frame instead of thrashing the WGC session.
+pub fn is_related_subwindow(current: &Target, candidate: &Target, ancestors: &[Target]) -> bool {
+    if candidate.window_id == 0
+        || candidate.pid == 0
+        || candidate.window_id == current.window_id
+        || candidate.pid == std::process::id()
+        || candidate.minimized
+    {
+        return false;
+    }
+    if matches!(
+        candidate.class_name.as_str(),
+        "ConsoleWindowClass"
+            | "Tao Thread Event Target"
+            | "Shell_TrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "tooltips_class32"
+            | "#32768"
+    ) {
+        return false;
+    }
+    let Some(ref bounds) = candidate.bounds else {
+        return false;
+    };
+    if bounds.width < 180 || bounds.height < 90 {
+        return false;
+    }
+    candidate.pid == current.pid
+        || candidate.owner_window_id == Some(current.window_id)
+        || same_app_family(&current.app_name, &candidate.app_name)
+        || ancestors.iter().any(|a| {
+            a.window_id == candidate.window_id
+                || a.pid == candidate.pid
+                || candidate.owner_window_id == Some(a.window_id)
+        })
+}
+
+#[cfg(windows)]
+fn inspect_hwnd_target_win32(fg_hwnd: u64) -> Option<Target> {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_OWNER, GetClassNameW, GetWindow, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+    let hwnd = fg_hwnd as usize as HWND;
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let mut cls_buf = [0u16; 128];
+        let cls_len =
+            GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32).max(0) as usize;
+        let class_name = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        let mut title_buf = [0u16; 256];
+        let title_len =
+            GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32).max(0) as usize;
+        let raw_title = String::from_utf16_lossy(&title_buf[..title_len]);
+        let owner = GetWindow(hwnd, GW_OWNER);
+        let owner_window_id = (!owner.is_null()).then_some(owner as usize as u64);
+        let title = if raw_title.trim().is_empty() {
+            class_name.clone()
+        } else {
+            raw_title
+        };
+        Some(Target {
+            pid,
+            window_id: fg_hwnd,
+            title,
+            // Leave app_name empty until `is_related_subwindow` proves a real
+            // same-PID or owner-HWND relationship, preventing false matches via
+            // `same_app_family`.
+            app_name: String::new(),
+            class_name,
+            owner_window_id,
+            bounds: Some(WindowBounds {
+                x: Some(rc.left),
+                y: Some(rc.top),
+                width: w as u32,
+                height: h as u32,
+            }),
+            is_foreground: true,
+            minimized: false,
+        })
+    }
+}
+
+/// Inspect the current OS foreground window and return it as a [`Target`] if it
+/// is a newly opened sub-window / settings dialog / file picker of `current`
+/// (or a parent window in `ancestors` after a sub-window closes).
+pub async fn foreground_related_window(current: &Target, ancestors: &[Target]) -> Option<Target> {
+    #[cfg(windows)]
+    {
+        let fg_hwnd = crate::platform::foreground_hwnd()?;
+        if fg_hwnd == 0 || fg_hwnd == current.window_id {
+            return None;
+        }
+        if use_native_sdk() {
+            let raw = tokio::task::spawn_blocking(move || {
+                dcc_cua_sdk::native::list_visible_windows(None, Some(fg_hwnd))
+            })
+            .await
+            .ok()?;
+            if let Some(w) = raw
+                .into_iter()
+                .find(|w| w.window_id == fg_hwnd && w.visible && !w.minimized)
+            {
+                let title = if w.title.trim().is_empty() {
+                    if w.app_name.trim().is_empty() {
+                        w.class_name.clone()
+                    } else {
+                        w.app_name.clone()
+                    }
+                } else {
+                    w.title
+                };
+                let cand = Target {
+                    pid: w.pid,
+                    window_id: w.window_id,
+                    title,
+                    app_name: w.app_name,
+                    class_name: w.class_name,
+                    owner_window_id: w.owner_window_id,
+                    bounds: (w.bounds[2] > 0 && w.bounds[3] > 0).then_some(WindowBounds {
+                        x: Some(w.bounds[0]),
+                        y: Some(w.bounds[1]),
+                        width: w.bounds[2] as u32,
+                        height: w.bounds[3] as u32,
+                    }),
+                    is_foreground: true,
+                    minimized: w.minimized,
+                };
+                return is_related_subwindow(current, &cand, ancestors).then_some(cand);
+            }
+            // Fallback for owned modal dialogs (e.g. Chrome "New Folder",
+            // Win32 `#32770` dialogs) that top-level enumerators may skip.
+            let mut cand = tokio::task::spawn_blocking(move || inspect_hwnd_target_win32(fg_hwnd))
+                .await
+                .ok()??;
+            if is_related_subwindow(current, &cand, ancestors) {
+                if cand.app_name.is_empty() {
+                    cand.app_name = current.app_name.clone();
+                }
+                return Some(cand);
+            }
+            return None;
+        }
+    }
+    let all = windows().await.ok()?;
+    let fg = all.into_iter().find(|w| w.is_foreground)?;
+    is_related_subwindow(current, &fg, ancestors).then_some(fg)
+}
+
+/// Inspect the current OS foreground window after `open_url` and return it if
+/// the OS protocol handler activated a different interactive application window
+/// (works dynamically for any default browser or deep-linked app without a
+/// hardcoded browser-name allowlist).
+pub async fn foreground_window_after_open_url(old_hwnd: u64) -> Option<Target> {
+    let all = windows().await.ok()?;
+    all.into_iter().find(|w| {
+        w.is_foreground
+            && w.window_id != 0
+            && w.window_id != old_hwnd
+            && w.pid != std::process::id()
+            && !w.minimized
+            && w.bounds
+                .as_ref()
+                .is_some_and(|b| b.width >= 320 && b.height >= 220)
+            && crate::decision::allowed_application(&w.app_name).is_ok()
+    })
 }
 
 /// Unhide and restore a running system-tray-hidden main window matching any
@@ -1773,7 +2108,7 @@ pub async fn snapshot_ui_elements(pid: u32, hwnd: u64) -> Option<UiSnapshotBrief
             return None;
         }
         let res = timeout(
-            Duration::from_millis(320),
+            Duration::from_millis(120),
             tokio::task::spawn_blocking(move || {
                 dcc_cua_sdk::native::snapshot_ui_elements(pid, hwnd, 120, 6)
             }),
@@ -2628,6 +2963,52 @@ impl Lease {
         .await?
     }
 
+    /// Execute a real-time 60–120 Hz reflex loop directly on one blocking thread
+    /// with zero-copy WGC access and guaranteed `ReleaseAllHeld` cleanup on exit.
+    #[cfg(windows)]
+    pub async fn run_native_reflex<F, T>(&mut self, f: F) -> Result<T>
+    where
+        F: FnOnce(
+                &mut dcc_cua_sdk::native::NativeSession,
+                Option<crate::guide_overlay::GuideOverlay>,
+                u64,
+            ) -> Result<T>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        let (session, overlay, hwnd) = match &self.backend {
+            LeaseBackend::Native {
+                session, overlay, ..
+            } => (
+                std::sync::Arc::clone(session),
+                overlay.clone(),
+                self.target.window_id,
+            ),
+            LeaseBackend::Sidecar { .. } => bail!("run_native_reflex requires native lease"),
+        };
+        if crate::platform::foreground_hwnd() != Some(hwnd) {
+            return Err(FocusLeft {
+                input_maybe_sent: false,
+            }
+            .into());
+        }
+        tokio::task::spawn_blocking(move || -> Result<T> {
+            let mut sess = session
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native session lock poisoned"))?;
+            let result = f(&mut sess, overlay.clone(), hwnd);
+            let _ = sess.execute(&dcc_cua_sdk::native::NativeAction::ReleaseAllHeld, None);
+            if let Some(ref ov) = overlay {
+                let interrupted = sess.human_interrupted()
+                    || result.as_ref().is_err_and(|e| e.is::<HumanTakeover>());
+                ov.on_gesture_finished(interrupted);
+            }
+            result
+        })
+        .await?
+    }
+
     #[cfg(windows)]
     pub fn take_native_post_frame(
         &mut self,
@@ -2832,11 +3213,18 @@ impl Lease {
                         op == "activate",
                         "unsupported native window operation `{op}`"
                     );
+                    let target_hwnd = self.target.window_id;
                     let fg = tokio::task::spawn_blocking(move || {
                         let sess = session
                             .lock()
                             .map_err(|_| anyhow::anyhow!("native session lock poisoned"))?;
-                        sess.activate().map_err(|e| anyhow::anyhow!(e.to_string()))
+                        let ok = sess
+                            .activate()
+                            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        if ok || crate::platform::foreground_hwnd() == Some(target_hwnd) {
+                            return Ok::<bool, anyhow::Error>(true);
+                        }
+                        Ok(surface_hwnd_win32(target_hwnd))
                     })
                     .await??;
                     return Ok(json!({
@@ -2916,6 +3304,13 @@ impl Lease {
                 }
             };
             let exec_res = sess.execute(&native_action, Some(&mut cb));
+            if let Some(ref ov) = overlay {
+                let interrupted = matches!(
+                    exec_res,
+                    Err(dcc_cua_sdk::native::NativeSessionError::HumanInterrupted)
+                ) || sess.human_interrupted();
+                ov.on_gesture_finished(interrupted);
+            }
             match exec_res {
                 Ok(receipt) => {
                     let post = if capture_after {
@@ -3341,5 +3736,110 @@ mod tests {
         let wx = tray_process_aliases("wechat");
         assert!(wx.iter().any(|a| a == "weixin"));
         assert!(wx.iter().any(|a| a == "wechat"));
+    }
+
+    use rstest::{fixture, rstest};
+
+    #[fixture]
+    fn main_im_window() -> Target {
+        Target {
+            pid: 4200,
+            window_id: 1001,
+            title: "微信".into(), // i18n-allow
+            app_name: "Weixin.exe".into(),
+            class_name: "Qt673QWindowIcon".into(),
+            owner_window_id: None,
+            bounds: Some(WindowBounds {
+                x: Some(120),
+                y: Some(80),
+                width: 980,
+                height: 680,
+            }),
+            is_foreground: true,
+            minimized: false,
+        }
+    }
+
+    type SubwindowCase<'a> = (
+        u32,
+        u64,
+        &'a str,
+        &'a str,
+        &'a str,
+        Option<u64>,
+        (u32, u32),
+        bool,
+    );
+
+    #[rstest]
+    #[case::same_pid_settings_dialog(
+        (4200, 1002, "设置", "Weixin.exe", "Qt673QWindowIcon", None, (560, 480), false),
+        true
+    )]
+    #[case::owned_os_file_picker(
+        (4200, 1003, "打开", "Weixin.exe", "#32770", Some(1001), (720, 500), false),
+        true
+    )]
+    #[case::companion_family_window(
+        (4201, 1004, "图片查看", "WeChat.exe", "ImagePreviewWnd", None, (640, 520), false),
+        true
+    )]
+    #[case::tiny_popup_menu_stays_composited(
+        (4200, 1005, "", "Weixin.exe", "Qt673QWindowPopupSaveBits", Some(1001), (132, 196), false),
+        false
+    )]
+    #[case::minimized_dialog_ignored(
+        (4200, 1006, "设置", "Weixin.exe", "Qt673QWindowIcon", None, (560, 480), true),
+        false
+    )]
+    #[case::unrelated_foreign_app_rejected(
+        (8899, 2001, "无标题 - 记事本", "notepad.exe", "Notepad", None, (800, 600), false),
+        false
+    )]
+    fn related_subwindow_follows_settings_dialogs_and_filters_menus_or_foreign_apps(
+        main_im_window: Target,
+        #[case] spec: SubwindowCase<'_>,
+        #[case] expected: bool,
+    ) {
+        let (pid, hwnd, title, app_name, class_name, owner, size, minimized) = spec;
+        let candidate = Target {
+            pid,
+            window_id: hwnd,
+            title: title.into(),
+            app_name: app_name.into(),
+            class_name: class_name.into(),
+            owner_window_id: owner,
+            bounds: Some(WindowBounds {
+                x: Some(200),
+                y: Some(140),
+                width: size.0,
+                height: size.1,
+            }),
+            is_foreground: true,
+            minimized,
+        };
+        assert_eq!(
+            is_related_subwindow(&main_im_window, &candidate, &[]),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::wechat("微信", &["weixin", "wechat"])]
+    #[case::qidian("企点", &["qidian", "qqqidian"])]
+    #[case::feishu("飞书", &["feishu", "lark"])]
+    #[case::dingtalk("钉钉", &["dingtalk", "dingtalklauncher"])]
+    #[case::qq("QQ", &["qq", "qqnt"])]
+    fn tray_aliases_cover_mainstream_im_families(
+        #[case] spoken: &str,
+        #[case] expected_stems: &[&str],
+    ) {
+        let aliases = tray_process_aliases(spoken);
+        for stem in expected_stems {
+            assert!(
+                aliases.iter().any(|a| a == stem),
+                "missing stem `{stem}` for `{spoken}` in {aliases:?}"
+            );
+        }
     }
 }

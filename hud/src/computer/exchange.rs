@@ -527,6 +527,7 @@ pub(crate) async fn run(
         observe_only: false,
         goal: text,
         exchange: None,
+        parent_targets: Vec::new(),
     };
     let mut total = 0;
     let mut report = Vec::new();

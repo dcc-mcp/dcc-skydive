@@ -103,8 +103,8 @@ pub(crate) fn estimate_local_patch_shift(
     let search_anchor = |[ax, ay]: [u16; 2]| -> Option<(f32, f32, f32, f32)> {
         const HALF_W: i32 = 24;
         const HALF_H: i32 = 16;
-        const SEARCH_X: i32 = 56;
-        const SEARCH_Y: i32 = 10;
+        const SEARCH_X: i32 = 84;
+        const SEARCH_Y: i32 = 12;
 
         let cx = ((f32::from(ax) * SERVO_W as f32) / sw_f).round() as i32;
         let cy = ((f32::from(ay) * SERVO_H as f32) / sh_f).round() as i32;
@@ -194,22 +194,20 @@ pub(crate) fn estimate_local_patch_shift(
                 (imp1 + imp2) * 0.5,
                 (sad1 + sad2) * 0.5,
             )
-        } else if imp1 >= imp2 && imp1 >= 0.52 && sad1 <= 24.0 {
-            (dx1, dy1, imp1, sad1)
-        } else if imp2 >= 0.52 && sad2 <= 24.0 {
-            (dx2, dy2, imp2, sad2)
         } else {
+            // Discordant endpoints (e.g. repetitive mountain/iceberg peaks) must NOT
+            // corrupt a planned stroke with an outlier single-patch jump.
             return None;
         }
     } else {
         let (dx1, dy1, imp1, sad1) = matches[0];
-        if anchors.len() >= 2 && (imp1 < 0.50 || sad1 > 24.0) {
+        if anchors.len() >= 2 && (imp1 < 0.60 || sad1 > 16.0) {
             return None;
         }
         (dx1, dy1, imp1, sad1)
     };
 
-    let mut dx = dx_f.round() as i32;
+    let dx = dx_f.round() as i32;
     let mut dy = dy_f.round() as i32;
     // Suppress tiny 1-grid-cell vertical jitter during pure horizontal pans.
     if dx.abs() >= 16 && dy.abs() <= 6 {
@@ -218,11 +216,13 @@ pub(crate) fn estimate_local_patch_shift(
     if dx.abs() < 8 && dy.abs() < 6 {
         return None;
     }
-    // Clamp extreme outlier shifts (> 25% of frame width or > 15% of height).
-    let max_dx = (sw as i32 / 4).max(16);
-    let max_dy = (sh as i32 * 3 / 20).max(12);
-    dx = dx.clamp(-max_dx, max_dx);
-    dy = dy.clamp(-max_dy, max_dy);
+    // Reject extreme outlier shifts (> 11% of frame width or > 8% of height) so
+    // repetitive background textures never displace a stroke by 130+ px.
+    let max_dx = (sw as i32 * 11 / 100).max(96);
+    let max_dy = (sh as i32 * 8 / 100).max(24);
+    if dx.abs() > max_dx || dy.abs() > max_dy || best_sad > 18.0 {
+        return None;
+    }
     Some(VisualServoShift {
         dx,
         dy,

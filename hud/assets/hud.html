@@ -64,6 +64,17 @@
         <span class="fieldIcon" data-icon="globe" title="Language" data-i18n-title="common.language.label"></span>
         <select id="language" class="grow" aria-label="Language" data-i18n-aria-label="common.language.label"><option value="auto" data-i18n="common.language.auto">Follow system</option><option value="en" data-i18n="common.language.en">English</option><option value="zh-CN" data-i18n="common.language.zh-CN">Simplified Chinese</option></select>
       </div>
+      <div class="row settingsRow" id="speakerFocusRow">
+        <span class="fieldIcon" data-icon="wave" title="Speaker Focus" data-i18n-title="ui.speaker_focus.label"></span>
+        <select id="speakerFocus" class="grow" aria-label="Speaker Focus" data-i18n-aria-label="ui.speaker_focus.label">
+          <option value="adaptive" data-i18n="ui.speaker_focus.adaptive">Focus · Adaptive</option>
+          <option value="strict_owner" data-i18n="ui.speaker_focus.strict_owner">Focus · Strict Voiceprint</option>
+          <option value="off" data-i18n="ui.speaker_focus.off">Focus · Off</option>
+        </select>
+        <button id="enrollVoiceprint" class="icon toolIcon" data-icon="mic" title="Enroll voiceprint (2.6s)" data-i18n-title="ui.speaker_focus.enroll"></button>
+        <button id="clearVoiceprint" class="icon toolIcon" data-icon="close" title="Clear voiceprint" data-i18n-title="ui.speaker_focus.clear" hidden></button>
+      </div>
+      <small id="speakerFocusHint" class="metaChip"></small>
       <button id="configure" class="modelCard" title="Voice &amp; execution" data-i18n-title="ui.picker.default">
         <div class="row modelCardTop">
           <span class="cardIcon" data-icon="cpu"></span>

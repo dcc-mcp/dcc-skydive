@@ -45,7 +45,7 @@ impl JpegProfile {
         match self {
             Self::Standard => (1024, &[68, 56, 44], 180_000),
             Self::WeakNetwork => (1024, &[58, 46, 38], 120_000),
-            Self::LiveFast => (1024, &[64, 52, 42], 110_000),
+            Self::LiveFast => (1024, &[62, 50, 40], 96_000),
             Self::FastRoi => (640, &[58, 46, 36], 60_000),
         }
     }
@@ -90,7 +90,7 @@ pub(super) struct Frame {
 /// chronological order aligned to the shared session clock (`session_started`).
 pub(super) struct FilmstripRing {
     session_started: Instant,
-    entries: VecDeque<(Frame, Instant)>,
+    entries: VecDeque<(Frame, Instant, bool)>,
 }
 
 impl Default for FilmstripRing {
@@ -102,9 +102,9 @@ impl Default for FilmstripRing {
 impl FilmstripRing {
     const MAX_BUFFER: usize = 24;
     const MAX_ENTRIES: usize = 6;
-    const MAX_AGE: Duration = Duration::from_secs(14);
-    const MIN_INTER_CHANGE: f32 = 0.036;
-    const MIN_CURRENT_CHANGE: f32 = 0.038;
+    const MAX_AGE: Duration = Duration::from_secs(18);
+    const MIN_INTER_CHANGE: f32 = 0.045;
+    const MIN_CURRENT_CHANGE: f32 = 0.055;
 
     pub fn new(session_started: Instant) -> Self {
         Self {
@@ -113,57 +113,124 @@ impl FilmstripRing {
         }
     }
 
+    pub fn has_pinned(&self) -> bool {
+        self.entries.iter().any(|(_, _, pinned)| *pinned)
+    }
+
     pub fn observe(&mut self, candidate: Frame, reference: &Frame) -> bool {
+        self.observe_inner(candidate, reference, false)
+    }
+
+    /// Force-pin a high-priority cross-modal keyframe (e.g., right at desktop
+    /// speech onset) so brief visual call/alert banners paired with audio are
+    /// never dropped or decimated out of `TEMPORAL_FILMSTRIP`.
+    pub fn observe_pinned(&mut self, candidate: Frame, reference: &Frame) -> bool {
+        self.observe_inner(candidate, reference, true)
+    }
+
+    fn observe_inner(&mut self, candidate: Frame, reference: &Frame, pinned: bool) -> bool {
         if !candidate.same_window(reference) {
             self.entries.clear();
             return false;
         }
-        let anchor = self.entries.back().map(|(f, _)| f).unwrap_or(reference);
-        if anchor.change_ratio(&candidate) < Self::MIN_INTER_CHANGE {
+        let anchor = self.entries.back().map(|(f, _, _)| f).unwrap_or(reference);
+        if !pinned && anchor.change_ratio(&candidate) < Self::MIN_INTER_CHANGE {
             return false;
         }
-        self.entries.push_back((candidate, Instant::now()));
+        self.entries.push_back((candidate, Instant::now(), pinned));
         while self.entries.len() > Self::MAX_BUFFER {
-            self.entries.pop_front();
+            if let Some(unpinned_idx) = self.entries.iter().position(|(_, _, p)| !*p) {
+                self.entries.remove(unpinned_idx);
+            } else {
+                self.entries.pop_front();
+            }
         }
         true
     }
 
-    /// Non-destructively sample up to `MAX_ENTRIES` (6) evenly-spread distinct
-    /// keyframes from the rolling `MAX_AGE` (14 s) history, returning
-    /// `(frame, session_ms, age_ms)` so earlier transient frames remain visible
-    /// across subsequent decision turns aligned to `APP_AUDIO_TRANSCRIPT`.
-    pub fn take_for_upload(&mut self, current: &Frame) -> Vec<(Frame, u64, u64)> {
+    /// Sample up to `max_slots` distinct keyframes from the rolling history,
+    /// prioritizing speech-pinned keyframes first, and drain consumed unpinned
+    /// frames so consecutive fast interactive turns never re-upload stale tiles.
+    pub fn take_for_upload_bounded(
+        &mut self,
+        current: &Frame,
+        max_slots: usize,
+        drain_unpinned: bool,
+    ) -> Vec<(Frame, u64, u64)> {
         let now = Instant::now();
-        self.entries.retain(|(frame, captured_at)| {
+        self.entries.retain(|(frame, captured_at, _)| {
             now.saturating_duration_since(*captured_at) <= Self::MAX_AGE
                 && frame.same_window(current)
         });
-        let valid: Vec<(Frame, u64, u64)> = self
+        let valid: Vec<(Frame, u64, u64, bool)> = self
             .entries
             .iter()
-            .filter_map(|(frame, captured_at)| {
-                if frame.change_ratio(current) < Self::MIN_CURRENT_CHANGE {
+            .filter_map(|(frame, captured_at, pinned)| {
+                if !*pinned && frame.change_ratio(current) < Self::MIN_CURRENT_CHANGE {
                     return None;
                 }
                 let age = now.saturating_duration_since(*captured_at);
                 let session_ms = captured_at
                     .saturating_duration_since(self.session_started)
                     .as_millis() as u64;
-                Some((frame.clone(), session_ms, age.as_millis() as u64))
+                Some((frame.clone(), session_ms, age.as_millis() as u64, *pinned))
             })
             .collect();
-        if valid.len() <= Self::MAX_ENTRIES {
-            return valid;
+        if drain_unpinned {
+            // Once speech-pinned keyframes have been uploaded to the VLM once,
+            // consume them so subsequent live turns stay crisp single-frame
+            // requests instead of re-uploading stale 6-tile composites for 18s.
+            self.entries.clear();
         }
-        // Even temporal decimation keeping both the earliest and latest frames.
-        let n = valid.len();
-        let mut picked = Vec::with_capacity(Self::MAX_ENTRIES);
-        for slot in 0..Self::MAX_ENTRIES {
-            let idx = (slot * (n - 1)) / (Self::MAX_ENTRIES - 1);
-            picked.push(valid[idx].clone());
+        let cap = max_slots.clamp(1, Self::MAX_ENTRIES);
+        if valid.len() <= cap {
+            return valid.into_iter().map(|(f, s, a, _)| (f, s, a)).collect();
         }
-        picked
+        let mut keep = vec![false; valid.len()];
+        let pinned_indices: Vec<usize> = valid
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, _, _, p))| p.then_some(i))
+            .collect();
+        let max_pinned = cap.div_ceil(2);
+        for &idx in pinned_indices.iter().rev().take(max_pinned) {
+            keep[idx] = true;
+        }
+        let mut kept_count = keep.iter().filter(|&&b| b).count();
+        let remaining = cap.saturating_sub(kept_count);
+        if remaining > 0 {
+            let n = valid.len();
+            for slot in 0..remaining {
+                let idx = if remaining == 1 {
+                    n - 1
+                } else {
+                    (slot * (n - 1)) / (remaining - 1)
+                };
+                if !keep[idx] {
+                    keep[idx] = true;
+                    kept_count += 1;
+                }
+            }
+            for idx in (0..n).rev() {
+                if kept_count >= cap {
+                    break;
+                }
+                if !keep[idx] {
+                    keep[idx] = true;
+                    kept_count += 1;
+                }
+            }
+        }
+        valid
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (f, s, a, _))| keep[i].then_some((f, s, a)))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn take_for_upload(&mut self, current: &Frame) -> Vec<(Frame, u64, u64)> {
+        self.take_for_upload_bounded(current, Self::MAX_ENTRIES, false)
     }
 
     pub fn clear(&mut self) {
@@ -231,8 +298,33 @@ impl RoiCrop {
             | Step::Click { point, .. }
             | Step::DoubleClick { point }
             | Step::RightClick { point }
-            | Step::Scroll { point, .. } => {
+            | Step::Scroll { point, .. }
+            | Step::TrackFollow { point, .. } => {
                 *point = self.map_point_from_space(*point, space);
+            }
+            Step::TrackHold { point, targets, .. } => {
+                *point = self.map_point_from_space(*point, space);
+                for t in targets {
+                    t.point = self.map_point_from_space(t.point, space);
+                }
+            }
+            Step::HoldUntil { rect, .. } => {
+                let p1 = self.map_point_from_space([rect[0], rect[1]], space);
+                let p2 = self.map_point_from_space([rect[2], rect[3]], space);
+                *rect = [p1[0], p1[1], p2[0].max(p1[0] + 1), p2[1].max(p1[1] + 1)];
+            }
+            Step::WatchTriggers { triggers, .. } => {
+                for t in triggers {
+                    let p1 = self.map_point_from_space([t.rect[0], t.rect[1]], space);
+                    let p2 = self.map_point_from_space([t.rect[2], t.rect[3]], space);
+                    t.rect = [p1[0], p1[1], p2[0].max(p1[0] + 1), p2[1].max(p1[1] + 1)];
+                }
+            }
+            Step::WatchLanes { hit_y, lanes, .. } => {
+                *hit_y = self.map_point_from_space([0, *hit_y], space)[1];
+                for (lx, _) in lanes {
+                    *lx = self.map_point_from_space([*lx, 0], space)[0];
+                }
             }
             Step::Drag { from, to, .. } => {
                 *from = self.map_point_from_space(*from, space);
@@ -253,9 +345,93 @@ impl RoiCrop {
     }
 }
 
+/// Enumerate visible same-PID floating popup / menu / dropdown HWNDs (such as
+/// WeChat's `≡` hamburger menu -> `设置`, right-click context menus, or contact
+/// search dropdowns) sitting ABOVE `main_hwnd` in Win32 Z-order and intersecting
+/// `main_rect`. Returns their physical screen rects `[x, y, w, h]` in top-to-bottom
+/// Z-order. Costs `< 0.1 ms` and returns empty on normal frames with no popup open.
+#[cfg(windows)]
+fn find_same_pid_foreground_popups(pid: u32, main_hwnd: u64, main_rect: [i32; 4]) -> Vec<[i32; 4]> {
+    use windows_sys::{
+        Win32::{
+            Foundation::{HWND, LPARAM, RECT},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            },
+        },
+        core::BOOL,
+    };
+
+    if pid == 0 || main_hwnd == 0 || main_rect[2] <= 0 || main_rect[3] <= 0 {
+        return Vec::new();
+    }
+    if crate::platform::foreground_hwnd() != Some(main_hwnd) {
+        return Vec::new();
+    }
+
+    struct Ctx {
+        pid: u32,
+        main_hwnd: u64,
+        main_rect: [i32; 4],
+        popups: Vec<[i32; 4]>,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        let id = hwnd as usize as u64;
+        if id == ctx.main_hwnd {
+            return 0; // Reached main window; everything below is behind it in Z-order.
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
+            return 1;
+        }
+        let mut w_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut w_pid) };
+        if w_pid != ctx.pid {
+            return 1;
+        }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+            return 1;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w < 20 || h < 20 {
+            return 1;
+        }
+        let [mx, my, mw, mh] = ctx.main_rect;
+        let ix1 = rc.left.max(mx);
+        let iy1 = rc.top.max(my);
+        let ix2 = rc.right.min(mx + mw);
+        let iy2 = rc.bottom.min(my + mh);
+        if ix2 - ix1 >= 12 && iy2 - iy1 >= 12 && ctx.popups.len() < 6 {
+            ctx.popups.push([ix1, iy1, ix2 - ix1, iy2 - iy1]);
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        pid,
+        main_hwnd,
+        main_rect,
+        popups: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(visit), (&raw mut ctx) as LPARAM);
+    }
+    ctx.popups
+}
+
 impl Frame {
     #[cfg(windows)]
     async fn from_native(
+        pid: u32,
+        main_hwnd: u64,
         id: String,
         title: String,
         raw: dcc_cua_sdk::native::NativeCapturedFrame,
@@ -281,6 +457,60 @@ impl Frame {
                 dst[2] = src[0];
                 dst[3] = 255;
             }
+            // Single-HWND WGC does not include separate top-level `WS_POPUP` menu
+            // windows (e.g. WeChat `≡` -> `设置` menu, right-click menus, dropdowns).
+            // Composite any active same-PID foreground popups onto `rgba`.
+            let popups = find_same_pid_foreground_popups(pid, main_hwnd, rect);
+            if !popups.is_empty()
+                && rect[2] > 0
+                && rect[3] > 0
+                && let Ok(desk) = dcc_cua_sdk::native::capture_desktop_frame()
+            {
+                let [dx, dy, dw, dh] = desk.bounds;
+                let desk_need = (desk.width as usize)
+                    .saturating_mul(desk.height as usize)
+                    .saturating_mul(4);
+                if dw > 0 && dh > 0 && desk.bgra.len() >= desk_need {
+                    for &[px, py, pw, ph] in popups.iter().rev() {
+                        for sy in py..(py + ph) {
+                            let fx = ((i64::from(sy - rect[1]) * i64::from(size[1]))
+                                / i64::from(rect[3])) as i32;
+                            let dsy = ((i64::from(sy - dy) * i64::from(desk.height))
+                                / i64::from(dh)) as i32;
+                            if fx < 0
+                                || fx >= size[1] as i32
+                                || dsy < 0
+                                || dsy >= desk.height as i32
+                            {
+                                continue;
+                            }
+                            for sx in px..(px + pw) {
+                                let wx = ((i64::from(sx - rect[0]) * i64::from(size[0]))
+                                    / i64::from(rect[2]))
+                                    as i32;
+                                let dsx = ((i64::from(sx - dx) * i64::from(desk.width))
+                                    / i64::from(dw))
+                                    as i32;
+                                if wx < 0
+                                    || wx >= size[0] as i32
+                                    || dsx < 0
+                                    || dsx >= desk.width as i32
+                                {
+                                    continue;
+                                }
+                                let s_off =
+                                    ((dsy as usize) * (desk.width as usize) + (dsx as usize)) * 4;
+                                let d_off =
+                                    ((fx as usize) * (size[0] as usize) + (wx as usize)) * 4;
+                                rgba[d_off] = desk.bgra[s_off + 2];
+                                rgba[d_off + 1] = desk.bgra[s_off + 1];
+                                rgba[d_off + 2] = desk.bgra[s_off];
+                                rgba[d_off + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
             let buf = image::RgbaImage::from_raw(size[0], size[1], rgba)
                 .context("construct RGBA image from native WGC frame")?;
             Ok(DynamicImage::ImageRgba8(buf))
@@ -298,8 +528,9 @@ impl Frame {
     pub async fn read(lease: &mut Lease) -> Result<Self> {
         #[cfg(windows)]
         if lease.is_native() {
+            let (pid, hwnd) = (lease.target.pid, lease.target.window_id);
             let (id, title, raw) = lease.grab_native_frame().await?;
-            return Self::from_native(id, title, raw).await;
+            return Self::from_native(pid, hwnd, id, title, raw).await;
         }
         let state = lease.frame().await?;
         Self::decode_state(&lease.target, state).await
@@ -319,8 +550,9 @@ impl Frame {
         let _ = (live_surface, is_click, is_final_substep);
         #[cfg(windows)]
         if lease.is_native() {
+            let (pid, hwnd) = (lease.target.pid, lease.target.window_id);
             let mut image = if let Some((id, title, raw)) = lease.take_native_post_frame() {
-                Self::from_native(id, title, raw).await?
+                Self::from_native(pid, hwnd, id, title, raw).await?
             } else {
                 Self::read(lease).await?
             };
@@ -358,10 +590,10 @@ impl Frame {
                 }
             } else {
                 // EchoCUA-inspired adaptive post-action visual stabilization:
-                // probe early (45 ms) so instant desktop UI clicks return immediately,
-                // yet still allow CSS/modal transitions (~205 ms total) to start before
-                // settling in crisp 55 ms ticks until painting stabilizes (`delta < 0.010`).
-                for probe_ms in [45u64, 65, 95] {
+                // probe early (30 ms) so instant desktop UI clicks return immediately,
+                // yet still allow CSS/modal transitions (~145 ms total) to start before
+                // settling in crisp 40 ms ticks until painting stabilizes (`delta < 0.010`).
+                for probe_ms in [30u64, 50, 65] {
                     if previous.change_ratio(&image) >= 0.02 {
                         break;
                     }
@@ -369,8 +601,8 @@ impl Frame {
                     image = Self::read(lease).await?;
                 }
                 if previous.change_ratio(&image) >= 0.02 {
-                    for _ in 0..5 {
-                        tokio::time::sleep(Duration::from_millis(55)).await;
+                    for _ in 0..4 {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
                         let Ok(next) = Self::read(lease).await else {
                             break;
                         };
@@ -499,20 +731,24 @@ impl Frame {
         marker: Option<PointerMarker>,
         actors: Vec<super::motion::TrackedActor>,
     ) -> tokio::task::JoinHandle<Result<(String, [u32; 2])>> {
-        self.spawn_jpeg_with_filmstrip(profile, marker, actors, Vec::new())
+        let h = self.spawn_jpeg_with_filmstrip(profile, marker, actors, Vec::new());
+        tokio::spawn(async move {
+            let (b64, main_dims, _) = h.await??;
+            Ok((b64, main_dims))
+        })
     }
 
-    /// Encode the full frame with optional overlays plus 1-3 intermediate
+    /// Encode the full frame with optional overlays plus 1-6 intermediate
     /// keyframes composited BELOW the main frame (`y >= main_h`) so transient
     /// cards/briefings stay readable with ZERO coordinate shift on the main frame.
-    /// Always returns `(base64_jpeg, [main_width, main_height])`.
+    /// Returns `(base64_jpeg, [main_width, main_height], composite_jpeg_height)`.
     pub fn spawn_jpeg_with_filmstrip(
         &self,
         profile: JpegProfile,
         marker: Option<PointerMarker>,
         actors: Vec<super::motion::TrackedActor>,
         filmstrip: Vec<(Frame, u64, u64)>,
-    ) -> tokio::task::JoinHandle<Result<(String, [u32; 2])>> {
+    ) -> tokio::task::JoinHandle<Result<(String, [u32; 2], u32)>> {
         let image = Arc::clone(&self.image);
         let size = self.size;
         let strip_sources: Vec<(Arc<DynamicImage>, u64)> = filmstrip
@@ -655,6 +891,44 @@ impl Frame {
         !diff_bytes_exceeds(self.image.as_bytes(), fresh.image.as_bytes(), 2048)
             || self.change_ratio(fresh) <= 0.02
     }
+    /// Detect cold-painted / uninitialized uniform solid viewports (e.g., a
+    /// freshly spawned Chromium/Electron/DCC GPU surface rendering flat black
+    /// or gray before its first swapchain present). Skips the top 56 px
+    /// titlebar and 12 px borders so standard window chrome does not mask a
+    /// blank client area.
+    pub(super) fn is_uniform_blank(&self) -> bool {
+        let [w, h] = self.size;
+        if w < 120 || h < 120 {
+            return false;
+        }
+        let x0 = 12u32.min(w / 4);
+        let x1 = w.saturating_sub(12).max(x0 + 1);
+        let y0 = 56u32.min(h / 3);
+        let y1 = h.saturating_sub(12).max(y0 + 1);
+        let cx = (x0 + x1) / 2;
+        let cy = (y0 + y1) / 2;
+        let ref_px = self.image.get_pixel(cx, cy).0;
+        let mut same = 0u32;
+        let mut total = 0u32;
+        const GX: u32 = 16;
+        const GY: u32 = 10;
+        for gy in 0..GY {
+            let y = y0 + (gy * (y1 - y0)) / GY;
+            for gx in 0..GX {
+                let x = x0 + (gx * (x1 - x0)) / GX;
+                let p = self.image.get_pixel(x, y).0;
+                let diff = i32::from(p[0]).abs_diff(i32::from(ref_px[0]))
+                    + i32::from(p[1]).abs_diff(i32::from(ref_px[1]))
+                    + i32::from(p[2]).abs_diff(i32::from(ref_px[2]));
+                if diff <= 12 {
+                    same += 1;
+                }
+                total += 1;
+            }
+        }
+        total > 0 && (same as f32 / total as f32) >= 0.96
+    }
+
     pub(super) fn same_window(&self, other: &Self) -> bool {
         self.size == other.size && self.title == other.title && self.rect == other.rect
     }
@@ -697,6 +971,109 @@ impl Frame {
         }
         Ok(prior)
     }
+    /// Capture a sparse RGB template from this frame at `point` (mapped from
+    /// `space`) so 60 Hz visual trackers (`track_follow`, `track_hold`) can
+    /// immediately re-locate an object that moved during VLM inference.
+    pub fn capture_sparse_patch(
+        &self,
+        point: [u16; 2],
+        space: [u32; 2],
+        radius: i32,
+        step: i32,
+    ) -> super::reflex::SparseTemplate {
+        let sw = space[0].max(2);
+        let sh = space[1].max(2);
+        let tw = self.size[0].max(2);
+        let th = self.size[1].max(2);
+        let cx = (((u64::from(u32::from(point[0]).min(sw - 1)) * u64::from(tw)
+            + u64::from(sw / 2))
+            / u64::from(sw))
+        .min(u64::from(tw - 1))) as i32;
+        let cy = (((u64::from(u32::from(point[1]).min(sh - 1)) * u64::from(th)
+            + u64::from(sh / 2))
+            / u64::from(sh))
+        .min(u64::from(th - 1))) as i32;
+        let mut points = Vec::new();
+        let mut dy = -radius;
+        while dy <= radius {
+            let py = (cy + dy).clamp(0, th as i32 - 1) as u32;
+            let mut dx = -radius;
+            while dx <= radius {
+                let px = (cx + dx).clamp(0, tw as i32 - 1) as u32;
+                let p = self.image.get_pixel(px, py);
+                points.push((dx, dy, [p[0], p[1], p[2]]));
+                dx += step;
+            }
+            dy += step;
+        }
+        super::reflex::SparseTemplate { points }
+    }
+
+    /// Sample the dominant saturated outer-rim accent RGB `[R, G, B]` of a UI
+    /// capsule directly from this exact VLM decision frame (`t = 0`), preventing
+    /// mid-inference L4/L5 row swaps from corrupting target-to-color bindings.
+    pub fn capture_capsule_accent(&self, point: [u16; 2], space: [u32; 2]) -> Option<[u8; 3]> {
+        let sw = space[0].max(2);
+        let sh = space[1].max(2);
+        let tw = self.size[0].max(2) as i32;
+        let th = self.size[1].max(2) as i32;
+        let cx = (((u64::from(u32::from(point[0]).min(sw - 1)) * u64::from(tw as u32)
+            + u64::from(sw / 2))
+            / u64::from(sw))
+        .min(u64::from(tw as u32 - 1))) as i32;
+        let cy = (((u64::from(u32::from(point[1]).min(sh - 1)) * u64::from(th as u32)
+            + u64::from(sh / 2))
+            / u64::from(sh))
+        .min(u64::from(th as u32 - 1))) as i32;
+        let mut rs = Vec::new();
+        let mut gs = Vec::new();
+        let mut bs = Vec::new();
+        let mut sample = |dx: i32, dy: i32| {
+            let px = (cx + dx).clamp(0, tw - 1) as u32;
+            let py = (cy + dy).clamp(0, th - 1) as u32;
+            let p = self.image.get_pixel(px, py);
+            let (r, g, b) = (p[0], p[1], p[2]);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c >= 120 && max_c.saturating_sub(min_c) >= 20 {
+                rs.push(r);
+                gs.push(g);
+                bs.push(b);
+            }
+        };
+        for dy in [-36, -30, -24, -18, 18, 24, 30, 36] {
+            for dx in [-72, -54, -36, -18, 0, 18, 36, 54, 72] {
+                sample(dx, dy);
+            }
+        }
+        for dy in [-12, 0, 12] {
+            for dx in [-102, -88, -76, 76, 88, 102] {
+                sample(dx, dy);
+            }
+        }
+        if rs.len() < 6 {
+            return None;
+        }
+        rs.sort_unstable();
+        gs.sort_unstable();
+        bs.sort_unstable();
+        let mid = rs.len() / 2;
+        Some([rs[mid], gs[mid], bs[mid]])
+    }
+
+    /// Build a compact downscaled BGRA replay snapshot (`~450–550 px` wide)
+    /// directly from this already-decoded frame so VLM-latency visual replay
+    /// starts on the exact pixels the model observed (`frame 0`).
+    #[cfg(windows)]
+    pub fn to_think_replay_frame(
+        &self,
+        captured_at: std::time::Instant,
+    ) -> super::reflex::ThinkReplayFrame {
+        let rgba = self.image.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        super::reflex::ThinkReplayFrame::from_rgba_downsampled(captured_at, w, h, rgba.as_raw())
+    }
+
     pub fn changed(&self, other: &Self) -> bool {
         self.size != other.size
             || self.image.color() != other.image.color()
@@ -943,7 +1320,8 @@ fn encode_jpeg_with_overlays(
     marker: Option<&PointerMarker>,
     actors: &[super::motion::TrackedActor],
 ) -> Result<(String, [u32; 2])> {
-    encode_jpeg_with_filmstrip(image, size, profile, marker, actors, &[])
+    let (b64, dims, _) = encode_jpeg_with_filmstrip(image, size, profile, marker, actors, &[])?;
+    Ok((b64, dims))
 }
 
 fn encode_jpeg_with_filmstrip(
@@ -953,7 +1331,7 @@ fn encode_jpeg_with_filmstrip(
     marker: Option<&PointerMarker>,
     actors: &[super::motion::TrackedActor],
     filmstrip: &[(Arc<DynamicImage>, u64)],
-) -> Result<(String, [u32; 2])> {
+) -> Result<(String, [u32; 2], u32)> {
     let (max_edge, qualities, base_budget) = profile.limits();
     let resized_owned;
     let source: &DynamicImage = if size[0].max(size[1]) > max_edge {
@@ -987,27 +1365,34 @@ fn encode_jpeg_with_filmstrip(
         (main_rgb, base_budget)
     } else {
         composite_owned = append_filmstrip_below(main_rgb, filmstrip);
-        let extra = if filmstrip.len() > 3 { 85_000 } else { 55_000 };
-        (&composite_owned, (base_budget + extra).min(275_000))
+        let extra = if filmstrip.len() > 6 {
+            115_000
+        } else if filmstrip.len() > 3 {
+            85_000
+        } else {
+            55_000
+        };
+        (&composite_owned, (base_budget + extra).min(310_000))
     };
+    let composite_h = encode_target.height();
     let mut smallest = None;
     for &quality in qualities {
         let mut bytes = Vec::with_capacity(budget.min(262_144));
         JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(encode_target)?;
         if bytes.len() <= budget {
-            return Ok((STANDARD.encode(bytes), main_dims));
+            return Ok((STANDARD.encode(bytes), main_dims, composite_h));
         }
         if bytes.len() <= 1_048_576 {
             smallest = Some(bytes);
         }
     }
     if let Some(bytes) = smallest {
-        return Ok((STANDARD.encode(bytes), main_dims));
+        return Ok((STANDARD.encode(bytes), main_dims, composite_h));
     }
     anyhow::bail!("{}", tr!("computer.frame_encode_too_large"))
 }
 
-/// Composite 1-6 chronological intermediate keyframes (1x1..3 or 2x3 grid)
+/// Composite 1-10 chronological intermediate keyframes (1x1..3, 2x3, 2x4, or 2x5 grid)
 /// strictly BELOW `main_rgb`, preserving `main_rgb`'s exact `(0..main_w, 0..main_h)`
 /// coordinate space and stamping each tile with its absolute session timestamp `t=X.Xs`.
 fn append_filmstrip_below(
@@ -1017,13 +1402,27 @@ fn append_filmstrip_below(
     let mw = main_rgb.width();
     let mh = main_rgb.height();
     let count = filmstrip.len().min(FilmstripRing::MAX_ENTRIES) as u32;
-    let cols = count.clamp(1, 3);
+    let cols = if count <= 3 {
+        count.max(1)
+    } else if count <= 6 {
+        3
+    } else if count <= 8 {
+        4
+    } else {
+        5
+    };
     let rows = count.div_ceil(cols).max(1);
     let divider_h = 6u32;
     let pad = 6u32;
     let slot_w = (mw.saturating_sub(pad * (cols + 1)) / cols).max(32);
     let aspect_h = ((u64::from(slot_w) * u64::from(mh)) / u64::from(mw.max(1))) as u32;
-    let max_tile_h = if rows > 1 { 164 } else { 196 };
+    let max_tile_h = if cols >= 5 {
+        136
+    } else if rows > 1 {
+        164
+    } else {
+        196
+    };
     let tile_h = aspect_h.clamp(72, max_tile_h);
     let strip_h = rows * tile_h + pad * (rows + 1);
     let total_h = mh + divider_h + strip_h;
@@ -1413,7 +1812,7 @@ mod tests {
         let base_img = image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 30, 50, 255]));
         let base = Frame {
             id: "f1".into(),
-            title: "Arena".into(),
+            title: "Canvas Viewport".into(),
             size: [320, 180],
             rect: [0, 0, 320, 180],
             image: Arc::new(DynamicImage::ImageRgba8(base_img.clone())),
@@ -1427,7 +1826,7 @@ mod tests {
         }
         let anim = Frame {
             id: "f2".into(),
-            title: "Arena".into(),
+            title: "Canvas Viewport".into(),
             size: [320, 180],
             rect: [0, 0, 320, 180],
             image: Arc::new(DynamicImage::ImageRgba8(anim_img)),
@@ -1440,7 +1839,7 @@ mod tests {
         // Complete scene/dialog swap (> 70% changed) is rejected even in live mode.
         let swap = Frame {
             id: "f3".into(),
-            title: "Arena".into(),
+            title: "Canvas Viewport".into(),
             size: [320, 180],
             rect: [0, 0, 320, 180],
             image: Arc::new(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
@@ -1500,7 +1899,7 @@ mod tests {
             .into_iter()
             .map(|(f, session_ms, _age_ms)| (Arc::clone(&f.image), session_ms.max(12_400)))
             .collect();
-        let (b64, coord_dims) = encode_jpeg_with_filmstrip(
+        let (b64, coord_dims, comp_h) = encode_jpeg_with_filmstrip(
             &cur.image,
             cur.size,
             JpegProfile::Standard,
@@ -1515,42 +1914,44 @@ mod tests {
             image::load_from_memory_with_format(&STANDARD.decode(b64).unwrap(), ImageFormat::Jpeg)
                 .unwrap();
         assert_eq!(decoded.width(), 640);
+        assert_eq!(decoded.height(), comp_h);
         assert!(decoded.height() > 360);
 
-        // Even temporal decimation keeps 6 frames (first..last) in a 2x3 grid
+        // Even temporal decimation keeps MAX_ENTRIES (6) frames (first..last)
         // while leaving main-frame coordinate space untouched.
         let mut big_ring = FilmstripRing::new(Instant::now());
         let mut prev = f0.clone();
-        for idx in 1..=10u8 {
-            let next = make(idx.wrapping_mul(25), idx.wrapping_mul(40), 255 - idx * 20);
+        for idx in 1..=14u8 {
+            let next = make(idx.wrapping_mul(17), idx.wrapping_mul(31), 255 - idx * 15);
             assert!(big_ring.observe(next.clone(), &prev));
             prev = next;
         }
         let sampled = big_ring.take_for_upload(&cur);
-        assert_eq!(sampled.len(), 6);
-        assert_eq!(sampled[0].0.id, "f-25-40-235");
-        assert_eq!(sampled[5].0.id, "f-250-144-55");
-        let strip6: Vec<(Arc<DynamicImage>, u64)> = sampled
+        assert_eq!(sampled.len(), FilmstripRing::MAX_ENTRIES);
+        assert_eq!(sampled[0].0.id, "f-17-31-240");
+        assert_eq!(sampled[FilmstripRing::MAX_ENTRIES - 1].0.id, "f-238-178-45");
+        let strip10: Vec<(Arc<DynamicImage>, u64)> = sampled
             .into_iter()
             .enumerate()
             .map(|(k, (f, _, _))| (Arc::clone(&f.image), (k as u64 + 1) * 1500))
             .collect();
-        let (b64_6, dims_6) = encode_jpeg_with_filmstrip(
+        let (b64_10, dims_10, comp_h_10) = encode_jpeg_with_filmstrip(
             &cur.image,
             cur.size,
             JpegProfile::Standard,
             None,
             &[],
-            &strip6,
+            &strip10,
         )
         .unwrap();
-        assert_eq!(dims_6, [640, 360]);
-        let dec6 = image::load_from_memory_with_format(
-            &STANDARD.decode(b64_6).unwrap(),
+        assert_eq!(dims_10, [640, 360]);
+        let dec10 = image::load_from_memory_with_format(
+            &STANDARD.decode(b64_10).unwrap(),
             ImageFormat::Jpeg,
         )
         .unwrap();
-        assert_eq!(dec6.width(), 640);
-        assert!(dec6.height() > decoded.height());
+        assert_eq!(dec10.width(), 640);
+        assert_eq!(dec10.height(), comp_h_10);
+        assert!(dec10.height() > 360);
     }
 }

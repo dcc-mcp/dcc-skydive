@@ -29,8 +29,8 @@ use std::{
 const ASR_RATE: u32 = 16_000;
 /// 20 ms at 16 kHz mono.
 const ASR_CHUNK: usize = 320;
-/// 100 ms of silence at 16 kHz for WASAPI loopback endpoint flushing.
-const SILENCE_FLUSH_CHUNK: usize = 1600;
+/// 40 ms of silence at 16 kHz for responsive WASAPI loopback endpoint flushing.
+const SILENCE_FLUSH_CHUNK: usize = 640;
 /// Minimum RMS energy treated as active desktop audio.
 const SPEECH_RMS_THRESHOLD: f32 = 0.0025;
 /// Maximum retained finalized utterances in the rolling window.
@@ -56,6 +56,7 @@ struct TranscriptBuffer {
     partial_onset_ms: u64,
     partial_elapsed_ms: u64,
     revision: u64,
+    final_revision: u64,
 }
 
 impl TranscriptBuffer {
@@ -82,6 +83,9 @@ impl TranscriptBuffer {
         }
         self.partial.clear();
         self.revision = self.revision.saturating_add(1);
+        if trimmed.chars().filter(|c| c.is_alphanumeric()).count() >= 4 {
+            self.final_revision = self.final_revision.saturating_add(1);
+        }
     }
 
     fn set_partial(&mut self, onset_ms: u64, elapsed_ms: u64, text: String) {
@@ -90,7 +94,7 @@ impl TranscriptBuffer {
             self.partial = trimmed.to_owned();
             self.partial_onset_ms = onset_ms.min(elapsed_ms);
             self.partial_elapsed_ms = elapsed_ms;
-            if trimmed.chars().count() >= 5 {
+            if trimmed.chars().count() >= 2 {
                 self.revision = self.revision.saturating_add(1);
             }
         }
@@ -214,36 +218,62 @@ pub fn disabled() -> bool {
 pub struct AppAudioListener {
     stop: Arc<AtomicBool>,
     buffer: Arc<Mutex<TranscriptBuffer>>,
+    signal: Arc<Mutex<crate::audio_signal::AudioSignalTracker>>,
+    speech_onset_counter: Arc<AtomicU64>,
     started: Instant,
     last_revision_seen: AtomicU64,
+    last_final_revision_seen: AtomicU64,
     worker: Option<JoinHandle<()>>,
 }
 
 impl AppAudioListener {
     /// Start background WASAPI speaker-loopback capture + local Sherpa-ONNX
-    /// streaming ASR aligned to `started` (the shared session clock used by
-    /// `TEMPORAL_FILMSTRIP`). Returns `None` gracefully when disabled, on
-    /// non-Windows hosts without loopback, or when the local ASR model
-    /// directory is absent.
+    /// streaming ASR + zero-dependency real-time pitch/melody DSP aligned to
+    /// `started` (the shared session clock used by `TEMPORAL_FILMSTRIP`).
+    /// Gracefully degrades to pitch-only mode if the local ASR model directory
+    /// is absent, and returns `None` when disabled or on non-Windows hosts.
     pub fn start(tts_speaking: Arc<AtomicBool>, started: Instant) -> Option<Self> {
+        Self::start_with_pcm_tap(tts_speaking, started, None)
+    }
+
+    /// Start background WASAPI speaker-loopback capture with an optional raw
+    /// 16 kHz mono f32 PCM tap for direct real-time streaming (e.g. Gemini Live).
+    pub fn start_with_pcm_tap(
+        tts_speaking: Arc<AtomicBool>,
+        started: Instant,
+        pcm_tap: Option<tokio::sync::mpsc::Sender<Vec<f32>>>,
+    ) -> Option<Self> {
         if !cfg!(windows) || disabled() {
             return None;
         }
         let model_dir = recognizer::model_dir();
-        if !recognizer::missing_files(&model_dir).is_empty() {
-            return None;
-        }
+        let asr_dir = recognizer::missing_files(&model_dir)
+            .is_empty()
+            .then_some(model_dir);
         let stop = Arc::new(AtomicBool::new(false));
         let buffer = Arc::new(Mutex::new(TranscriptBuffer::default()));
+        let signal = Arc::new(Mutex::new(
+            crate::audio_signal::AudioSignalTracker::default(),
+        ));
+        let speech_onset_counter = Arc::new(AtomicU64::new(0));
 
         let worker_stop = Arc::clone(&stop);
         let worker_buf = Arc::clone(&buffer);
+        let worker_sig = Arc::clone(&signal);
+        let worker_onset = Arc::clone(&speech_onset_counter);
         let worker = thread::Builder::new()
             .name("dcc-skydive-loopback-asr".into())
             .spawn(move || {
-                if let Err(err) =
-                    run_loopback_worker(model_dir, started, tts_speaking, worker_stop, worker_buf)
-                {
+                if let Err(err) = run_loopback_worker(
+                    asr_dir,
+                    started,
+                    tts_speaking,
+                    worker_stop,
+                    worker_buf,
+                    worker_sig,
+                    worker_onset,
+                    pcm_tap,
+                ) {
                     crate::diag::record(
                         "loopback_audio.unavailable",
                         serde_json::json!({ "error": format!("{err:#}") }),
@@ -255,10 +285,20 @@ impl AppAudioListener {
         Some(Self {
             stop,
             buffer,
+            signal,
+            speech_onset_counter,
             started,
             last_revision_seen: AtomicU64::new(0),
+            last_final_revision_seen: AtomicU64::new(0),
             worker: Some(worker),
         })
+    }
+
+    /// Monotonic counter incremented whenever a new desktop speech onset or
+    /// finalized utterance occurs, allowing `FilmstripRing` to pin an exact
+    /// synchronized visual keyframe for cross-modal banners/slides.
+    pub fn speech_onset_count(&self) -> u64 {
+        self.speech_onset_counter.load(Ordering::Acquire)
     }
 
     /// Snapshot the latest rolling desktop-audio transcript formatted as a
@@ -267,15 +307,118 @@ impl AppAudioListener {
         let now_ms = self.started.elapsed().as_millis() as u64;
         let mut buf = self.buffer.lock().unwrap();
         let rev = buf.revision;
+        let final_rev = buf.final_revision;
         let line = buf.format_prompt_line(now_ms);
         self.last_revision_seen.store(rev, Ordering::Relaxed);
+        self.last_final_revision_seen
+            .store(final_rev, Ordering::Relaxed);
         line
     }
 
-    /// True if new desktop/browser speech arrived since the last prompt snapshot.
+    /// Snapshot live detected melodic notes / semitone intervals for visual planner telemetry.
+    pub fn snapshot_melody_line(&self) -> Option<String> {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.signal.lock().ok()?.format_prompt_line(now_ms)
+    }
+
+    /// True if new desktop/browser speech (partial or final) arrived since the last prompt snapshot.
     pub fn has_new_speech(&self) -> bool {
         let rev = self.buffer.lock().unwrap().revision;
         rev > self.last_revision_seen.load(Ordering::Relaxed)
+    }
+
+    /// True only when a complete finalized utterance arrived since the last
+    /// prompt snapshot (avoids aborting multi-step typing bursts on partial syllables).
+    pub fn has_new_final_speech(&self) -> bool {
+        let rev = self.buffer.lock().unwrap().final_revision;
+        rev > self.last_final_revision_seen.load(Ordering::Relaxed)
+    }
+
+    /// Cheap `Clone + Send` handle for 60–120 Hz reflex loops running on blocking threads.
+    pub fn reflex_handle(&self) -> AppAudioReflexHandle {
+        AppAudioReflexHandle {
+            buffer: Arc::clone(&self.buffer),
+            signal: Arc::clone(&self.signal),
+            started: self.started,
+        }
+    }
+}
+
+/// Lightweight thread-safe view into the running `AppAudioListener` for real-time
+/// reflex loops (`track_hold`, `hold_until`, `audio_watch`).
+#[derive(Clone)]
+pub struct AppAudioReflexHandle {
+    buffer: Arc<Mutex<TranscriptBuffer>>,
+    signal: Arc<Mutex<crate::audio_signal::AudioSignalTracker>>,
+    started: Instant,
+}
+
+impl AppAudioReflexHandle {
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// True if a brand-new desktop speech utterance (final or >= 2-char partial)
+    /// began strictly after `after_ms`, ignoring trailing finalizations of an
+    /// earlier utterance that started before `after_ms`.
+    pub fn new_speech_started_after(&self, after_ms: u64) -> bool {
+        let Ok(buf) = self.buffer.lock() else {
+            return false;
+        };
+        if buf.partial.chars().count() >= 2 && buf.partial_onset_ms > after_ms {
+            return true;
+        }
+        buf.entries
+            .back()
+            .is_some_and(|e| e.onset_ms > after_ms && e.text.chars().count() >= 2)
+    }
+
+    /// True once a finalized utterance that began strictly after `after_ms` has
+    /// completed ASR decoding, so callers that released immediately on speech
+    /// onset can briefly wait for the full instruction before returning to VLM.
+    pub fn final_speech_completed_after(&self, after_ms: u64) -> bool {
+        let Ok(buf) = self.buffer.lock() else {
+            return false;
+        };
+        buf.entries
+            .back()
+            .is_some_and(|e| e.onset_ms > after_ms && e.text.chars().count() >= 2)
+    }
+
+    pub fn notes_since(&self, after_ms: u64) -> Vec<crate::audio_signal::DetectedNote> {
+        self.signal
+            .lock()
+            .map(|s| s.notes_since(after_ms))
+            .unwrap_or_default()
+    }
+
+    pub fn last_speech_ms(&self) -> u64 {
+        self.signal.lock().map(|s| s.last_speech_ms()).unwrap_or(0)
+    }
+
+    /// Snapshot finalized utterances plus the active live partial ASR hypothesis
+    /// whose `onset_ms >= after_ms`, returned as `(onset_ms, elapsed_ms, text, is_final)`.
+    pub fn transcript_snapshot_since(&self, after_ms: u64) -> Vec<(u64, u64, String, bool)> {
+        let Ok(buf) = self.buffer.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in &buf.entries {
+            if e.onset_ms >= after_ms || e.elapsed_ms > after_ms {
+                out.push((e.onset_ms, e.elapsed_ms, e.text.clone(), true));
+            }
+        }
+        if !buf.partial.is_empty()
+            && (buf.partial_onset_ms >= after_ms || buf.partial_elapsed_ms > after_ms)
+        {
+            out.push((
+                buf.partial_onset_ms,
+                buf.partial_elapsed_ms,
+                buf.partial.clone(),
+                false,
+            ));
+        }
+        out
     }
 }
 
@@ -288,44 +431,64 @@ impl Drop for AppAudioListener {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loopback_worker(
-    model_dir: std::path::PathBuf,
+    model_dir: Option<std::path::PathBuf>,
     started: Instant,
     tts_speaking: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     buffer: Arc<Mutex<TranscriptBuffer>>,
+    signal: Arc<Mutex<crate::audio_signal::AudioSignalTracker>>,
+    speech_onset_counter: Arc<AtomicU64>,
+    pcm_tap: Option<tokio::sync::mpsc::Sender<Vec<f32>>>,
 ) -> Result<()> {
-    let mut asr = Recognizer::load(&model_dir)?;
+    let mut asr = model_dir.and_then(|dir| Recognizer::load_fast_endpoint(&dir).ok());
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
     let failed = Arc::new(AtomicBool::new(false));
     let _stream = open_loopback_stream(tx, Arc::clone(&tts_speaking), Arc::clone(&failed))?;
 
     crate::diag::record(
         "loopback_audio.started",
-        serde_json::json!({"rate": ASR_RATE}),
+        serde_json::json!({"rate": ASR_RATE, "asr_loaded": asr.is_some()}),
     );
 
     let silence_pad = vec![0.0f32; SILENCE_FLUSH_CHUNK];
     let mut active_speech = false;
+    let mut speech_rms_onset_ms: Option<u64> = None;
     let mut utterance_onset_ms: Option<u64> = None;
     let mut hangover_chunks = 0u32;
     let mut fed_samples = 0usize;
-    // Zipformer streaming transducer lookahead compensation (~350 ms) so
-    // `onset_ms` locks onto the first recognized spoken token rather than
-    // earlier non-speech UI clicks, swooshes, or BGM that exceed the RMS floor.
-    const ASR_ONSET_LOOKAHEAD_MS: u64 = 350;
+    // Zipformer streaming transducer lookahead compensation (~320 ms) combined
+    // with the exact PCM RMS crossing timestamp so `onset_ms` locks within ~40 ms
+    // of the acoustic speech start while filtering earlier non-speech UI sounds.
+    const ASR_ONSET_LOOKAHEAD_MS: u64 = 320;
+    const SPEECH_ONSET_MAX_BACK_MS: u64 = 900;
 
     while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        match rx.recv_timeout(Duration::from_millis(35)) {
             Ok(pcm) => {
+                if let Some(ref tap) = pcm_tap {
+                    let _ = tap.try_send(pcm.clone());
+                }
                 let energy = crate::audio_io::rms(&pcm);
                 let elapsed_ms = started.elapsed().as_millis() as u64;
+                if let Ok(mut sig) = signal.lock() {
+                    sig.push_pcm(&pcm, elapsed_ms);
+                }
+                let Some(asr) = asr.as_mut() else {
+                    continue;
+                };
                 if energy >= SPEECH_RMS_THRESHOLD {
+                    if !active_speech || speech_rms_onset_ms.is_none() {
+                        speech_rms_onset_ms = Some(elapsed_ms.saturating_sub(20));
+                        speech_onset_counter.fetch_add(1, Ordering::Release);
+                    }
                     active_speech = true;
-                    hangover_chunks = 65; // ~1.3 s hangover at 20 ms chunks
+                    hangover_chunks = 10; // ~200 ms hangover at 20 ms chunks (Skydive BlossomTiming release)
                 } else if hangover_chunks > 0 {
                     hangover_chunks -= 1;
                 } else if !active_speech {
+                    speech_rms_onset_ms = None;
                     continue;
                 }
                 fed_samples += pcm.len();
@@ -334,6 +497,11 @@ fn run_loopback_worker(
                     if let Ok(Some(tail)) = asr.finish(ASR_RATE) {
                         let onset_ms = utterance_onset_ms
                             .unwrap_or_else(|| elapsed_ms.saturating_sub(ASR_ONSET_LOOKAHEAD_MS));
+                        if tail.trim().chars().count() >= 2
+                            && let Ok(mut sig) = signal.lock()
+                        {
+                            sig.notify_speech(elapsed_ms);
+                        }
                         buffer
                             .lock()
                             .unwrap()
@@ -342,16 +510,29 @@ fn run_loopback_worker(
                     asr.reset();
                     fed_samples = 0;
                     active_speech = false;
+                    speech_rms_onset_ms = None;
                     utterance_onset_ms = None;
                     hangover_chunks = 0;
                     continue;
                 }
                 match asr.push(ASR_RATE, &pcm) {
                     Ok(Some(t)) => {
-                        let has_text = !t.text.trim().is_empty();
+                        let trimmed_chars = t.text.trim().chars().count();
+                        let has_text = trimmed_chars > 0;
+                        if trimmed_chars >= 2
+                            && let Ok(mut sig) = signal.lock()
+                        {
+                            sig.notify_speech(elapsed_ms);
+                        }
                         if has_text && utterance_onset_ms.is_none() {
-                            utterance_onset_ms =
-                                Some(elapsed_ms.saturating_sub(ASR_ONSET_LOOKAHEAD_MS));
+                            let fallback = elapsed_ms.saturating_sub(ASR_ONSET_LOOKAHEAD_MS);
+                            let anchored = speech_rms_onset_ms
+                                .filter(|&rms_ms| {
+                                    elapsed_ms.saturating_sub(rms_ms) <= SPEECH_ONSET_MAX_BACK_MS
+                                        && elapsed_ms.saturating_sub(rms_ms) >= 80
+                                })
+                                .unwrap_or(fallback);
+                            utterance_onset_ms = Some(anchored);
                         }
                         let onset_ms = utterance_onset_ms
                             .unwrap_or_else(|| elapsed_ms.saturating_sub(ASR_ONSET_LOOKAHEAD_MS));
@@ -363,13 +544,15 @@ fn run_loopback_worker(
                                     serde_json::json!({
                                         "onset_ms": onset_ms,
                                         "elapsed_ms": elapsed_ms,
-                                        "chars": t.text.chars().count(),
+                                        "chars": trimmed_chars,
                                     }),
                                 );
                                 guard.push_final(onset_ms, elapsed_ms, t.text);
+                                speech_onset_counter.fetch_add(1, Ordering::Release);
                             }
                             fed_samples = 0;
                             active_speech = false;
+                            speech_rms_onset_ms = None;
                             utterance_onset_ms = None;
                             hangover_chunks = 0;
                         } else if has_text {
@@ -384,6 +567,7 @@ fn run_loopback_worker(
                         }
                         fed_samples = 0;
                         active_speech = false;
+                        speech_rms_onset_ms = None;
                         utterance_onset_ms = None;
                         hangover_chunks = 0;
                     }
@@ -391,17 +575,28 @@ fn run_loopback_worker(
             }
             Err(RecvTimeoutError::Timeout) => {
                 // Windows WASAPI loopback stops firing callbacks when playback
-                // becomes silent. Feed synthetic 100 ms silence blocks while an
-                // utterance is in progress so Sherpa's endpoint detector fires.
+                // becomes silent. Notify tonal phrase tracker and feed synthetic
+                // 100 ms silence blocks while an utterance is in progress.
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if let Ok(mut sig) = signal.lock() {
+                    sig.notify_silence(elapsed_ms);
+                }
+                let Some(asr) = asr.as_mut() else {
+                    continue;
+                };
                 if !active_speech {
                     continue;
                 }
                 fed_samples += silence_pad.len();
-                let elapsed_ms = started.elapsed().as_millis() as u64;
                 if fed_samples >= MAX_UTTERANCE_SAMPLES {
                     if let Ok(Some(tail)) = asr.finish(ASR_RATE) {
                         let onset_ms = utterance_onset_ms
                             .unwrap_or_else(|| elapsed_ms.saturating_sub(ASR_ONSET_LOOKAHEAD_MS));
+                        if tail.trim().chars().count() >= 2
+                            && let Ok(mut sig) = signal.lock()
+                        {
+                            sig.notify_speech(elapsed_ms);
+                        }
                         buffer
                             .lock()
                             .unwrap()
@@ -410,16 +605,29 @@ fn run_loopback_worker(
                     asr.reset();
                     fed_samples = 0;
                     active_speech = false;
+                    speech_rms_onset_ms = None;
                     utterance_onset_ms = None;
                     hangover_chunks = 0;
                     continue;
                 }
                 match asr.push(ASR_RATE, &silence_pad) {
                     Ok(Some(t)) => {
-                        let has_text = !t.text.trim().is_empty();
+                        let trimmed_chars = t.text.trim().chars().count();
+                        let has_text = trimmed_chars > 0;
+                        if trimmed_chars >= 2
+                            && let Ok(mut sig) = signal.lock()
+                        {
+                            sig.notify_speech(elapsed_ms);
+                        }
                         if has_text && utterance_onset_ms.is_none() {
-                            utterance_onset_ms =
-                                Some(elapsed_ms.saturating_sub(ASR_ONSET_LOOKAHEAD_MS));
+                            let fallback = elapsed_ms.saturating_sub(ASR_ONSET_LOOKAHEAD_MS);
+                            let anchored = speech_rms_onset_ms
+                                .filter(|&rms_ms| {
+                                    elapsed_ms.saturating_sub(rms_ms) <= SPEECH_ONSET_MAX_BACK_MS
+                                        && elapsed_ms.saturating_sub(rms_ms) >= 80
+                                })
+                                .unwrap_or(fallback);
+                            utterance_onset_ms = Some(anchored);
                         }
                         let onset_ms = utterance_onset_ms
                             .unwrap_or_else(|| elapsed_ms.saturating_sub(ASR_ONSET_LOOKAHEAD_MS));
@@ -431,13 +639,15 @@ fn run_loopback_worker(
                                     serde_json::json!({
                                         "onset_ms": onset_ms,
                                         "elapsed_ms": elapsed_ms,
-                                        "chars": t.text.chars().count(),
+                                        "chars": trimmed_chars,
                                     }),
                                 );
                                 guard.push_final(onset_ms, elapsed_ms, t.text);
+                                speech_onset_counter.fetch_add(1, Ordering::Release);
                             }
                             fed_samples = 0;
                             active_speech = false;
+                            speech_rms_onset_ms = None;
                             utterance_onset_ms = None;
                             hangover_chunks = 0;
                         } else if has_text {
@@ -447,6 +657,7 @@ fn run_loopback_worker(
                     Ok(None) => {
                         if asr.at_boundary() {
                             active_speech = false;
+                            speech_rms_onset_ms = None;
                             utterance_onset_ms = None;
                             hangover_chunks = 0;
                             fed_samples = 0;
@@ -459,6 +670,7 @@ fn run_loopback_worker(
                         }
                         fed_samples = 0;
                         active_speech = false;
+                        speech_rms_onset_ms = None;
                         utterance_onset_ms = None;
                         hangover_chunks = 0;
                     }

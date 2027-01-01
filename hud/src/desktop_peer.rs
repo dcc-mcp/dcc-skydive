@@ -255,6 +255,8 @@ impl Dial {
         } else {
             None
         };
+        let speaker_focus = crate::voice::shared_speaker_focus();
+        let mut last_focus_admitted = true;
         let last_voiced = sample
             .as_ref()
             .and_then(|frames| {
@@ -407,7 +409,7 @@ impl Dial {
                         }
                     }
                 }=>{
-                    let Some(frame)=pcm? else{
+                    let Some(mut frame)=pcm? else{
                         let text=if transcribed||heard.load(Ordering::Acquire){tr!("voice.desktop.fixture_transcript")}else{tr!("voice.desktop.fixture_no_transcript")};
                         let sound=if output{tr!("voice.desktop.fixture_sound")}else{tr!("voice.desktop.fixture_no_sound")};
                         emit(json!({"op":"backend","message":tr!("voice.desktop.fixture_summary", transcript = text, sound = sound)}));
@@ -483,7 +485,14 @@ impl Dial {
                         if blanking {
                             send_frame(emit, self.id, &silence);
                         } else {
-                            if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":frame_rms}));level=Instant::now()}
+                            if sample.is_none() {
+                                let owner_active = speaker_focus.gate_live_frame(&mut frame, RATE);
+                                if owner_active != last_focus_admitted {
+                                    last_focus_admitted = owner_active;
+                                    emit(json!({"op":"speaker_focus","admitted":owner_active,"live":true}));
+                                }
+                            }
+                            if level.elapsed()>=Duration::from_millis(34){emit(json!({"op":"level","value":rms(&frame)}));level=Instant::now()}
                             send_frame(emit,self.id,&frame);
                             captions.feed(&frame);
                         }

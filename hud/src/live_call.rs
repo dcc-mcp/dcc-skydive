@@ -1004,6 +1004,8 @@ impl Conversation {
                 }
                 if matches!(*mode.borrow(),Mode::Stop|Mode::Hangup){return Ok(())}
                 let mut capture=Capture::open(&device)?;
+                let speaker_focus = crate::voice::shared_speaker_focus();
+                let mut last_focus_admitted = true;
                 let mut speaker=Some(Speaker::open(output_muted.clone())?);
                 let mut mic_started=false;
                 let mut live_frames=0usize;
@@ -1068,13 +1070,18 @@ impl Conversation {
                             ensure!(!speaker.as_ref().is_some_and(|s|s.failed.load(Ordering::Acquire)),"{}",tr!("voice.call.speaker_disconnected"));
                         }
                         pcm=capture.frames.recv()=>{
-                            let pcm=pcm.context(tr!("voice.call.mic_disconnected"))?;
+                            let mut pcm=pcm.context(tr!("voice.call.mic_disconnected"))?;
                             last_frame=Instant::now();
                             live_frames+=1;
                             if !muted{
                                 if live_frames<=blank_frames{
                                     timeout(Duration::from_millis(400),peer.send(&silence)).await??;
                                 }else{
+                                    let owner_active = speaker_focus.gate_live_frame(&mut pcm, crate::webrtc_peer::RATE);
+                                    if owner_active != last_focus_admitted {
+                                        last_focus_admitted = owner_active;
+                                        emit(json!({"op":"speaker_focus","admitted":owner_active,"live":true}));
+                                    }
                                     if !mic_started{emit(json!({"op":"listening","rtc":true}));mic_started=true}
                                     if last_level.elapsed()>=Duration::from_millis(32) && last_output.is_none_or(|t:Instant|t.elapsed()>Duration::from_millis(165)){
                                         emit(json!({"op":"level","value":rms(&pcm)}));last_level=Instant::now()

@@ -288,8 +288,18 @@ pub(crate) fn process(name: &str) -> String {
         "画图" => "mspaint",                           // i18n-allow
         "谷歌浏览器" | "谷歌" | "googlechrome" | "chrome" => "chrome", // i18n-allow
         "edge" | "microsoftedge" | "微软浏览器" | "msedge" => "msedge", // i18n-allow
+        "firefox" | "mozilla" | "mozillafirefox" | "火狐" | "火狐浏览器" => "firefox", // i18n-allow
+        "微信输入法" | "wetype" => "wetype",           // i18n-allow
         "微信" | "weixin" | "wechat" => "wechat",      // i18n-allow
-        "飞书" | "feishu" | "lark" => "feishu",        // i18n-allow
+        "企点" | "腾讯企点" | "企点客服" => "qidian",  // i18n-allow
+        "qidian" | "qqqidian" | "qidianclient" => "qidian",
+        "qq" | "腾讯qq" | "qqnt" => "qq", // i18n-allow
+        "钉钉" | "dingtalk" | "dingtalklauncher" => "dingtalk", // i18n-allow
+        "飞书" | "feishu" | "lark" => "feishu", // i18n-allow
+        "telegram" | "电报" => "telegram", // i18n-allow
+        "discord" => "discord",
+        "slack" => "slack",
+        "系统设置" | "windows设置" | "systemsettings" => "systemsettings", // i18n-allow
         "vscode" | "visualstudiocode" | "code" => "visualstudiocode",
         "ue" | "ue4" | "ue5" | "unreal" | "unrealengine" => "unrealengine",
         "虚幻" | "虚幻引擎" => "unrealengine", // i18n-allow
@@ -561,6 +571,13 @@ fn is_uninstaller_or_helper(entry_name: &str, raw_path: &str, requested: &str) -
     }
     let name_lower = entry_name.to_lowercase();
     let path_lower = raw_path.to_lowercase();
+    let ime_tag = "输入法"; // i18n-allow
+    if !req_lower.contains(ime_tag)
+        && !req_lower.contains("wetype")
+        && (name_lower.contains(ime_tag) || path_lower.contains("wetype"))
+    {
+        return true;
+    }
     name_lower.starts_with("卸载") // i18n-allow
         || name_lower.contains("uninstall")
         || name_lower.contains("bugreporter")
@@ -1186,8 +1203,8 @@ where
         &session,
         id,
         &agent.choice.agent,
-        Duration::from_secs(28),
-        Duration::from_secs(65),
+        Duration::from_secs(45),
+        Duration::from_secs(75),
         mode,
         emit,
         early_line,
@@ -1262,7 +1279,7 @@ where
         let mut first_delta = false;
         let mut first_line_marked = false;
         let mut early_ready_at: Option<Instant> = None;
-        const EARLY_DISPATCH_SILENCE: Duration = Duration::from_millis(180);
+        const EARLY_DISPATCH_SILENCE: Duration = Duration::from_millis(65);
         'sse: loop {
             let cap = if first_delta {
                 total_timeout
@@ -2246,5 +2263,54 @@ mod tests {
         });
         assert_eq!(entry_exe_stem(&non_exe), None);
         assert!(!exact_application(&non_exe, "Blender"));
+    }
+
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::wechat_chinese("微信", "wechat")]
+    #[case::weixin_exe("Weixin.exe", "wechat")]
+    #[case::wechat_ime_distinct("微信输入法", "wetype")]
+    #[case::qidian_chinese("企点", "qidian")]
+    #[case::qidian_full("腾讯企点", "qidian")]
+    #[case::qidian_exe("QiDian.exe", "qidian")]
+    #[case::dingtalk_chinese("钉钉", "dingtalk")]
+    #[case::feishu_chinese("飞书", "feishu")]
+    #[case::chrome_chinese("谷歌浏览器", "chrome")]
+    #[case::firefox_chinese("火狐浏览器", "firefox")]
+    fn process_normalizes_im_and_browser_identities_without_ime_collision(
+        #[case] raw: &str,
+        #[case] expected_canonical: &str,
+    ) {
+        assert_eq!(process(raw), expected_canonical);
+    }
+
+    #[test]
+    fn select_installed_picks_wechat_client_and_ignores_ime_or_uninstaller() {
+        let catalog = vec![
+            json!({
+                "name": "卸载微信",
+                "kind": "desktop",
+                "launch_path": r"C:\Program Files\Tencent\Weixin\Uninstall.exe",
+            }),
+            json!({
+                "name": "微信输入法",
+                "kind": "desktop",
+                "launch_path": r"C:\Program Files\Tencent\WeType\WeType.exe",
+            }),
+            json!({
+                "name": "微信",
+                "kind": "desktop",
+                "launch_path": r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+            }),
+        ];
+        let chosen = select_installed(&catalog, "微信").expect("select WeChat");
+        assert_eq!(chosen["name"], "微信");
+        assert!(
+            chosen["launch_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("Weixin.exe")
+        );
     }
 }

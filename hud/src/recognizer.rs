@@ -47,6 +47,22 @@ impl Recognizer {
         self.last.clear();
     }
     pub fn load(dir: &Path) -> Result<Self> {
+        Self::load_with_endpoint(dir, 2.8, 1.05, 32.0)
+    }
+
+    /// Low-latency endpointing profile for clean desktop/browser loopback audio
+    /// (aligned with Skydive `BlossomTiming` `0.2s`/`0.5s` release constants),
+    /// finalizing short spoken cues ~1.8s faster without cutting mid-phrase.
+    pub fn load_fast_endpoint(dir: &Path) -> Result<Self> {
+        Self::load_with_endpoint(dir, 1.2, 0.34, 20.0)
+    }
+
+    fn load_with_endpoint(
+        dir: &Path,
+        rule1_silence_s: f32,
+        rule2_silence_s: f32,
+        rule3_max_s: f32,
+    ) -> Result<Self> {
         let file = |name: &str| -> Result<Option<String>> {
             let p = dir.join(name);
             ensure!(
@@ -58,9 +74,9 @@ impl Recognizer {
         };
         let mut cfg = OnlineRecognizerConfig {
             enable_endpoint: true,
-            rule1_min_trailing_silence: 2.8,
-            rule2_min_trailing_silence: 1.05,
-            rule3_min_utterance_length: 32.0,
+            rule1_min_trailing_silence: rule1_silence_s,
+            rule2_min_trailing_silence: rule2_silence_s,
+            rule3_min_utterance_length: rule3_max_s,
             decoding_method: Some("greedy_search".into()),
             ..Default::default()
         };

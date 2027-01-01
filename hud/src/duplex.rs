@@ -136,7 +136,7 @@ fn default_undo_steps() -> usize {
 const DUPLEX_PROMPT: &str = concat!(
     "DUPLEX_ROUTER. Reply ONLY one single-line JSON (no markdown/tools/shell):\n",
     "{\"kind\":\"execute\"|\"amend\"|\"enqueue\"|\"switch_task\"|\"reply\"|\"ignore\"|\"undo\"|\"stop\"|\"hangup\"|\"screen_write\"|\"clear_screen\"|\"close_app\"|\"schedule\",\"app\":\"\",\"launch\":false,\"observe_only\":false,\"goal\":\"\",\"reply\":\"\",\"tasks\":[],\"undo_steps\":1,\"schedule\":null}\n",
-    "Act-first (no trivial questions), keep literal values/numbers, use `open_windows` & `live_dcc_mcp` to fix ASR homophones & choose `app` (browser for web, `launch:true` only if asked or closed).\n",
+    "Act-first (no trivial questions), keep literal values/numbers, match requested apps (including spoken ASR homophones) dynamically against `open_windows`, `installed_apps`, and `live_dcc_mcp` (browser for web; set `launch:true` whenever the target app is not in `open_windows`, including apps closed or hidden in the system tray).\n",
     "- `ignore`: hesitation, side-talk, or 1-word fragment.\n",
     "- `screen_write`/`clear_screen`: overlay text (reuse `last_screen_note` on rewrite).\n",
     "- `close_app`: close any external app (`hangup` ends voice call only).\n",
@@ -258,6 +258,9 @@ const FAST_APPS: &[(&str, &str)] = &[
     ("browser", "chrome"),
     ("microsoft edge", "msedge"),
     ("edge", "msedge"),
+    ("firefox", "firefox"),
+    ("火狐浏览器", "firefox"), // i18n-allow
+    ("火狐", "firefox"),       // i18n-allow
     ("powerpoint", "powerpoint"),
     ("ppt", "powerpoint"),
     ("notepad", "notepad"),
@@ -270,9 +273,25 @@ const FAST_APPS: &[(&str, &str)] = &[
     ("excel", "excel"),
     ("obs", "obsstudio"),
     ("wechat", "wechat"),
+    ("weixin", "wechat"),
     ("微信", "wechat"), // i18n-allow
+    ("qidian", "qidian"),
+    ("腾讯企点", "qidian"), // i18n-allow
+    ("企点客服", "qidian"), // i18n-allow
+    ("企点", "qidian"),     // i18n-allow
+    ("qq", "qq"),
+    ("腾讯qq", "qq"), // i18n-allow
     ("feishu", "feishu"),
+    ("lark", "feishu"),
     ("飞书", "feishu"), // i18n-allow
+    ("dingtalk", "dingtalk"),
+    ("钉钉", "dingtalk"), // i18n-allow
+    ("telegram", "telegram"),
+    ("电报", "telegram"), // i18n-allow
+    ("discord", "discord"),
+    ("slack", "slack"),
+    ("系统设置", "systemsettings"),    // i18n-allow
+    ("windows设置", "systemsettings"), // i18n-allow
 ];
 
 fn fast_catalog_label(canonical: &str) -> &str {
@@ -281,8 +300,41 @@ fn fast_catalog_label(canonical: &str) -> &str {
         "unrealengine" => "Unreal Engine",
         "visualstudiocode" => "Visual Studio Code",
         "obsstudio" => "OBS Studio",
+        "wechat" => "微信",   // i18n-allow
+        "qidian" => "企点",   // i18n-allow
+        "feishu" => "飞书",   // i18n-allow
+        "dingtalk" => "钉钉", // i18n-allow
         other => other,
     }
+}
+
+/// Dynamically match an utterance prefix against the live cached OS installed
+/// applications catalog (`0 ms`), so newly installed apps work on the `< 1 ms`
+/// fast route without needing an entry in `FAST_APPS`.
+fn match_installed_catalog_prefix(rest: &str) -> Option<String> {
+    let lower = rest.trim_start().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mut best: Option<String> = None;
+    for app_name in cua::cached_installed_app_names(96) {
+        let cand_lower = app_name.to_lowercase();
+        if cand_lower.chars().count() < 2 {
+            continue;
+        }
+        if let Some(after) = lower.strip_prefix(&cand_lower) {
+            let boundary_ok = after.is_empty()
+                || !cand_lower.is_ascii()
+                || !after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if boundary_ok && best.as_ref().is_none_or(|prev| app_name.len() > prev.len()) {
+                best = Some(app_name);
+            }
+        }
+    }
+    best
 }
 
 fn match_fast_app_prefix(rest: &str) -> Option<&'static str> {
@@ -1265,15 +1317,6 @@ pub fn fast_local_execute(raw_utterance: &str, windows: &[Target]) -> Option<Tur
         "撤销",         // i18n-allow
         "撤回",         // i18n-allow
         "回退",         // i18n-allow
-        "然后打开",     // i18n-allow
-        "再打开",       // i18n-allow
-        "接着打开",     // i18n-allow
-        "并且打开",     // i18n-allow
-        "并打开",       // i18n-allow
-        "并启动",       // i18n-allow
-        "然后启动",     // i18n-allow
-        "再启动",       // i18n-allow
-        "并且启动",     // i18n-allow
         "只看不操作",   // i18n-allow
         "只看不要操作", // i18n-allow
         "不要操作",     // i18n-allow
@@ -1282,10 +1325,6 @@ pub fn fast_local_execute(raw_utterance: &str, windows: &[Target]) -> Option<Tur
         "remind ",
         "schedule ",
         "undo",
-        "and open ",
-        "then open ",
-        "and launch ",
-        "then launch ",
         "observe only",
         "don't click",
         "do not click",
@@ -1296,17 +1335,51 @@ pub fn fast_local_execute(raw_utterance: &str, windows: &[Target]) -> Option<Tur
         return None;
     }
 
-    if let Some(after_launch) = decision::launch_name(trimmed)
-        && let Some(canonical) = match_fast_app_prefix(&after_launch)
-    {
-        let label = fast_catalog_label(canonical);
-        if decision::allowed_application(label).is_ok() {
+    // Only bail to the multi-app LLM queue when a chained open/launch clause
+    // actually names another desktop application (e.g. "打开 Blender 然后打开 Maya"),
+    // NOT single-app tasks like "搜索 Rust rstest 并打开文档".
+    if [
+        "然后打开", // i18n-allow
+        "再打开",   // i18n-allow
+        "接着打开", // i18n-allow
+        "并且打开", // i18n-allow
+        "并打开",   // i18n-allow
+        "并启动",   // i18n-allow
+        "然后启动", // i18n-allow
+        "再启动",   // i18n-allow
+        "并且启动", // i18n-allow
+        "and open ",
+        "then open ",
+        "and launch ",
+        "then launch ",
+    ]
+    .iter()
+    .any(|cue| {
+        lower.find(cue).is_some_and(|idx| {
+            let after = lower[idx + cue.len()..].trim();
+            match_fast_app_prefix(after).is_some()
+                || match_installed_catalog_prefix(after).is_some()
+        })
+    }) {
+        return None;
+    }
+
+    if let Some(after_launch) = decision::launch_name(trimmed) {
+        let resolved = match_fast_app_prefix(&after_launch)
+            .map(|c| (c.to_owned(), fast_catalog_label(c).to_owned()))
+            .or_else(|| {
+                match_installed_catalog_prefix(&after_launch)
+                    .map(|label| (decision::process(&label), label))
+            });
+        if let Some((canonical, label)) = resolved
+            && decision::allowed_application(&label).is_ok()
+        {
             let already_open = windows
                 .iter()
                 .any(|w| decision::process(&w.app_name) == canonical);
             return Some(TurnDecision {
                 kind: DuplexKind::Execute,
-                app: label.to_owned(),
+                app: label,
                 launch: !already_open,
                 goal: trimmed.to_owned(),
                 ..Default::default()
@@ -1315,27 +1388,42 @@ pub fn fast_local_execute(raw_utterance: &str, windows: &[Target]) -> Option<Tur
     }
 
     for prefix in [
-        "帮我在", // i18n-allow
-        "请在",   // i18n-allow
-        "在",     // i18n-allow
-        "切换到", // i18n-allow
-        "切到",   // i18n-allow
-        "回到",   // i18n-allow
+        "帮我在",   // i18n-allow
+        "请在",     // i18n-allow
+        "在",       // i18n-allow
+        "切换到",   // i18n-allow
+        "切到",     // i18n-allow
+        "回到",     // i18n-allow
+        "帮我用",   // i18n-allow
+        "请用",     // i18n-allow
+        "用",       // i18n-allow
+        "帮我设置", // i18n-allow
+        "请设置",   // i18n-allow
+        "设置一下", // i18n-allow
+        "设置",     // i18n-allow
+        "修改",     // i18n-allow
+        "帮我给",   // i18n-allow
+        "请给",     // i18n-allow
+        "给",       // i18n-allow
     ] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && let Some(canonical) = match_fast_app_prefix(rest)
-        {
-            let label = fast_catalog_label(canonical);
-            if decision::allowed_application(label).is_ok()
-                && (windows
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let resolved = match_fast_app_prefix(rest)
+                .map(|c| (c.to_owned(), fast_catalog_label(c).to_owned()))
+                .or_else(|| {
+                    match_installed_catalog_prefix(rest)
+                        .map(|label| (decision::process(&label), label))
+                });
+            if let Some((canonical, label)) = resolved
+                && decision::allowed_application(&label).is_ok()
+            {
+                let already_open = windows
                     .iter()
                     .any(|w| decision::process(&w.app_name) == canonical)
-                    || crate::dcc_ecosystem::find_live_instance(canonical).is_some())
-            {
+                    || crate::dcc_ecosystem::find_live_instance(&canonical).is_some();
                 return Some(TurnDecision {
                     kind: DuplexKind::Execute,
-                    app: label.to_owned(),
-                    launch: false,
+                    app: label,
+                    launch: !already_open,
                     goal: trimmed.to_owned(),
                     ..Default::default()
                 });
@@ -1489,6 +1577,7 @@ pub async fn classify_turn(
         "transcript": raw_utterance,
         "active_task": active_task,
         "open_windows": summarize_windows(windows),
+        "installed_apps": cua::cached_installed_app_names(48),
         "live_dcc_mcp": live_dcc,
         "recent_memory": crate::memory::format_prompt_block(),
         "last_screen_note": last_screen_note(),
@@ -1888,5 +1977,57 @@ The user said "呃帮我打开本创建十个随机的小球". In open_windows w
         assert_eq!(truncate_utf8_bytes(sample, 6), "你好"); // i18n-allow
         assert_eq!(truncate_utf8_bytes(sample, 7), "你好"); // i18n-allow
         assert_eq!(truncate_utf8_bytes(sample, 100), sample);
+    }
+
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::browser_search("帮我快速搜索 Rust rstest 参数化测试并打开文档", false, "chrome", true)]
+    #[case::browser_reuse_open("在浏览器搜索今日科技新闻", true, "chrome", false)]
+    #[case::wechat_message_from_tray("给微信的文件传输助手发消息说构建已通过", false, "微信", true)]
+    #[case::wechat_settings_from_tray("设置微信开启深色模式", false, "微信", true)]
+    #[case::wechat_settings_when_open("帮我设置微信的快捷键", true, "微信", false)]
+    #[case::qidian_message_from_tray("给企点的客户发消息说方案已同步", false, "企点", true)]
+    #[case::feishu_message("在飞书里给研发群发条通知", false, "飞书", true)]
+    fn fast_local_execute_routes_real_world_browser_im_and_settings_tasks(
+        #[case] utterance: &str,
+        #[case] target_already_open: bool,
+        #[case] expected_app: &str,
+        #[case] expected_launch: bool,
+    ) {
+        let open_windows = if target_already_open {
+            vec![
+                Target {
+                    pid: 10,
+                    window_id: 100,
+                    title: "Google Chrome".into(),
+                    app_name: "chrome.exe".into(),
+                    class_name: "Chrome_WidgetWin_1".into(),
+                    owner_window_id: None,
+                    bounds: None,
+                    is_foreground: true,
+                    minimized: false,
+                },
+                Target {
+                    pid: 20,
+                    window_id: 200,
+                    title: "微信".into(), // i18n-allow
+                    app_name: "Weixin.exe".into(),
+                    class_name: "Qt673QWindowIcon".into(),
+                    owner_window_id: None,
+                    bounds: None,
+                    is_foreground: false,
+                    minimized: false,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        let decision = fast_local_execute(utterance, &open_windows)
+            .unwrap_or_else(|| panic!("expected fast route for `{utterance}`"));
+        assert_eq!(decision.kind, DuplexKind::Execute);
+        assert_eq!(decision.app, expected_app);
+        assert_eq!(decision.launch, expected_launch);
+        assert_eq!(decision.goal, utterance);
     }
 }

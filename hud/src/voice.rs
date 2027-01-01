@@ -15,7 +15,19 @@ use std::{
 use tokio::sync::{Mutex, MutexGuard, watch};
 
 mod live_caption;
+pub mod speaker_focus;
 pub(crate) use live_caption::LiveCaption;
+pub use speaker_focus::{SharedSpeakerFocus, SpeakerFocusMode};
+
+static SPEAKER_FOCUS: std::sync::OnceLock<SharedSpeakerFocus> = std::sync::OnceLock::new();
+
+/// Process-wide Speaker Diarization + Voiceprint Focus handle shared across
+/// local Sherpa-ONNX dictation and live WebRTC/Realtime voice calls.
+pub fn shared_speaker_focus() -> SharedSpeakerFocus {
+    SPEAKER_FOCUS
+        .get_or_init(|| SharedSpeakerFocus::new(SpeakerFocusMode::Adaptive))
+        .clone()
+}
 
 // Retain expensive model weights, never a previous stream's samples or transcript.
 static LOCAL_MODEL: Mutex<Option<Recognizer>> = Mutex::const_new(None);
@@ -391,6 +403,8 @@ async fn local(
         return Ok(());
     }
     let mut mic = Capture::open(&device)?;
+    let speaker_focus = shared_speaker_focus();
+    let mut utterance_pcm: Vec<f32> = Vec::new();
     let mut first = true;
     let mut muted = false;
     let mut finals = Vec::new();
@@ -426,6 +440,7 @@ async fn local(
                         if hold && signal!=Mode::Listen{return Ok(())}
                         recognizer.reset();
                         clip.clear();
+                        utterance_pcm.clear();
                         guard.reset_barge();
                         while mic.frames.try_recv().is_ok(){}
                         if signal!=Mode::Interrupt{muted=signal==Mode::Mute;}
@@ -451,6 +466,7 @@ async fn local(
                 let Some((barge_in, frames)) = guard.admit(pcm, frame_rms, speaking_now, hold, now) else {
                     recognizer.reset();
                     clip.clear();
+                    utterance_pcm.clear();
                     continue;
                 };
                 if barge_in {
@@ -462,17 +478,66 @@ async fn local(
                     emit(json!({"op":"level","value":frame_rms}));level_at=Instant::now();
                 }
                 for frame in frames {
-                    if send_audio{
-                        ensure!(clip.len()<RATE as usize*30,"{}",tr!("voice.local.clip_too_long"));
+                    if send_audio {
+                        ensure!(
+                            clip.len() < RATE as usize * 30,
+                            "{}",
+                            tr!("voice.local.clip_too_long")
+                        );
                         clip.extend_from_slice(&frame);
                     }
-                    let heard=recognizer.push(RATE,&frame)?;
-                    if let Some(heard)=heard && !mode.has_changed().unwrap_or(true) && !mic.failed.load(Ordering::Acquire) {
-                        if hold && heard.complete{finals.push(heard.text.clone())}
-                        let audio=(send_audio && heard.complete&&!hold).then(||wav_clip(&clip,RATE)).transpose()?;
-                        emit(json!({"op":if heard.complete&&!hold{"final"}else{"partial"},"text":heard.text,"audio":audio}));
+                    if !hold && utterance_pcm.len() < RATE as usize * 30 {
+                        utterance_pcm.extend_from_slice(&frame);
                     }
-                    if !hold && recognizer.at_boundary(){clip.clear()}
+                    let heard = recognizer.push(RATE, &frame)?;
+                    if let Some(heard) = heard
+                        && !mode.has_changed().unwrap_or(true)
+                        && !mic.failed.load(Ordering::Acquire)
+                    {
+                        if hold && heard.complete {
+                            finals.push(heard.text.clone())
+                        }
+                        if heard.complete && !hold {
+                            let focus = speaker_focus.evaluate_utterance(&utterance_pcm, RATE);
+                            utterance_pcm.clear();
+                            emit(json!({
+                                "op": "speaker_focus",
+                                "admitted": focus.admitted,
+                                "verdict": focus.verdict,
+                                "similarity": focus.similarity,
+                                "speaker_id": focus.speaker_id,
+                                "owner_ratio": focus.owner_ratio,
+                                "backend": focus.backend.as_str(),
+                                "segments": focus.segments,
+                            }));
+                            if !focus.admitted {
+                                crate::diag::record(
+                                    "voice.speaker_focus_filtered",
+                                    json!({
+                                        "verdict": focus.verdict,
+                                        "similarity": focus.similarity,
+                                        "speaker_id": focus.speaker_id,
+                                        "backend": focus.backend.as_str(),
+                                        "segments": focus.segments.len(),
+                                    }),
+                                );
+                                clip.clear();
+                                continue;
+                            }
+                        }
+                        let audio = (send_audio && heard.complete && !hold)
+                            .then(|| wav_clip(&clip, RATE))
+                            .transpose()?;
+                        emit(json!({
+                            "op": if heard.complete && !hold { "final" } else { "partial" },
+                            "text": heard.text,
+                            "audio": audio
+                        }));
+                    }
+                    if !hold && recognizer.at_boundary() {
+                        clip.clear();
+                        utterance_pcm.clear();
+                    }
                 }
             }
         }
