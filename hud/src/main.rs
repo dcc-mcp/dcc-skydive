@@ -24,6 +24,7 @@ mod loopback_audio;
 mod mandarin;
 mod memory;
 mod panel_position;
+mod personal_goal;
 #[cfg(windows)]
 #[path = "win_target.rs"]
 mod platform;
@@ -266,6 +267,35 @@ enum Command {
     ScheduleDismiss {
         id: String,
     },
+    GoalSubmit {
+        goal_id: String,
+        content: String,
+        idempotency_key: String,
+        #[serde(default)]
+        alias: Option<String>,
+        #[serde(default)]
+        silent: bool,
+    },
+    GoalCancel {
+        run_id: String,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    GoalResume {
+        user_task_id: String,
+        content: String,
+        idempotency_key: String,
+        existing_status: String,
+        #[serde(default)]
+        alias: Option<String>,
+    },
+    GoalPause {
+        schedule_id: String,
+        name: String,
+        schedule_expr: String,
+        prompt: String,
+        expected_revision: u64,
+    },
     QuickModel {
         agent: String,
         model: String,
@@ -280,6 +310,7 @@ enum Lane {
     Undo(u64),
     Duplex(u64),
     Schedule,
+    Goal(u64),
 }
 enum EventMsg {
     Ui(Command),
@@ -349,6 +380,7 @@ struct App {
     partial_warmed_at: Option<Instant>,
     undo_epoch: u64,
     undo_cancel: Option<tokio::sync::watch::Sender<bool>>,
+    goal_epoch: u64,
     duplex: duplex::Gate,
     task_queue: std::collections::VecDeque<task_queue::QueuedTask>,
     last_computer_activity: Option<Instant>,
@@ -358,6 +390,9 @@ struct App {
     schedules: Vec<dcc_skydive::cuemesh::ScheduleItem>,
     pending_fired_schedules: std::collections::HashMap<String, dcc_skydive::cuemesh::ScheduleItem>,
     schedule_listener_started: bool,
+    goal_aliases:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, personal_goal::ObservedAlias>>>,
+    goal_submitted_hints: personal_goal::HintCache,
     desktop_guide: Option<guide_overlay::DesktopGuideWriter>,
     desktop_guide_clear_at: Option<Instant>,
     screen_note_until: Option<Instant>,
@@ -2406,7 +2441,7 @@ impl App {
                     self.warn(&tr!("app.schedule.offline"));
                 } else {
                     let host = self.agent.host.clone();
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2435,7 +2470,7 @@ impl App {
                     self.warn(&tr!("app.schedule.offline"));
                 } else {
                     let host = self.agent.host.clone();
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2456,6 +2491,235 @@ impl App {
                 self.pending_fired_schedules.remove(&id);
                 if !self.busy && self.pending_fired_schedules.is_empty() {
                     self.exit_exec_island();
+                }
+            }
+            Command::GoalSubmit {
+                goal_id,
+                content,
+                idempotency_key,
+                alias,
+                silent,
+            } => {
+                if self.consent.locked() {
+                    self.warn(&tr!("app.schedule.offline"));
+                } else {
+                    let host = self.agent.host.clone();
+                    let agent_id = self.agent.choice.agent.clone();
+                    let goal_aliases = Arc::clone(&self.goal_aliases);
+                    let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
+                    tokio::spawn(async move {
+                        let observed_goal_id = goal_id.clone();
+                        let known_aliases =
+                            goal_aliases.lock().map(|m| m.clone()).unwrap_or_default();
+                        let result = async {
+                            let client = host.connect().await?;
+                            let authority =
+                                personal_goal::GoalAuthority::from_client(&client, &agent_id)?;
+                            let goal = personal_agent_core::policy::Goal {
+                                id: goal_id.clone(),
+                                scope: "personal.goal".into(),
+                                active: true,
+                                allow_proactive: true,
+                            };
+                            let trigger = personal_agent_core::policy::Trigger {
+                                id: format!("trig-{idempotency_key}"),
+                                goal_id,
+                                idempotency_key,
+                                requested_scope: "personal.goal".into(),
+                                actionable: true,
+                            };
+                            let user_task = Some(personal_agent_core::http_adapter::UserTaskHint {
+                                intent: personal_agent_core::http_adapter::UserTaskIntent::New,
+                                alias,
+                                target_id: None,
+                                summary: None,
+                            });
+                            authority
+                                .submit_goal_checked_with_hints(
+                                    personal_goal::GoalSubmitRequest {
+                                        goal,
+                                        trigger,
+                                        content,
+                                        notification: personal_goal::notification_mode_for_evidence(
+                                            silent,
+                                        ),
+                                        user_task,
+                                    },
+                                    &known_aliases,
+                                    &goal_submitted_hints,
+                                )
+                                .await
+                                .map_err(anyhow::Error::from)
+                        }
+                        .await;
+                        match result {
+                            Ok((receipt, resolved_hint)) => {
+                                // Record alias ownership from the hint actually sent upstream
+                                // (which may come from idempotent retry replay), never from
+                                // unvalidated retry input.
+                                if let (Some(a), Some(task_id)) = (
+                                    resolved_hint.as_ref().and_then(|h| h.alias.as_deref()),
+                                    receipt.user_task_id.as_deref(),
+                                ) {
+                                    let key = a.trim().to_ascii_lowercase();
+                                    if !key.is_empty()
+                                        && let Ok(mut map) = goal_aliases.lock()
+                                    {
+                                        map.entry(key).or_insert_with(|| {
+                                            personal_goal::ObservedAlias {
+                                                user_task_id: task_id.to_string(),
+                                                goal_id: observed_goal_id.clone(),
+                                            }
+                                        });
+                                    }
+                                }
+                                if receipt.goal_id.as_deref() == Some(observed_goal_id.as_str()) {
+                                    emit(json!({
+                                        "op": "goal_receipt",
+                                        "receipt": receipt,
+                                    }))
+                                }
+                            }
+                            Err(err) => emit(json!({
+                                "op": "warning",
+                                "message": format!("{err:#}"),
+                            })),
+                        }
+                    });
+                }
+            }
+            Command::GoalCancel {
+                run_id,
+                idempotency_key,
+            } => {
+                if self.consent.locked() {
+                    self.warn(&tr!("app.schedule.offline"));
+                } else {
+                    let host = self.agent.host.clone();
+                    let agent_id = self.agent.choice.agent.clone();
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
+                    tokio::spawn(async move {
+                        let result = async {
+                            let client = host.connect().await?;
+                            let authority =
+                                personal_goal::GoalAuthority::from_client(&client, &agent_id)?;
+                            authority
+                                .cancel_run(run_id.clone(), idempotency_key)
+                                .await
+                                .map_err(anyhow::Error::from)
+                        }
+                        .await;
+                        match result {
+                            Ok(status) => emit(json!({
+                                "op": "goal_receipt",
+                                "receipt": {
+                                    "run_id": run_id,
+                                    "status": status,
+                                },
+                            })),
+                            Err(err) => emit(json!({
+                                "op": "warning",
+                                "message": format!("{err:#}"),
+                            })),
+                        }
+                    });
+                }
+            }
+            Command::GoalResume {
+                user_task_id,
+                content,
+                idempotency_key,
+                existing_status,
+                alias,
+            } => {
+                if self.consent.locked() {
+                    self.warn(&tr!("app.schedule.offline"));
+                } else {
+                    let host = self.agent.host.clone();
+                    let agent_id = self.agent.choice.agent.clone();
+                    let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
+                    tokio::spawn(async move {
+                        let result = async {
+                            let client = host.connect().await?;
+                            let authority =
+                                personal_goal::GoalAuthority::from_client(&client, &agent_id)?;
+                            authority
+                                .resume_or_reopen_with_hints(
+                                    None,
+                                    content,
+                                    idempotency_key,
+                                    user_task_id,
+                                    &existing_status,
+                                    alias,
+                                    &goal_submitted_hints,
+                                )
+                                .await
+                                .map_err(anyhow::Error::from)
+                        }
+                        .await;
+                        match result {
+                            Ok((receipt, _)) => emit(json!({
+                                "op": "goal_receipt",
+                                "receipt": receipt,
+                            })),
+                            Err(err) => emit(json!({
+                                "op": "warning",
+                                "message": format!("{err:#}"),
+                            })),
+                        }
+                    });
+                }
+            }
+            Command::GoalPause {
+                schedule_id,
+                name,
+                schedule_expr,
+                prompt,
+                expected_revision,
+            } => {
+                if self.consent.locked() {
+                    self.warn(&tr!("app.schedule.offline"));
+                } else {
+                    let host = self.agent.host.clone();
+                    let agent_id = self.agent.choice.agent.clone();
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
+                    tokio::spawn(async move {
+                        let result = async {
+                            let client = host.connect().await?;
+                            let authority =
+                                personal_goal::GoalAuthority::from_client(&client, &agent_id)?;
+                            authority
+                                .pause_schedule(
+                                    personal_agent_core::http_adapter::ScheduleRequest {
+                                        id: schedule_id,
+                                        name,
+                                        schedule_expr,
+                                        prompt,
+                                        enabled: false,
+                                    },
+                                    expected_revision,
+                                )
+                                .await
+                                .map_err(anyhow::Error::from)
+                        }
+                        .await;
+                        match result {
+                            Ok(record) => emit(json!({
+                                "op": "goal_receipt",
+                                "receipt": {
+                                    "schedule_id": record.id,
+                                    "schedule_revision": record.revision,
+                                    "enabled": record.enabled,
+                                },
+                            })),
+                            Err(err) => emit(json!({
+                                "op": "warning",
+                                "message": format!("{err:#}"),
+                            })),
+                        }
+                    });
                 }
             }
             Command::ScheduleConfirm { id, approve } => {
@@ -2741,6 +3005,7 @@ impl App {
                 return Ok(());
             }
             Lane::Duplex(id) if !self.duplex.is_live(id) => return Ok(()),
+            Lane::Goal(id) if id != self.goal_epoch => return Ok(()),
             _ => (),
         }
         match op {
@@ -4318,6 +4583,7 @@ fn main() -> Result<()> {
         journal: rollback::ActionJournal::default(),
         partial_warmed_at: None,
         undo_epoch: 0,
+        goal_epoch: 0,
         undo_cancel: None,
         duplex: Default::default(),
         task_queue: Default::default(),
@@ -4328,6 +4594,8 @@ fn main() -> Result<()> {
         schedules: Vec::new(),
         pending_fired_schedules: std::collections::HashMap::new(),
         schedule_listener_started: false,
+        goal_aliases: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        goal_submitted_hints: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         desktop_guide: None,
         desktop_guide_clear_at: None,
         screen_note_until: None,
@@ -4360,6 +4628,11 @@ fn main() -> Result<()> {
                     .desktop
                     .as_ref()
                     .is_none_or(|d| !d.same_scope(&context));
+                if changed {
+                    app.goal_epoch += 1;
+                    app.goal_aliases = Default::default();
+                    app.goal_submitted_hints = Default::default();
+                }
                 if changed && (app.busy || app.voice.is_some() || app.session.is_some()) {
                     app.stop_voice(Mode::Stop);
                     app.reset();

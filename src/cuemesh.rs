@@ -175,6 +175,17 @@ pub struct Handshake {
 }
 
 impl Client {
+    pub fn base_url(&self) -> &str {
+        self.base.as_str()
+    }
+
+    /// Returns the configured owner bearer token when present.
+    /// Loopback desktop-hosted clients created via [`Self::hosted_loopback`]
+    /// carry no token and return `None`.
+    pub fn bearer_token(&self) -> Option<&str> {
+        (!self.token.is_empty()).then_some(self.token.as_str())
+    }
+
     pub fn is_loopback(&self) -> bool {
         match self.base.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),

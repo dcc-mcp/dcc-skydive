@@ -35,8 +35,8 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 guidekit = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
 guidekit-client = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
 guidekit-overlay = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
-cuemesh-sdk = { git = "https://github.com/dcc-mcp/cuemesh.git", rev = "540757794446e4a11c8a2730ef56b5acbb106511" }
-personal-agent-core = { git = "https://github.com/dcc-mcp/personal-agent.git", rev = "7c1e2d4181be4139f2e1b6c78b5182dbac7633ec", default-features = false, features = ["voice"] }
+cuemesh-sdk = { git = "https://github.com/dcc-mcp/cuemesh.git", rev = "aad6388dc88236a2731be8fa8873bbb9eac2d726" }
+personal-agent-core = { git = "https://github.com/dcc-mcp/personal-agent.git", rev = "7c1e2d4181be4139f2e1b6c78b5182dbac7633ec", default-features = false, features = ["voice", "http-adapter"] }
 
 [build-dependencies]
 winresource = "0.1"

@@ -430,7 +430,7 @@ function consent(e){
  shape()
 }
 let sampleOutput=false, queuedTasks=0, breathKey='', execIslandActive=false, takeoverPause=null
-let schedules=[], activeAlert=null, islandDrawerOpen=false, islandMode={roi:false,burst:false,coach:false}, scheduleTickTimer=null
+let schedules=[], activeAlert=null, islandDrawerOpen=false, islandMode={roi:false,burst:false,coach:false}, scheduleTickTimer=null, goalReceipts=[], lastGoalReceipt=null
 function pendingSchedules(){
  return (schedules||[]).filter(s=>s&&s.enabled&&s.status==='pending')
 }
@@ -1019,6 +1019,36 @@ window.receive=e=>{
      syncExecIsland()
      shape()
      break
+   case 'goal_receipt':{
+     const incoming=e.receipt&&typeof e.receipt==='object'?e.receipt:{}
+     const prevIndex=goalReceipts.findIndex(r=>{
+       if(incoming.run_id)return r.run_id===incoming.run_id
+       if(incoming.schedule_id&&r.schedule_id===incoming.schedule_id)return true
+       if(incoming.user_task_id&&!r.run_id&&r.user_task_id===incoming.user_task_id)return true
+       return false
+     })
+     const merged=prevIndex>=0?Object.assign({},goalReceipts[prevIndex],incoming):Object.assign({},incoming)
+     if(prevIndex>=0)goalReceipts.splice(prevIndex,1)
+     goalReceipts.unshift(merged)
+     if(goalReceipts.length>20)goalReceipts.length=20
+     lastGoalReceipt=merged
+     window.buddyGoalReceipt=merged
+     window.buddyGoalReceipts=goalReceipts
+     const parts=[]
+     if(merged.user_task_id)parts.push(`task=${merged.user_task_id}`)
+     if(merged.run_id)parts.push(`run=${merged.run_id}`)
+     if(merged.session_id)parts.push(`session=${merged.session_id}`)
+     if(merged.schedule_id)parts.push(`schedule=${merged.schedule_id}`)
+     if(typeof merged.schedule_revision==='number')parts.push(`rev=${merged.schedule_revision}`)
+     if(merged.status)parts.push(String(merged.status))
+     if(typeof merged.enabled==='boolean')parts.push(merged.enabled?'enabled':'paused')
+     const line=parts.join(' · ')
+     if(line){
+       log(line,'good')
+       if($('island').hidden&&page!=='chat')notice(line,'good',4200)
+     }
+     break
+   }
    case 'computer_bound':{
      busy=true;target=e.name+' · '+e.pid;cancelPendingAck()
      rawBinding=e.binding||'';formatRouteText()
