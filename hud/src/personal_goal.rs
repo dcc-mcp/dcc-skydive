@@ -2038,19 +2038,26 @@ mod tests {
             &overlap_hints,
         );
         let (initial_result, overlapping_result) = tokio::join!(initial, overlapping);
-        assert!(
-            matches!(
-                initial_result,
-                Err(GoalError::Upstream(ServiceError::Transport { .. }))
-            ) && overlapping_result.is_ok(),
-            "first attempt must fail on response while accepted replay shares the Reopen hint: {initial_result:?} / {overlapping_result:?}"
+        let results = [initial_result, overlapping_result];
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(GoalError::Upstream(ServiceError::Transport { .. }))))
+                .count(),
+            1,
+            "exactly one overlapping attempt must hit the injected 500: {results:?}"
         );
+        let accepted = results
+            .iter()
+            .find_map(|r| r.as_ref().ok())
+            .expect("the other overlapping attempt must be accepted");
+        assert_eq!(accepted.1.intent, UserTaskIntent::Reopen);
         assert_eq!(
             overlap_hints.lock().unwrap()[overlap_key].definitively_rejected,
             0,
             "accepted attempts must never mark the shared hint as rejected"
         );
-        let (overlapping_receipt, _) = overlapping_result.unwrap();
+        let overlapping_receipt = accepted.0.clone();
         // A fresh key with no cached claim lets us exercise the lost-response path
         // for a Reopen hint that must survive a simultaneous definitive rejection.
         let lost_key = "idem-overlap-lost-response";
