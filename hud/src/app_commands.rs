@@ -420,8 +420,9 @@ impl App {
                     "status": voice::shared_speaker_focus().status_json(),
                     "message": tr!("ui.speaker_focus.recording"),
                 }));
-                tokio::spawn(async move {
-                    let result = async {
+                let rt = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let result = rt.block_on(async {
                         let mut cap = audio_io::Capture::open(&device)?;
                         let mut pcm = Vec::with_capacity(crate::webrtc_peer::RATE as usize * 3);
                         let target_samples = (crate::webrtc_peer::RATE as usize * 26) / 10;
@@ -443,8 +444,7 @@ impl App {
                             crate::webrtc_peer::RATE,
                             "owner",
                         )
-                    }
-                    .await;
+                    });
                     match result {
                         Ok(stored) => emit(json!({
                             "op": "speaker_focus",
