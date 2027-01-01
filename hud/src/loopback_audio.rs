@@ -8,6 +8,8 @@
 //! never echoes itself. Gracefully degrades to a no-op when no speaker device
 //! or local Sherpa model is present.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use crate::recognizer::{self, Recognizer};
 use anyhow::{Context, Result, bail};
 use cpal::{

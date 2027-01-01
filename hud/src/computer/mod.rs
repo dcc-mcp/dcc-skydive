@@ -483,7 +483,7 @@ impl Turn<'_> {
         let mut last_action: Option<serde_json::Value> = None;
         let mut hud_started = false;
         let mut consecutive_empty_uia = 0u8;
-        #[allow(unused_assignments, unused_variables)]
+        #[cfg(windows)]
         let mut last_action_session_ms: u64 = 0;
         let mut last_speech_onset_seq: u64 =
             app_audio.as_ref().map_or(0, |a| a.speech_onset_count());
@@ -2372,7 +2372,10 @@ impl Turn<'_> {
                             last_step_was_reflex = true;
                             *actions += outcome.actions_fired.max(1);
                             changed = true;
-                            last_action_session_ms = started.elapsed().as_millis() as u64;
+                            #[cfg(windows)]
+                            {
+                                last_action_session_ms = started.elapsed().as_millis() as u64;
+                            }
                             last_action = None;
                             if let Some([fx, fy]) = outcome.final_point {
                                 last_pointer = Some(frame::PointerMarker {
@@ -2937,7 +2940,10 @@ impl Turn<'_> {
                     stage.note_location();
                 }
                 *actions += 1;
-                last_action_session_ms = started.elapsed().as_millis() as u64;
+                #[cfg(windows)]
+                {
+                    last_action_session_ms = started.elapsed().as_millis() as u64;
+                }
                 running(self.mode)?;
                 if matches!(step_item.step,Step::Click{ref modifiers,..} if modifiers.is_empty())
                     && self

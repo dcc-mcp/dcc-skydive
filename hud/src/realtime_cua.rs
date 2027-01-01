@@ -1195,6 +1195,7 @@ pub async fn run_gemini_live_ws_session(
     let tools = cua_tool_declarations();
     let is_duplex = model.contains("duplex");
     let thinking_level = "low";
+    #[cfg(windows)]
     const WS_JPEG_MAX_BYTES: usize = 110 * 1024;
 
     emit(json!({

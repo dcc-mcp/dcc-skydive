@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 // authorization flags or auto-approval commands. All coordinates use one frame.
 #[derive(Deserialize, Debug)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) enum Step {
     Move {
         point: [u16; 2],

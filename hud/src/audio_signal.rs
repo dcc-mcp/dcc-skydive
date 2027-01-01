@@ -9,6 +9,8 @@
 //! softer offbeat harmonies, and timbre changes (sine, triangle, piano, sawtooth,
 //! synth) while keeping CPU usage under ~0.15 ms per 10 ms hop.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 

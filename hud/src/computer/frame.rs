@@ -974,6 +974,7 @@ impl Frame {
     /// Capture a sparse RGB template from this frame at `point` (mapped from
     /// `space`) so 60 Hz visual trackers (`track_follow`, `track_hold`) can
     /// immediately re-locate an object that moved during VLM inference.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn capture_sparse_patch(
         &self,
         point: [u16; 2],
@@ -1012,6 +1013,7 @@ impl Frame {
     /// Sample the dominant saturated outer-rim accent RGB `[R, G, B]` of a UI
     /// capsule directly from this exact VLM decision frame (`t = 0`), preventing
     /// mid-inference L4/L5 row swaps from corrupting target-to-color bindings.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn capture_capsule_accent(&self, point: [u16; 2], space: [u32; 2]) -> Option<[u8; 3]> {
         let sw = space[0].max(2);
         let sh = space[1].max(2);

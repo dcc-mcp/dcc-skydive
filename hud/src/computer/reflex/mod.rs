@@ -8,6 +8,8 @@
 //! of held buttons/keys, and immediate `< 16 ms` yield on human takeover, focus
 //! loss, or stop signals.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use crate::voice::Mode;
 #[cfg(windows)]
 use crate::{audio_signal::MotifMatcher, cua::Lease, loopback_audio::AppAudioListener};
