@@ -1193,7 +1193,7 @@ mod tests {
             refuse_next_stop: bool,
             conflict_next_stop: bool,
             drop_next_run_response: bool,
-            reject_next_run_response_once: bool,
+            reject_first_run_response_for_key: Option<String>,
             unauthorized_next_run: bool,
             ut1_status: String,
             fallback_cancels: usize,
@@ -1325,7 +1325,7 @@ mod tests {
                                     }
                                     st.runs.insert(run_id.clone(), (intent, "completed".into()));
                                     if !idem_key.is_empty() {
-                                        st.idem.insert(idem_key, (run_id.clone(), req_ut));
+                                        st.idem.insert(idem_key.clone(), (run_id.clone(), req_ut));
                                     }
                                     if st.drop_next_run_response {
                                         st.drop_next_run_response = false;
@@ -1333,8 +1333,10 @@ mod tests {
                                         drop(stream);
                                         continue;
                                     }
-                                    if st.reject_next_run_response_once {
-                                        st.reject_next_run_response_once = false;
+                                    if st.reject_first_run_response_for_key.as_deref()
+                                        == Some(&idem_key)
+                                    {
+                                        st.reject_first_run_response_for_key = None;
                                         (
                                             "500 Internal Server Error",
                                             serde_json::json!({"error":"simulated transient failure"}),
@@ -2016,7 +2018,7 @@ mod tests {
         let overlap_key = "idem-overlap-accepted-replay";
         let overlap_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
         state.lock().unwrap().ut1_status = "completed".into();
-        state.lock().unwrap().reject_next_run_response_once = true;
+        state.lock().unwrap().reject_first_run_response_for_key = Some(overlap_key.to_string());
         let initial = auth_b.resume_or_reopen_with_hints(
             None,
             "reopen overlap".into(),
