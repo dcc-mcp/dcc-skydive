@@ -309,7 +309,7 @@ enum Lane {
     Plan(u64),
     Undo(u64),
     Duplex(u64),
-    Schedule,
+    Schedule(u64),
 }
 enum EventMsg {
     Ui(Command),
@@ -379,6 +379,7 @@ struct App {
     partial_warmed_at: Option<Instant>,
     undo_epoch: u64,
     undo_cancel: Option<tokio::sync::watch::Sender<bool>>,
+    goal_epoch: u64,
     duplex: duplex::Gate,
     task_queue: std::collections::VecDeque<task_queue::QueuedTask>,
     last_computer_activity: Option<Instant>,
@@ -501,7 +502,7 @@ impl App {
             None,
             Some(6),
         );
-        let emit = self.callback(Lane::Schedule);
+        let emit = self.callback(Lane::Schedule(self.goal_epoch));
         let query_owned = app_query;
         tokio::spawn(async move {
             match cua::close_app_windows(&query_owned).await {
@@ -709,7 +710,7 @@ impl App {
                         None,
                         Some(6),
                     );
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
                     let host = self.agent.host.clone();
                     tokio::spawn(async move {
                         match cua::launch_app_detached(&app_label).await {
@@ -807,7 +808,7 @@ impl App {
                     .cloned();
                 if let Some(item) = target {
                     let host = self.agent.host.clone();
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
                     let confirm_msg = tr!("app.schedule.cancelled", title = item.title);
                     tokio::spawn(async move {
                         let result = async {
@@ -870,7 +871,7 @@ impl App {
                     one_shot: None,
                 };
                 let host = self.agent.host.clone();
-                let emit = self.callback(Lane::Schedule);
+                let emit = self.callback(Lane::Schedule(self.goal_epoch));
                 let display_title =
                     title.unwrap_or_else(|| prompt.chars().take(28).collect::<String>());
                 let delay = intent.delay_seconds;
@@ -947,7 +948,7 @@ impl App {
         }
         self.schedule_listener_started = true;
         let host = self.agent.host.clone();
-        let emit = self.callback(Lane::Schedule);
+        let emit = self.callback(Lane::Schedule(self.goal_epoch));
         let stagger = self.prefs.computer || self.prefs.controls_call() || self.prefs.share_text;
         tokio::spawn(async move {
             if stagger {
@@ -1149,6 +1150,9 @@ impl App {
         self.plan_epoch += 1;
         self.window_epoch += 1;
         self.undo_epoch += 1;
+        self.goal_epoch += 1;
+        self.goal_aliases = Default::default();
+        self.goal_submitted_hints = Default::default();
         if let Some(cancel) = self.undo_cancel.take() {
             let _ = cancel.send(true);
         }
@@ -2439,7 +2443,7 @@ impl App {
                     self.warn(&tr!("app.schedule.offline"));
                 } else {
                     let host = self.agent.host.clone();
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2468,7 +2472,7 @@ impl App {
                     self.warn(&tr!("app.schedule.offline"));
                 } else {
                     let host = self.agent.host.clone();
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2505,7 +2509,7 @@ impl App {
                     let agent_id = self.agent.choice.agent.clone();
                     let goal_aliases = Arc::clone(&self.goal_aliases);
                     let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
                     tokio::spawn(async move {
                         let observed_goal_id = goal_id.clone();
                         let known_aliases =
@@ -2567,15 +2571,17 @@ impl App {
                                         map.entry(key).or_insert_with(|| {
                                             personal_goal::ObservedAlias {
                                                 user_task_id: task_id.to_string(),
-                                                goal_id: observed_goal_id,
+                                                goal_id: observed_goal_id.clone(),
                                             }
                                         });
                                     }
                                 }
-                                emit(json!({
-                                    "op": "goal_receipt",
-                                    "receipt": receipt,
-                                }))
+                                if receipt.goal_id.as_deref() == Some(observed_goal_id.as_str()) {
+                                    emit(json!({
+                                        "op": "goal_receipt",
+                                        "receipt": receipt,
+                                    }))
+                                }
                             }
                             Err(err) => emit(json!({
                                 "op": "warning",
@@ -2594,7 +2600,7 @@ impl App {
                 } else {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2635,7 +2641,7 @@ impl App {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
                     let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2643,6 +2649,7 @@ impl App {
                                 personal_goal::GoalAuthority::from_client(&client, &agent_id)?;
                             authority
                                 .resume_or_reopen_with_hints(
+                                    None,
                                     content,
                                     idempotency_key,
                                     user_task_id,
@@ -2679,7 +2686,7 @@ impl App {
                 } else {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
-                    let emit = self.callback(Lane::Schedule);
+                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -3000,6 +3007,7 @@ impl App {
                 return Ok(());
             }
             Lane::Duplex(id) if !self.duplex.is_live(id) => return Ok(()),
+            Lane::Schedule(id) if id != self.goal_epoch => return Ok(()),
             _ => (),
         }
         match op {
@@ -4577,6 +4585,7 @@ fn main() -> Result<()> {
         journal: rollback::ActionJournal::default(),
         partial_warmed_at: None,
         undo_epoch: 0,
+        goal_epoch: 0,
         undo_cancel: None,
         duplex: Default::default(),
         task_queue: Default::default(),
@@ -4621,6 +4630,11 @@ fn main() -> Result<()> {
                     .desktop
                     .as_ref()
                     .is_none_or(|d| !d.same_scope(&context));
+                if changed {
+                    app.goal_epoch += 1;
+                    app.goal_aliases = Default::default();
+                    app.goal_submitted_hints = Default::default();
+                }
                 if changed && (app.busy || app.voice.is_some() || app.session.is_some()) {
                     app.stop_voice(Mode::Stop);
                     app.reset();
