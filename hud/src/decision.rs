@@ -2292,16 +2292,19 @@ mod tests {
                 "name": "卸载微信",
                 "kind": "desktop",
                 "launch_path": r"C:\Program Files\Tencent\Weixin\Uninstall.exe",
+                "bundle_id": "com.tencent.xinWeChat.uninstall",
             }),
             json!({
                 "name": "微信输入法",
                 "kind": "desktop",
                 "launch_path": r"C:\Program Files\Tencent\WeType\WeType.exe",
+                "bundle_id": "com.tencent.inputmethod.wetype",
             }),
             json!({
                 "name": "微信",
                 "kind": "desktop",
                 "launch_path": r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+                "bundle_id": "com.tencent.xinWeChat",
             }),
         ];
         let chosen = select_installed(&catalog, "微信").expect("select WeChat");

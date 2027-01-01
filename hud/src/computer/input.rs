@@ -646,22 +646,36 @@ impl Step {
         }
         // Temporal instructions ("先不要点击", "播放时不要点击", "don't click yet",
         // "without clicking during") defer clicking until a later phase rather
-        // than banning clicks for the entire session.
-        let temporal_defer = [
-            "先不要点击", // i18n-allow
-            "暂不要点击", // i18n-allow
-            "时不要点击", // i18n-allow
-            "前不要点击", // i18n-allow
-            "后再点击",   // i18n-allow
-            "再选",       // i18n-allow
-            "点击开始",   // i18n-allow
-            "don'tclickyet",
-            "donotclickyet",
-            "withoutclickingduring",
+        // than banning clicks for the entire session. A "click start" cue only
+        // exempts the start click itself so subsequent hover-only bans stay active.
+        let purpose_lower = purpose.to_lowercase();
+        let start_click_exempt = [
+            "点击开始", // i18n-allow
             "clickstart",
         ]
         .iter()
-        .any(|phrase| words.contains(phrase));
+        .any(|phrase| words.contains(phrase))
+            && matches!(self, Self::Click { .. })
+            && [
+                "开始", // i18n-allow
+                "start", "play",
+            ]
+            .iter()
+            .any(|kw| purpose_lower.contains(kw));
+        let temporal_defer = start_click_exempt
+            || [
+                "先不要点击", // i18n-allow
+                "暂不要点击", // i18n-allow
+                "时不要点击", // i18n-allow
+                "前不要点击", // i18n-allow
+                "后再点击",   // i18n-allow
+                "再选",       // i18n-allow
+                "don'tclickyet",
+                "donotclickyet",
+                "withoutclickingduring",
+            ]
+            .iter()
+            .any(|phrase| words.contains(phrase));
         let hover_only = !temporal_defer
             && [
                 "不要点击",   // i18n-allow

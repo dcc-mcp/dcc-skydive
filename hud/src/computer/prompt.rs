@@ -208,14 +208,17 @@ impl Drop for PendingSpeculation {
 pub(super) async fn sample_live_motion(
     lease: &mut Lease,
     base: &Frame,
-    mode: &mut watch::Receiver<Mode>,
+    mode: &watch::Receiver<Mode>,
     probe_ms: u64,
 ) -> (Frame, motion::MotionTelemetry) {
     let grid_a = base.luma_grid();
     let t0 = Instant::now();
+    // Clone the watch receiver so a Stop fired during this 55 ms probe is
+    // never marked as seen on the caller's main receiver.
+    let mut stop_rx = mode.clone();
     tokio::select! {
         biased;
-        _ = mode.changed() => return (base.clone(), motion::MotionTelemetry::default()),
+        _ = stop_rx.changed() => return (base.clone(), motion::MotionTelemetry::default()),
         _ = sleep(Duration::from_millis(probe_ms)) => {}
     }
     let Ok(next) = Frame::read(lease).await else {

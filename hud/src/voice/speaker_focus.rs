@@ -519,15 +519,17 @@ impl SpeakerFocusEngine {
         let voiced = extract_voiced_samples(&pcm_16k);
         if voiced.len() < MIN_VOICED_SAMPLES {
             // Very short commands ("停", "好", "ok") lack enough voiced frames for
-            // reliable voiceprint verification; admit unless StrictOwner has no profile.
-            let admitted =
-                !(self.mode == SpeakerFocusMode::StrictOwner && self.enrolled_owner.is_none());
+            // reliable voiceprint verification: admit in Adaptive mode, but reject
+            // unverifiable short utterances in StrictOwner mode.
+            let admitted = self.mode != SpeakerFocusMode::StrictOwner;
             return FocusDecision {
                 admitted,
                 verdict: if admitted {
                     FocusVerdict::TooShortPass
-                } else {
+                } else if self.enrolled_owner.is_none() {
                     FocusVerdict::UnenrolledStrictBlock
+                } else {
+                    FocusVerdict::FilteredOtherSpeaker
                 },
                 similarity: if admitted { 1.0 } else { 0.0 },
                 speaker_id: 0,
@@ -642,6 +644,7 @@ impl SpeakerFocusEngine {
         };
 
         let owner_th = self.owner_similarity_threshold();
+        let total_raw = raw_windows.len().max(1);
         let mut segments: Vec<DiarizationSegment> = Vec::with_capacity(raw_windows.len());
         let mut owner_windows = 0usize;
         let mut best_owner_sim = -1.0f32;
@@ -682,9 +685,8 @@ impl SpeakerFocusEngine {
             }
         }
 
-        let total_w = segments.len().max(1);
-        let owner_ratio = owner_windows as f32 / total_w.max(owner_windows) as f32;
-        let mean_sim = sim_sum / total_w as f32;
+        let owner_ratio = owner_windows as f32 / total_raw as f32;
+        let mean_sim = sim_sum / total_raw as f32;
 
         // Admit if owner dominates (>= 50% of diarized windows OR peak clearly above threshold + near-field).
         let admitted = if is_far_field_tv && best_owner_sim < owner_th + 0.08 {
