@@ -1,5 +1,6 @@
 //! 100 Hz melodic motif matcher (`audio_watch`) and negation-safe speech trigger (`watch_speech`).
 
+#[allow(unused_imports)]
 use super::*;
 
 #[cfg(windows)]

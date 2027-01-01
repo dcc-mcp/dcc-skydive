@@ -1,5 +1,6 @@
 //! 60 Hz occlusion-resilient `track_hold` and streaming-ASR multi-target switcher.
 
+#[allow(unused_imports)]
 use super::*;
 
 /// Decoded live voice switching directive for multi-target `track_hold`.

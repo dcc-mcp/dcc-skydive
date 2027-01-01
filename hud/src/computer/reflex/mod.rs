@@ -8,30 +8,45 @@
 //! of held buttons/keys, and immediate `< 16 ms` yield on human takeover, focus
 //! loss, or stop signals.
 
-use crate::{
-    audio_signal::MotifMatcher, cua::Lease, loopback_audio::AppAudioListener, voice::Mode,
-};
+use crate::voice::Mode;
+#[cfg(windows)]
+use crate::{audio_signal::MotifMatcher, cua::Lease, loopback_audio::AppAudioListener};
+#[allow(unused_imports)]
 use anyhow::{Result, bail, ensure};
+#[cfg(windows)]
+use std::collections::VecDeque;
+#[cfg(any(windows, test))]
+use std::time::Duration;
 use std::{
-    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::sync::watch;
 
 mod audio;
+#[cfg(any(windows, test))]
 mod follow;
+#[cfg(any(windows, test))]
 mod hold;
+#[cfg(any(windows, test))]
 mod lanes;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
 mod triggers;
 mod vision;
 
-pub(crate) use {audio::*, follow::*, hold::*, lanes::*, triggers::*, vision::*};
+#[cfg(windows)]
+#[allow(unused_imports)]
+pub(crate) use triggers::*;
+#[allow(unused_imports)]
+pub(crate) use {audio::*, vision::*};
+#[cfg(any(windows, test))]
+#[allow(unused_imports)]
+pub(crate) use {follow::*, hold::*, lanes::*};
 
 /// One `(rect, key, condition)` specification for `watch_triggers`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]

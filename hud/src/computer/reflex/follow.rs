@@ -1,5 +1,6 @@
 //! 60-120 Hz object reveal detector, table-row estimator, and `track_follow` controller.
 
+#[allow(unused_imports)]
 use super::*;
 
 /// Detect a single localized foreground reveal/lift event against a settled

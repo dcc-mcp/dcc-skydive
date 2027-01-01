@@ -17,14 +17,12 @@
 use super::{Emit, Mode, running, timing};
 use anyhow::{Result, bail, ensure};
 use serde_json::json;
-#[cfg(any(windows, test))]
-use std::time::Instant;
 use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, watch};
 

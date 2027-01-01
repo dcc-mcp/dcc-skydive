@@ -1353,7 +1353,9 @@ pub async fn run_gemini_live_ws_session(
     // Capture initial WGC frame immediately and send it ahead of the opening directive
     // so the model already sees frame 0 before reasoning on the prompt.
     let mut encoder = ScreenH264Encoder::new(ScreenVideoConfig::default())?;
+    #[allow(unused_mut)]
     let mut last_fence = FrameFence::default();
+    #[allow(unused_mut, unused_variables)]
     let mut last_frame_hash: Option<u64> = None;
     #[cfg(windows)]
     if let Ok(frame) = lease.grab_native_frame_passive(160).await
@@ -1420,6 +1422,7 @@ pub async fn run_gemini_live_ws_session(
     let mut audio_batch: Vec<f32> = Vec::with_capacity(3200);
     let mut video_tick = tokio::time::interval(Duration::from_millis(280));
     video_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    #[allow(unused_mut, unused_variables)]
     let mut last_video_sent = Instant::now();
     let mut muted = matches!(*mode.borrow(), Mode::Mute);
     let mut actions_total = 0usize;

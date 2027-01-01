@@ -1,5 +1,6 @@
 //! 120 Hz keyboard/receptor geometry auto-calibrator and `watch_lanes` rhythm controller.
 
+#[allow(unused_imports)]
 use super::*;
 
 /// Detect the crisp top horizontal boundary of a bright receptor/keyboard bar

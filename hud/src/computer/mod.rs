@@ -483,6 +483,7 @@ impl Turn<'_> {
         let mut last_action: Option<serde_json::Value> = None;
         let mut hud_started = false;
         let mut consecutive_empty_uia = 0u8;
+        #[allow(unused_assignments, unused_variables)]
         let mut last_action_session_ms: u64 = 0;
         let mut last_speech_onset_seq: u64 =
             app_audio.as_ref().map_or(0, |a| a.speech_onset_count());
