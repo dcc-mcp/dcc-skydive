@@ -251,6 +251,7 @@ pub fn doctor_report() -> Value {
             "input_count": inputs.len(),
             "default_input": default_input,
             "inputs": inputs,
+            "speaker_focus": crate::voice::shared_speaker_focus().status_json(),
         },
         "bundle": {
             "cua_verified": cua_ok,
@@ -302,6 +303,18 @@ pub fn print_doctor(as_json: bool) -> anyhow::Result<()> {
         report["bundle"]["cua_verified"],
         report["bundle"]["cuemesh_verified"],
         report["bundle"]["local_asr_ready"]
+    );
+    println!(
+        "  Speaker focus    : mode={} · backend={} · enrolled={}",
+        report["audio"]["speaker_focus"]["mode"]
+            .as_str()
+            .unwrap_or("?"),
+        report["audio"]["speaker_focus"]["backend"]
+            .as_str()
+            .unwrap_or("?"),
+        report["audio"]["speaker_focus"]["enrolled"]
+            .as_bool()
+            .unwrap_or(false)
     );
     println!(
         "  Speech / Model   : {} / {} ({} · {})",

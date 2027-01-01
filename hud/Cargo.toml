@@ -21,6 +21,8 @@ wry = "0.57"
 cpal = "0.16"
 sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "process", "io-util"] }
+tokio-tungstenite = { version = "0.27.0", features = ["native-tls"] }
+futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 opus = "0.3.1"
@@ -32,17 +34,20 @@ bytes = "1"
 anyhow = "1"
 global-hotkey = "=0.11.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
-guidekit = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
-guidekit-client = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
-guidekit-overlay = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "be1533585e33c4a2071bce8e882aee2c3e7c55e8" }
-cuemesh-sdk = { git = "https://github.com/dcc-mcp/cuemesh.git", rev = "aad6388dc88236a2731be8fa8873bbb9eac2d726" }
+guidekit = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "205cd874cb50d44727dce40215e2c351b4e37356" }
+guidekit-client = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "205cd874cb50d44727dce40215e2c351b4e37356" }
+guidekit-overlay = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "205cd874cb50d44727dce40215e2c351b4e37356" }
+cuemesh-sdk = { git = "https://github.com/dcc-mcp/cuemesh.git", rev = "540757794446e4a11c8a2730ef56b5acbb106511" }
 personal-agent-core = { git = "https://github.com/dcc-mcp/personal-agent.git", rev = "7c1e2d4181be4139f2e1b6c78b5182dbac7633ec", default-features = false, features = ["voice", "http-adapter"] }
 
 [build-dependencies]
 winresource = "0.1"
 
+[dev-dependencies]
+rstest = "0.26.1"
+
 [target.'cfg(windows)'.dependencies]
-dcc-cua-sdk = { git = "https://github.com/dcc-mcp/dcc-cua.git", rev = "f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac" }
+dcc-cua-sdk = { git = "https://github.com/dcc-mcp/dcc-cua.git", rev = "770a8e071f4113b09c0fd827f868157ac86c7d73" }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

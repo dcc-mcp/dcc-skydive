@@ -39,6 +39,9 @@ pub struct Preferences {
     /// reply visually via GuideKit without spoken TTS/audio chatter unless the
     /// user unmutes the speaker button.
     pub voice_reply: bool,
+    /// Speaker diarization + voiceprint target-speaker focus policy (`off`,
+    /// `adaptive`, or `strict_owner`) to reject background TV / bystander speech.
+    pub speaker_focus: crate::voice::SpeakerFocusMode,
     /// UI language: "auto" follows the OS, otherwise a supported locale tag.
     pub language: String,
     pub choice: Choice,
@@ -54,6 +57,7 @@ impl Default for Preferences {
             share_text: false,
             sounds: true,
             voice_reply: false,
+            speaker_focus: crate::voice::SpeakerFocusMode::Adaptive,
             language: "auto".into(),
             choice: Choice::initial(),
         }

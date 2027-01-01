@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 // authorization flags or auto-approval commands. All coordinates use one frame.
 #[derive(Deserialize, Debug)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(super) enum Step {
     Move {
         point: [u16; 2],
@@ -114,6 +115,80 @@ pub(super) enum Step {
         element_id: u32,
         text: String,
     },
+    /// 60 Hz momentum-preserving visual object tracker with optional auto-reveal,
+    /// settle-click, and multi-round continuation.
+    TrackFollow {
+        point: [u16; 2],
+        #[serde(default)]
+        duration_ms: Option<u32>,
+        #[serde(default)]
+        click_on_settle: bool,
+        #[serde(default)]
+        auto_reveal: bool,
+        #[serde(default)]
+        multi: bool,
+    },
+    /// 60 Hz visual-servo hold-drag (self-calibrating collar/patch) with `< 20 ms` speech release
+    /// and optional multi-target voice-switched tracking (`~350 ms` partial-ASR switching).
+    TrackHold {
+        point: [u16; 2],
+        #[serde(default)]
+        duration_ms: Option<u32>,
+        #[serde(default)]
+        targets: Vec<super::reflex::VoiceHoldTarget>,
+        #[serde(default)]
+        initial_label: Option<String>,
+        #[serde(default)]
+        release_expr: Option<String>,
+    },
+    /// 120 Hz visual-condition key hold (releases `key` & optionally taps `then_key` on ROI match).
+    HoldUntil {
+        key: String,
+        rect: [u16; 4],
+        cond: String,
+        #[serde(default)]
+        duration_ms: Option<u32>,
+        #[serde(default)]
+        then_key: Option<String>,
+    },
+    /// 120 Hz multi-ROI visual cue trigger watcher.
+    WatchTriggers {
+        #[serde(default)]
+        duration_ms: Option<u32>,
+        triggers: Vec<super::reflex::TriggerSpec>,
+        #[serde(default)]
+        multi: bool,
+    },
+    /// 120 Hz multi-lane falling-cue & partner-echo key player.
+    WatchLanes {
+        #[serde(default)]
+        duration_ms: Option<u32>,
+        hit_y: u16,
+        lanes: Vec<(u16, String)>,
+    },
+    /// Real-time transposition-invariant melodic motif watcher on live loopback audio.
+    AudioWatch {
+        key: String,
+        #[serde(default)]
+        motif_notes: u8,
+        #[serde(default)]
+        duration_ms: Option<u32>,
+    },
+    /// 100 Hz streaming voice-command reflex with optional periodic key pulsing
+    /// and negation filtering (`match="a+b|c"`, `unless="neg1|neg2"`).
+    WatchSpeech {
+        #[serde(default)]
+        pulse_key: Option<String>,
+        #[serde(default)]
+        pulse_interval_ms: Option<u32>,
+        #[serde(default)]
+        then_key: Option<String>,
+        match_expr: String,
+        #[serde(default)]
+        unless_expr: Option<String>,
+        #[serde(default)]
+        duration_ms: Option<u32>,
+    },
     Wait {
         #[serde(default)]
         duration_ms: Option<u32>,
@@ -176,11 +251,20 @@ fn pixel(n: u16, len: u32) -> Result<u32> {
 }
 
 fn pixel_in_space(n: u16, space_len: u32, target_len: u32) -> Result<u32> {
+    pixel_in_space_tol(n, space_len, target_len, 0)
+}
+
+fn pixel_in_space_clamped(n: u16, space_len: u32, target_len: u32) -> Result<u32> {
+    let margin = (space_len / 8).max(16);
+    pixel_in_space_tol(n, space_len, target_len, margin)
+}
+
+fn pixel_in_space_tol(n: u16, space_len: u32, target_len: u32, margin: u32) -> Result<u32> {
     let n_u32 = u32::from(n);
-    let in_bounds = if space_len == 1000 {
+    let in_bounds = if space_len == 1000 && margin == 0 {
         n_u32 < 1000
     } else {
-        n_u32 <= space_len
+        n_u32 <= space_len.saturating_add(margin)
     };
     ensure!(
         in_bounds && space_len >= 2 && target_len >= 2,
@@ -303,7 +387,11 @@ pub(super) fn safe_typed_text(text: &str, goal: &str) -> bool {
     .iter()
     .any(|kw| goal_lower.contains(kw));
     if web_nav_goal
-        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && (trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("chrome://")
+            || trimmed.starts_with("edge://")
+            || trimmed.starts_with("about:"))
         && trimmed.len() <= 512
         && !trimmed.chars().any(|c| {
             c.is_control()
@@ -392,12 +480,18 @@ pub(super) fn safe_typed_text(text: &str, goal: &str) -> bool {
         ".bat",
         ".ps1",
         ".exe",
-        "password",
+        "password=",
+        "password:",
+        "passwd",
         "api_key",
         "apikey",
         "secret",
         "bearer ",
     ];
+    let password_goal = goal_lower.contains("password") || goal_lower.contains("密码"); // i18n-allow
+    if lower.contains("password") && !password_goal {
+        return false;
+    }
     !BLOCKED_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
@@ -437,6 +531,34 @@ pub(super) fn smart_drag_duration_ms_for(points: &[[u32; 2]], live_surface: bool
     }
 }
 
+fn contains_unnegated_risk_phrase(lower: &str, phrase: &str) -> bool {
+    const NEG_PREFIXES: &[&str] = &[
+        "不",   // i18n-allow
+        "没",   // i18n-allow
+        "勿",   // i18n-allow
+        "别",   // i18n-allow
+        "未",   // i18n-allow
+        "无需", // i18n-allow
+        "不要", // i18n-allow
+        "without ", "not ", "don't ", "dont ", "do not ", "never ", "no ",
+    ];
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(phrase) {
+        let abs = start + rel;
+        let prefix = &lower[..abs];
+        let trimmed_prefix = prefix.trim_end_matches([' ', '\t', ',', '\u{FF0C}']);
+        let negated = NEG_PREFIXES
+            .iter()
+            .any(|neg| prefix.ends_with(neg) || trimmed_prefix.ends_with(neg.trim_end()));
+        if !negated {
+            return true;
+        }
+        let step = lower[abs..].chars().next().map(char::len_utf8).unwrap_or(1);
+        start = abs + step;
+    }
+    false
+}
+
 impl Next {
     pub(super) fn new(
         requested_app: Option<String>,
@@ -457,16 +579,27 @@ impl Next {
         self
     }
     pub fn routine(&self) -> bool {
+        let lower = self.purpose.to_lowercase();
         matches!(self.risk, Risk::Routine)
             && !self.purpose.trim().is_empty()
             && self.purpose.chars().count() <= 140
             && ![
-                "终端",     // i18n-allow
+                "打开终端", // i18n-allow
+                "运行终端", // i18n-allow
+                "终端命令", // i18n-allow
+                "执行命令", // i18n-allow
                 "脚本",     // i18n-allow
                 "命令行",   // i18n-allow
                 "凭据",     // i18n-allow
-                "密码",     // i18n-allow
-                "删除",     // i18n-allow
+                "显示密码", // i18n-allow
+                "查看密码", // i18n-allow
+                "复制密码", // i18n-allow
+                "输入密码", // i18n-allow
+                "填写密码", // i18n-allow
+                "删除文件", // i18n-allow
+                "删除目录", // i18n-allow
+                "删除账户", // i18n-allow
+                "格式化",   // i18n-allow
                 "付款",     // i18n-allow
                 "支付",     // i18n-allow
                 "购买",     // i18n-allow
@@ -478,14 +611,21 @@ impl Next {
                 "设置权限", // i18n-allow
                 "授权登录", // i18n-allow
                 "shell",
-                "terminal",
+                "open terminal",
+                "run in terminal",
                 "command line",
                 "script",
-                "password",
+                "reveal password",
+                "show password",
+                "copy password",
+                "enter password",
+                "type password",
                 "buy ",
                 "purchase",
                 "payment",
-                "delete",
+                "delete file",
+                "delete folder",
+                "delete account",
                 "publish",
                 "credential",
                 "sign in",
@@ -493,7 +633,7 @@ impl Next {
                 "install ",
             ]
             .iter()
-            .any(|k| self.purpose.to_lowercase().contains(k))
+            .any(|k| contains_unnegated_risk_phrase(&lower, k))
     }
 }
 impl Step {
@@ -504,21 +644,62 @@ impl Step {
         if matches!(self, Self::Click { .. }) && named_click_exception(&words, purpose) {
             return true;
         }
-        let hover_only = [
-            "不要点击",   // i18n-allow
-            "不要单击",   // i18n-allow
-            "不要按下",   // i18n-allow
-            "只悬停",     // i18n-allow
-            "别点击",     // i18n-allow
-            "只移动鼠标", // i18n-allow
-            "withoutclicking",
-            "donotclick",
-            "don'tclick",
-            "hoveronly",
+        // Temporal instructions ("先不要点击", "播放时不要点击", "don't click yet",
+        // "without clicking during") defer clicking until a later phase rather
+        // than banning clicks for the entire session. A "click start" cue only
+        // exempts the start click itself so subsequent hover-only bans stay active.
+        let purpose_lower = purpose.to_lowercase();
+        let start_click_exempt = [
+            "点击开始", // i18n-allow
+            "clickstart",
         ]
         .iter()
-        .any(|phrase| words.contains(phrase));
-        !hover_only || matches!(self, Self::Move { .. })
+        .any(|phrase| words.contains(phrase))
+            && matches!(self, Self::Click { .. })
+            && [
+                "开始", // i18n-allow
+                "start", "play",
+            ]
+            .iter()
+            .any(|kw| purpose_lower.contains(kw));
+        let temporal_defer = start_click_exempt
+            || [
+                "先不要点击", // i18n-allow
+                "暂不要点击", // i18n-allow
+                "时不要点击", // i18n-allow
+                "前不要点击", // i18n-allow
+                "后再点击",   // i18n-allow
+                "再选",       // i18n-allow
+                "don'tclickyet",
+                "donotclickyet",
+                "withoutclickingduring",
+            ]
+            .iter()
+            .any(|phrase| words.contains(phrase));
+        let hover_only = !temporal_defer
+            && [
+                "不要点击",   // i18n-allow
+                "不要单击",   // i18n-allow
+                "不要按下",   // i18n-allow
+                "只悬停",     // i18n-allow
+                "别点击",     // i18n-allow
+                "只移动鼠标", // i18n-allow
+                "withoutclicking",
+                "donotclick",
+                "don'tclick",
+                "hoveronly",
+            ]
+            .iter()
+            .any(|phrase| words.contains(phrase));
+        !hover_only
+            || matches!(
+                self,
+                Self::Move { .. }
+                    | Self::TrackFollow {
+                        click_on_settle: false,
+                        ..
+                    }
+            )
     }
     pub fn input(&self, size: [u32; 2], goal: &str) -> Result<Value> {
         self.input_in_space([1000, 1000], size, goal, false)
@@ -595,10 +776,13 @@ impl Step {
                     tr!("computer.input_invalid_drag")
                 );
                 let from_px = [
-                    pixel_in_space(from[0], sw, w)?,
-                    pixel_in_space(from[1], sh, h)?,
+                    pixel_in_space_clamped(from[0], sw, w)?,
+                    pixel_in_space_clamped(from[1], sh, h)?,
                 ];
-                let to_px = [pixel_in_space(to[0], sw, w)?, pixel_in_space(to[1], sh, h)?];
+                let to_px = [
+                    pixel_in_space_clamped(to[0], sw, w)?,
+                    pixel_in_space_clamped(to[1], sh, h)?,
+                ];
                 let dur = duration_ms
                     .map(|d| d.clamp(80, 4500))
                     .unwrap_or_else(|| smart_drag_duration_ms_for(&[from_px, to_px], live_surface));
@@ -631,7 +815,10 @@ impl Step {
                 );
                 let mut px_points = Vec::with_capacity(points.len());
                 for p in points {
-                    px_points.push([pixel_in_space(p[0], sw, w)?, pixel_in_space(p[1], sh, h)?]);
+                    px_points.push([
+                        pixel_in_space_clamped(p[0], sw, w)?,
+                        pixel_in_space_clamped(p[1], sh, h)?,
+                    ]);
                 }
                 ensure!(
                     px_points.windows(2).any(|pair| pair[0] != pair[1]),
@@ -685,9 +872,10 @@ impl Step {
                 let alt = chord.iter().any(|k| k.eq_ignore_ascii_case("Alt"));
                 let shift = chord.iter().any(|k| k.eq_ignore_ascii_case("Shift"));
                 // Allow everyday browser/editor/DCC shortcuts (`Ctrl+L`, `Ctrl+T`,
-                // `Ctrl+R`, `Ctrl+N`, `Ctrl+O`, `Ctrl+C`, `Ctrl+Z`, `Ctrl+A`,
-                // `Ctrl+F`, `Escape`, plain `Delete`) while continuing to block
-                // OS-escaping, clipboard-exfil, or silent destructive chords.
+                // `Ctrl+R`, `Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+C`, `Ctrl+Z`,
+                // `Ctrl+A`, `Ctrl+F`, `Ctrl+H`, `Ctrl+Shift+P`, `Ctrl+,`,
+                // `Escape`, plain `Delete`) while continuing to block OS-escaping,
+                // clipboard-exfil, print-dialog, app-quit, or destructive chords.
                 ensure!(
                     !chord
                         .iter()
@@ -695,7 +883,8 @@ impl Step {
                         && !(alt && main.eq_ignore_ascii_case("F4"))
                         && !(shift && main.eq_ignore_ascii_case("Delete"))
                         && !(ctrl && alt && main.eq_ignore_ascii_case("Delete"))
-                        && !(ctrl && matches!(main.as_str(), "S" | "P" | "Q" | "V")),
+                        && !(ctrl && !shift && main.as_str() == "P")
+                        && !(ctrl && matches!(main.as_str(), "Q" | "V")),
                     "{}",
                     tr!("computer.input_key_risky")
                 );
@@ -746,6 +935,7 @@ impl Step {
                 (Some(&a), _) => vec![a],
                 _ => Vec::new(),
             },
+            Self::TrackFollow { point, .. } | Self::TrackHold { point, .. } => vec![*point],
             _ => Vec::new(),
         }
     }
@@ -778,6 +968,7 @@ impl Step {
                     shift_pt(p);
                 }
             }
+            Self::TrackFollow { point, .. } | Self::TrackHold { point, .. } => shift_pt(point),
             _ => {}
         }
     }
@@ -799,7 +990,9 @@ impl Step {
             | Self::DoubleClick { point }
             | Self::RightClick { point }
             | Self::MiddleClick { point }
-            | Self::Scroll { point, .. } => {
+            | Self::Scroll { point, .. }
+            | Self::TrackFollow { point, .. }
+            | Self::TrackHold { point, .. } => {
                 let [x, y] = map(point)?;
                 Some(super::frame::PointerMarker {
                     x,
@@ -1083,8 +1276,21 @@ mod tests {
     #[test]
     fn allows_everyday_browser_and_dcc_shortcuts() {
         for keys in [
-            "Ctrl+L", "Ctrl+T", "Ctrl+R", "Ctrl+N", "Ctrl+C", "Ctrl+Z", "Ctrl+A", "Ctrl+F",
-            "Escape", "Delete", "Enter",
+            "Ctrl+L",
+            "Ctrl+T",
+            "Ctrl+R",
+            "Ctrl+N",
+            "Ctrl+S",
+            "Ctrl+C",
+            "Ctrl+Z",
+            "Ctrl+A",
+            "Ctrl+F",
+            "Ctrl+H",
+            "Ctrl+Shift+P",
+            "Ctrl+Shift+B",
+            "Escape",
+            "Delete",
+            "Enter",
         ] {
             assert!(
                 Step::Press {
@@ -1096,11 +1302,82 @@ mod tests {
                 "everyday shortcut {keys} must be allowed"
             );
         }
+        assert!(safe_typed_text(
+            "chrome://password-manager/passwords",
+            "navigate to chrome password settings"
+        ));
+        assert!(
+            Next::new(
+                None,
+                "打开已保存的密码页面".into(), // i18n-allow
+                Risk::Routine,
+                Step::Click {
+                    point: [10, 20],
+                    modifiers: vec![]
+                }
+            )
+            .routine()
+        );
+        assert!(
+            Next::new(
+                None,
+                "打开 Chrome 密码管理器以查看 Etsy 登录信息但不显示密码".into(), // i18n-allow
+                Risk::Routine,
+                Step::Click {
+                    point: [10, 20],
+                    modifiers: vec![]
+                }
+            )
+            .routine()
+        );
+        assert!(
+            Next::new(
+                None,
+                "navigate to password manager without revealing password".into(),
+                Risk::Routine,
+                Step::Click {
+                    point: [10, 20],
+                    modifiers: vec![]
+                }
+            )
+            .routine()
+        );
+        assert!(
+            !Next::new(
+                None,
+                "显示密码".into(), // i18n-allow
+                Risk::Routine,
+                Step::Click {
+                    point: [10, 20],
+                    modifiers: vec![]
+                }
+            )
+            .routine()
+        );
+        assert!(
+            Next::new(
+                None,
+                "create shortcut from terminal to editor".into(),
+                Risk::Routine,
+                Step::Press {
+                    keys: "Ctrl+Shift+P".into(),
+                    duration_ms: None
+                }
+            )
+            .routine()
+        );
     }
 
     #[test]
     fn reject_commands_even_from_a_model() {
-        for keys in ["Win+R", "Ctrl+V", "Alt+F4", "Ctrl+S", "Shift+Delete"] {
+        for keys in [
+            "Win+R",
+            "Ctrl+V",
+            "Alt+F4",
+            "Ctrl+Q",
+            "Ctrl+P",
+            "Shift+Delete",
+        ] {
             assert!(
                 Step::Press {
                     keys: keys.into(),

@@ -50,7 +50,8 @@ let partialPreview='', partialTimer=null, quickOpen=false, quickAgent='', quickC
 let draft=null, localHint=false, reviewId=0, reviewKind='review'
 const heliumAgent='dcc-buddy-helium'
 const speechName=s=>t('ui.speech.'+s)
-let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true,language:'auto'}, route='local', installed=false, armed=false, canArm=false
+let prefs={speech:'local',media:'desktop',direct:true,computer:false,share_text:false,sounds:true,speaker_focus:'adaptive',language:'auto'}, route='local', installed=false, armed=false, canArm=false
+let speakerFocusState={mode:'adaptive',backend:'acoustic_mfcc',enrolled:false}, speakerFocusEnrolling=false
 let computer=false
 function computerChoice(enabled){
  computer=enabled
@@ -292,6 +293,7 @@ function panel(next=''){
  if(next==='keysPanel')renderKeys(hotkeys)
  if(next==='settings'){
    $('language').value=prefs.language||'auto'
+   syncSpeakerFocusUi()
    const audioHintText=localOnly?t('ui.audio_hint.local_only'):!ready?t('ui.audio_hint.no_mic'):prefs.speech==='helium'?t('ui.audio_hint.helium'):prefs.speech==='codex'?t('ui.audio_hint.codex'):t('ui.audio_hint.local')
    $('audioHint').textContent=audioHintText
    $('device').title=audioHintText
@@ -632,11 +634,25 @@ function renderSettingsModelCard(agentPrefix,applyHintText){
  addPill(useComputer?t('ui.computer.short_on'):(prefs.direct?t('ui.direct.short_on'):t('ui.direct.short_off')),useComputer)
  $('configure').title=$('picker').textContent+' — '+applyHintText
 }
+function syncSpeakerFocusUi(){
+ const sel=$('speakerFocus'), enrollBtn=$('enrollVoiceprint'), clearBtn=$('clearVoiceprint'), hint=$('speakerFocusHint')
+ if(!sel||!enrollBtn||!clearBtn||!hint)return
+ const mode=prefs.speaker_focus||speakerFocusState.mode||'adaptive'
+ sel.value=mode
+ const blocked=busy||pending||kind==='rtc'||kind==='text'||!!kind||speakerFocusEnrolling
+ sel.disabled=blocked
+ enrollBtn.disabled=blocked||!ready
+ clearBtn.hidden=!speakerFocusState.enrolled
+ clearBtn.disabled=blocked
+ const backendLabel=speakerFocusState.backend==='neural_3dspeaker'?t('ui.speaker_focus.backend_neural'):t('ui.speaker_focus.backend_acoustic')
+ hint.textContent=speakerFocusEnrolling?t('ui.speaker_focus.recording'):mode==='off'?t('ui.speaker_focus.hint_off'):speakerFocusState.enrolled?t('ui.speaker_focus.hint_enrolled',{backend:backendLabel}):t('ui.speaker_focus.hint_adaptive',{backend:backendLabel})
+}
 function refresh(){
  syncExecIsland()
  updatePhase()
  updateBuddyVisual()
  syncBreath()
+ syncSpeakerFocusUi()
  const voiceOn=!$('island').hidden
  const remote=kind==='rtc'||kind==='text'
  const blocked=busy||pending||remote
@@ -938,7 +954,8 @@ window.receive=e=>{
      if(navigator.platform.startsWith('Mac'))$('preset').textContent=t('ui.keys.preset_mac')
      online=e.online;ready=e.inputs.length>0;localDecoder=e.available;exchange=e.exchange||''
      choice=e.choice;localOnly=e.localOnly;limit=e.only;hotkeys=e.hotkeys
-     prefs={language:'auto',...e.prefs};installed=e.heliumInstalled;canArm=e.canArm;canUndo=!!e.canUndo
+     prefs={language:'auto',speaker_focus:'adaptive',...e.prefs};installed=e.heliumInstalled;canArm=e.canArm;canUndo=!!e.canUndo
+     if(e.speakerFocus)speakerFocusState=e.speakerFocus
      if(typeof e.outputMuted==='boolean'){silent=e.outputMuted;window.setBuddySpeechMuted?.(silent)}
      if(e.build?.display){$('buildVersion').textContent=t('ui.build.label',{version:e.build.display});$('buildVersion').title=e.build.display}
      $('language').value=prefs.language||'auto'
@@ -975,7 +992,8 @@ window.receive=e=>{
    case 'catalog':renderCatalog(e);break
    case 'configured':{
      const changed=e.prefs.sounds!==prefs.sounds
-     choice=e.choice;prefs={language:'auto',...e.prefs};armed=false
+     choice=e.choice;prefs={language:'auto',speaker_focus:'adaptive',...e.prefs};armed=false
+     if(e.speakerFocus)speakerFocusState=e.speakerFocus
      $('language').value=prefs.language||'auto'
      if(!prefs.sounds){stopRing();stopLocalSpeech()}
      if(changed&&prefs.sounds)sound('mic-on')
@@ -985,6 +1003,11 @@ window.receive=e=>{
      }else if(page==='modelsPanel'){panel('chat');notice(t('ui.models.saved'))}
      break
    }
+   case 'speaker_focus':
+     speakerFocusEnrolling=!!e.enrolling
+     if(e.status)speakerFocusState=e.status
+     if(msg){notice(msg,speakerFocusEnrolling?'':'good',3600);log(msg,'note',false)}
+     break
    case 'armed':armed=e.value;break
    case 'direct':
      armed=false;busy=true;cancelPendingAck()
@@ -1331,6 +1354,9 @@ $('computer').onclick=()=>computerChoice(!computer)
 $('direct').onclick=()=>applySettings({direct:!prefs.direct,computer:false,call_control:false})
 $('sounds').onclick=()=>applySettings({sounds:!prefs.sounds})
 $('language').onchange=()=>applySettings({language:$('language').value})
+$('speakerFocus').onchange=()=>applySettings({speaker_focus:$('speakerFocus').value})
+$('enrollVoiceprint').onclick=()=>dispatch('enroll_voiceprint')
+$('clearVoiceprint').onclick=()=>dispatch('clear_voiceprint')
 for(const b of $('sources').children)b.onclick=()=>chooseRoute(b.dataset.route,true)
 $('pickHelium').onclick=()=>selectRuntime(heliumAgent)
 $('pickClaude').onclick=()=>selectRuntime('claude-code')

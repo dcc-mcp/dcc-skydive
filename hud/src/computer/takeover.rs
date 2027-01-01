@@ -17,18 +17,102 @@
 use super::{Emit, Mode, running, timing};
 use anyhow::{Result, bail, ensure};
 use serde_json::json;
-#[cfg(any(windows, test))]
-use std::time::Instant;
 use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, watch};
 
 pub const TAKEOVER_PAUSE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_AUTO_RESUME_IDLE: Duration = Duration::from_millis(3_200);
+const AUTO_RESUME_POLL_MS: u64 = 80;
+const IDLE_JITTER_PX: i32 = 3;
+
+/// Deterministic cursor + mouse-button stillness tracker for hands-off auto-resume.
+/// Resets the idle clock whenever the physical cursor moves beyond `IDLE_JITTER_PX`
+/// or any mouse button remains pressed, firing once continuously still for `threshold`.
+#[derive(Debug, Default)]
+pub struct MouseIdleDetector {
+    anchor: Option<[i32; 2]>,
+    idle_since: Option<Instant>,
+}
+
+impl MouseIdleDetector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(
+        &mut self,
+        cursor_pos: Option<[i32; 2]>,
+        any_button_down: bool,
+        now: Instant,
+        threshold: Duration,
+    ) -> bool {
+        if any_button_down {
+            self.anchor = cursor_pos.or(self.anchor);
+            self.idle_since = None;
+            return false;
+        }
+        if let Some(pos) = cursor_pos {
+            match self.anchor {
+                Some(prev)
+                    if (pos[0] - prev[0]).abs() <= IDLE_JITTER_PX
+                        && (pos[1] - prev[1]).abs() <= IDLE_JITTER_PX => {}
+                _ => {
+                    self.anchor = Some(pos);
+                    self.idle_since = Some(now);
+                    return false;
+                }
+            }
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= threshold
+    }
+}
+
+#[cfg(windows)]
+fn physical_mouse_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    };
+    unsafe {
+        ((GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16) & 0x8000 != 0)
+            || ((GetAsyncKeyState(i32::from(VK_RBUTTON)) as u16) & 0x8000 != 0)
+            || ((GetAsyncKeyState(i32::from(VK_MBUTTON)) as u16) & 0x8000 != 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn physical_mouse_button_down() -> bool {
+    false
+}
+
+/// Resolve the configured hands-off auto-resume idle window (`3.2 s` default;
+/// `DCC_BUDDY_TAKEOVER_AUTO_RESUME_MS=0` disables auto-resume for manual-only mode).
+pub fn configured_auto_resume_idle() -> Option<Duration> {
+    if super::exchange::enabled() {
+        return None;
+    }
+    match std::env::var("DCC_BUDDY_TAKEOVER_AUTO_RESUME_MS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if matches!(trimmed, "0" | "false" | "FALSE" | "off" | "OFF") {
+                None
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .ok()
+                    .map(|ms| Duration::from_millis(ms.clamp(600, 120_000)))
+                    .or(Some(DEFAULT_AUTO_RESUME_IDLE))
+            }
+        }
+        Err(_) => Some(DEFAULT_AUTO_RESUME_IDLE),
+    }
+}
 /// Observed in Skydive (`double-tap Esc outside Skydive to stop`): two rising
 /// edges of `VK_ESCAPE` within 420 ms trigger an immediate emergency stop even
 /// when an external application owns foreground focus.
@@ -207,6 +291,7 @@ impl TakeoverPause {
 
     /// Pause execution gracefully after human cursor takeover.
     /// Fails closed immediately when `interactive` is `false` (headless fixture runs).
+    #[allow(dead_code)]
     pub async fn request(
         &self,
         mode: &mut watch::Receiver<Mode>,
@@ -215,8 +300,24 @@ impl TakeoverPause {
         step_purpose: &str,
         interactive: bool,
     ) -> Result<TakeoverDecision> {
+        self.request_with_auto_resume(mode, emit, app_name, step_purpose, interactive, None)
+            .await
+    }
+
+    /// Pause execution gracefully on human takeover, displaying a clear on-screen
+    /// GuideKit note and optionally auto-resuming once physical mouse motion and
+    /// mouse buttons stay completely idle for `auto_resume_idle`.
+    pub async fn request_with_auto_resume(
+        &self,
+        mode: &mut watch::Receiver<Mode>,
+        emit: &Emit,
+        app_name: &str,
+        step_purpose: &str,
+        interactive: bool,
+        auto_resume_idle: Option<Duration>,
+    ) -> Result<TakeoverDecision> {
         running(mode)?;
-        if !interactive {
+        if !interactive && auto_resume_idle.is_none() {
             timing::mark("human_takeover_non_interactive_stopped");
             bail!("{}", tr!("computer.human_takeover"));
         }
@@ -230,6 +331,13 @@ impl TakeoverPause {
                 answer: tx,
             });
         }
+        let pause_message = if let Some(idle_dur) = auto_resume_idle {
+            let secs = (idle_dur.as_secs_f32()).round().max(1.0) as u64;
+            tr!("computer.human_takeover_auto_resume_note", secs = secs)
+        } else {
+            tr!("computer.human_takeover")
+        };
+        crate::guide_overlay::write_action_note(&tr!("ui.guide.reply_paused"), &pause_message);
         timing::mark("human_takeover_paused");
         crate::diag::record(
             "computer.human_takeover_paused",
@@ -238,6 +346,7 @@ impl TakeoverPause {
                 "app": app_name,
                 "step": crate::diag::preview(step_purpose, 120),
                 "timeout_secs": TAKEOVER_PAUSE_TIMEOUT.as_secs(),
+                "auto_resume_ms": auto_resume_idle.map(|d| d.as_millis() as u64),
             }),
         );
         emit(json!({
@@ -245,9 +354,35 @@ impl TakeoverPause {
             "id": id,
             "app": app_name,
             "step": step_purpose,
-            "message": tr!("computer.human_takeover"),
+            "message": pause_message,
+            "auto_resume_ms": auto_resume_idle.map(|d| d.as_millis() as u64),
         }));
         let mut mode_stopped = false;
+        let mut auto_resumed = false;
+        let idle_fut = async {
+            let Some(threshold) = auto_resume_idle else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            let mut det = MouseIdleDetector::new();
+            let _ = det.update(
+                crate::platform::cursor_position().map(|(x, y)| [x, y]),
+                physical_mouse_button_down(),
+                Instant::now(),
+                threshold,
+            );
+            loop {
+                tokio::time::sleep(Duration::from_millis(AUTO_RESUME_POLL_MS)).await;
+                if det.update(
+                    crate::platform::cursor_position().map(|(x, y)| [x, y]),
+                    physical_mouse_button_down(),
+                    Instant::now(),
+                    threshold,
+                ) {
+                    return;
+                }
+            }
+        };
         let decision = tokio::select! {
             biased;
             _ = mode.changed() => {
@@ -256,8 +391,13 @@ impl TakeoverPause {
             }
             _ = tokio::time::sleep(TAKEOVER_PAUSE_TIMEOUT) => TakeoverDecision::Stop,
             decision = rx => decision.unwrap_or(TakeoverDecision::Stop),
+            () = idle_fut => {
+                auto_resumed = true;
+                TakeoverDecision::Resume(None)
+            }
         };
         self.respond_ui(Some(&id), false, None);
+        crate::guide_overlay::clear_action_note();
         let resumed = !mode_stopped && matches!(decision, TakeoverDecision::Resume(_));
         let followup = match &decision {
             TakeoverDecision::Resume(extra) if !mode_stopped => extra.clone(),
@@ -267,6 +407,7 @@ impl TakeoverPause {
             "op": "human_takeover_resumed",
             "id": id,
             "resumed": resumed,
+            "auto_resumed": auto_resumed,
             "instruction": followup,
             "message": if resumed {
                 tr!("computer.human_takeover_resumed")
@@ -274,7 +415,9 @@ impl TakeoverPause {
                 tr!("computer.human_takeover")
             },
         }));
-        timing::mark(if resumed {
+        timing::mark(if auto_resumed {
+            "human_takeover_auto_resumed"
+        } else if resumed {
             "human_takeover_resumed"
         } else {
             "human_takeover_stopped"
@@ -284,6 +427,7 @@ impl TakeoverPause {
             json!({
                 "id": id,
                 "resumed": resumed,
+                "auto_resumed": auto_resumed,
                 "has_instruction": followup.is_some(),
             }),
         );
@@ -576,5 +720,54 @@ mod tests {
             parse_takeover_speech("open desktop panel"),
             Some(TakeoverDecision::Stop)
         );
+    }
+
+    #[test]
+    fn mouse_idle_detector_resets_on_motion_or_held_buttons_and_fires_after_stillness() {
+        let mut det = MouseIdleDetector::new();
+        let t0 = Instant::now();
+        let need = Duration::from_millis(3_200);
+
+        assert!(!det.update(Some([100, 100]), false, t0, need));
+        // Tiny <= 3px sensor jitter does NOT reset stillness.
+        assert!(!det.update(
+            Some([102, 99]),
+            false,
+            t0 + Duration::from_millis(1_500),
+            need
+        ));
+        // Real cursor movement resets idle timer.
+        assert!(!det.update(
+            Some([240, 180]),
+            false,
+            t0 + Duration::from_millis(2_800),
+            need
+        ));
+        assert!(!det.update(
+            Some([240, 180]),
+            false,
+            t0 + Duration::from_millis(5_000),
+            need
+        ));
+        // Held mouse button keeps resetting idle timer.
+        assert!(!det.update(
+            Some([240, 180]),
+            true,
+            t0 + Duration::from_millis(5_500),
+            need
+        ));
+        // 3.2s of genuine stillness after button release triggers auto-resume!
+        assert!(!det.update(
+            Some([240, 180]),
+            false,
+            t0 + Duration::from_millis(5_600),
+            need
+        ));
+        assert!(det.update(
+            Some([241, 180]),
+            false,
+            t0 + Duration::from_millis(8_850),
+            need
+        ));
     }
 }

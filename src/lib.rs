@@ -102,6 +102,14 @@ impl SessionGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::{fixture, rstest};
+
+    #[fixture]
+    fn control_gate() -> SessionGate {
+        let mut gate = SessionGate::default();
+        gate.enter_control();
+        gate
+    }
 
     fn sample(gate: &SessionGate, sequence: u64) -> Observation {
         Observation {
@@ -116,6 +124,24 @@ mod tests {
         let observed = sample(&gate, 1);
         assert!(gate.observe(observed));
         assert!(!gate.admit(observed));
+    }
+
+    #[rstest]
+    #[case::monotonic_progress(1, 2, true)]
+    #[case::equal_sequence_rejected(2, 2, false)]
+    #[case::stale_sequence_rejected(3, 1, false)]
+    fn session_gate_enforces_strict_sequence_ordering(
+        mut control_gate: SessionGate,
+        #[case] first_seq: u64,
+        #[case] second_seq: u64,
+        #[case] expect_second_accepted: bool,
+    ) {
+        let first = sample(&control_gate, first_seq);
+        assert!(control_gate.observe(first));
+        assert!(control_gate.admit(first));
+        let second = sample(&control_gate, second_seq);
+        assert_eq!(control_gate.observe(second), expect_second_accepted);
+        assert_eq!(control_gate.admit(second), expect_second_accepted);
     }
 
     #[test]

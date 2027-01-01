@@ -108,6 +108,16 @@ impl SafetyReview {
                 "purpose": crate::diag::preview(purpose, 120),
             }),
         );
+        let screen_note = tr!(
+            "computer.safety_screen_note",
+            purpose = purpose,
+            code = code,
+            secs = SAFETY_CONFIRM_TIMEOUT.as_secs()
+        );
+        crate::guide_overlay::write_action_note(
+            &tr!("computer.user_action_needed_title"),
+            &screen_note,
+        );
         emit(json!({
             "op": "safety_review",
             "id": id,
@@ -123,6 +133,7 @@ impl SafetyReview {
             decision = rx => decision.unwrap_or(false),
         };
         self.respond_ui(Some(&id), false);
+        crate::guide_overlay::clear_action_note();
         emit(json!({
             "op": "safety_review_ended",
             "id": id,

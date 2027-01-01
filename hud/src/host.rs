@@ -88,7 +88,7 @@ pub struct DesktopTarget {
     pid: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Model {
     pub(crate) value: String,
     pub(crate) label: String,
@@ -119,7 +119,8 @@ fn load_model_catalog_file(path: &std::path::Path) -> Vec<Model> {
         return vec![];
     };
     use std::io::Read;
-    let Ok(cache) = serde_json::from_reader::<_, Cache>(file.take(8 * 1024 * 1024)) else {
+    let reader = std::io::BufReader::new(file.take(8 * 1024 * 1024));
+    let Ok(cache) = serde_json::from_reader::<_, Cache>(reader) else {
         return vec![];
     };
     cache
@@ -229,6 +230,19 @@ fn configured_model_catalog_path(codex_home: &std::path::Path) -> Option<PathBuf
     None
 }
 
+fn file_fingerprint(path: &std::path::Path) -> (u64, u128) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), mtime)
+}
+
 pub(crate) fn local_models() -> Vec<Model> {
     let Some(home) = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -239,19 +253,44 @@ pub(crate) fn local_models() -> Vec<Model> {
     else {
         return vec![];
     };
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     let mut candidates = Vec::new();
     if let Some(custom) = configured_model_catalog_path(&home) {
         candidates.push(custom);
     }
     candidates.push(home.join("models_cache.json"));
+
+    type CacheKey = (PathBuf, Vec<(PathBuf, u64, u128)>);
+    type ModelCacheSlot = std::sync::Mutex<Option<(CacheKey, Vec<Model>)>>;
+    static CACHE: std::sync::OnceLock<ModelCacheSlot> = std::sync::OnceLock::new();
+    let key: CacheKey = (
+        home.clone(),
+        candidates
+            .iter()
+            .map(|p| {
+                let (len, mtime) = file_fingerprint(p);
+                (p.clone(), len, mtime)
+            })
+            .collect(),
+    );
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((cached_key, models)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return models.clone();
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for path in candidates {
         for model in load_model_catalog_file(&path) {
             if seen.insert(model.value.clone()) {
                 out.push(model);
             }
         }
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((key, out.clone()));
     }
     out
 }

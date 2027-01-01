@@ -137,7 +137,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -148,7 +148,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1537,7 +1537,7 @@ dependencies = [
 [[package]]
 name = "cuemesh-adapters"
 version = "0.19.0"
-source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=aad6388dc88236a2731be8fa8873bbb9eac2d726#aad6388dc88236a2731be8fa8873bbb9eac2d726"
+source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=540757794446e4a11c8a2730ef56b5acbb106511#540757794446e4a11c8a2730ef56b5acbb106511"
 dependencies = [
  "async-trait",
  "cuemesh-core",
@@ -1550,7 +1550,7 @@ dependencies = [
 [[package]]
 name = "cuemesh-core"
 version = "0.19.0"
-source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=aad6388dc88236a2731be8fa8873bbb9eac2d726#aad6388dc88236a2731be8fa8873bbb9eac2d726"
+source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=540757794446e4a11c8a2730ef56b5acbb106511#540757794446e4a11c8a2730ef56b5acbb106511"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1565,7 +1565,7 @@ dependencies = [
 [[package]]
 name = "cuemesh-evolution"
 version = "0.19.0"
-source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=aad6388dc88236a2731be8fa8873bbb9eac2d726#aad6388dc88236a2731be8fa8873bbb9eac2d726"
+source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=540757794446e4a11c8a2730ef56b5acbb106511#540757794446e4a11c8a2730ef56b5acbb106511"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1574,7 +1574,7 @@ dependencies = [
 [[package]]
 name = "cuemesh-lifecycle"
 version = "0.19.0"
-source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=aad6388dc88236a2731be8fa8873bbb9eac2d726#aad6388dc88236a2731be8fa8873bbb9eac2d726"
+source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=540757794446e4a11c8a2730ef56b5acbb106511#540757794446e4a11c8a2730ef56b5acbb106511"
 dependencies = [
  "libc",
  "tokio",
@@ -1584,7 +1584,7 @@ dependencies = [
 [[package]]
 name = "cuemesh-manifest"
 version = "0.19.0"
-source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=aad6388dc88236a2731be8fa8873bbb9eac2d726#aad6388dc88236a2731be8fa8873bbb9eac2d726"
+source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=540757794446e4a11c8a2730ef56b5acbb106511#540757794446e4a11c8a2730ef56b5acbb106511"
 dependencies = [
  "serde",
  "serde_json",
@@ -1595,7 +1595,7 @@ dependencies = [
 [[package]]
 name = "cuemesh-persist"
 version = "0.19.0"
-source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=aad6388dc88236a2731be8fa8873bbb9eac2d726#aad6388dc88236a2731be8fa8873bbb9eac2d726"
+source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=540757794446e4a11c8a2730ef56b5acbb106511#540757794446e4a11c8a2730ef56b5acbb106511"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1619,7 +1619,7 @@ dependencies = [
 [[package]]
 name = "cuemesh-sdk"
 version = "0.19.0"
-source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=aad6388dc88236a2731be8fa8873bbb9eac2d726#aad6388dc88236a2731be8fa8873bbb9eac2d726"
+source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=540757794446e4a11c8a2730ef56b5acbb106511#540757794446e4a11c8a2730ef56b5acbb106511"
 dependencies = [
  "cuemesh-core",
  "cuemesh-lifecycle",
@@ -1636,7 +1636,7 @@ dependencies = [
 [[package]]
 name = "cuemesh-server"
 version = "0.19.0"
-source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=aad6388dc88236a2731be8fa8873bbb9eac2d726#aad6388dc88236a2731be8fa8873bbb9eac2d726"
+source = "git+https://github.com/dcc-mcp/cuemesh.git?rev=540757794446e4a11c8a2730ef56b5acbb106511#540757794446e4a11c8a2730ef56b5acbb106511"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -1753,6 +1753,7 @@ dependencies = [
  "cuemesh-sdk",
  "dcc-cua-sdk",
  "dcc-skydive",
+ "futures-util",
  "global-hotkey",
  "guidekit",
  "guidekit-client",
@@ -1762,6 +1763,7 @@ dependencies = [
  "opus",
  "personal-agent-core",
  "reqwest 0.12.28",
+ "rstest",
  "rtc",
  "serde",
  "serde_json",
@@ -1769,6 +1771,7 @@ dependencies = [
  "sherpa-onnx",
  "tao",
  "tokio",
+ "tokio-tungstenite 0.27.0",
  "uuid",
  "webrtc",
  "windows-sys 0.61.2",
@@ -1779,7 +1782,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-client"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "dcc-cua-protocol",
  "dcc-cua-workspace-hack",
@@ -1793,7 +1796,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-platform-windows"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "base64 0.22.1",
  "cursor-overlay",
@@ -1816,7 +1819,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-profiles"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "dcc-cua-semantic-profiles",
  "dcc-cua-workspace-hack",
@@ -1829,7 +1832,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-protocol"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "dcc-cua-workspace-hack",
  "libc",
@@ -1843,7 +1846,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-sdk"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "dcc-cua-client",
  "dcc-cua-platform-windows",
@@ -1860,7 +1863,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-semantic-profiles"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "dcc-cua-workspace-hack",
  "semver",
@@ -1873,7 +1876,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-showcase"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "dcc-cua-protocol",
  "dcc-cua-workspace-hack",
@@ -1891,7 +1894,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-uia"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "cua-driver-sdk",
  "dcc-cua-workspace-hack",
@@ -1905,7 +1908,7 @@ dependencies = [
 [[package]]
 name = "dcc-cua-workspace-hack"
 version = "1.37.1"
-source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac#f9cc14c5fdbe149aa658cf7c30cddb0678d0f4ac"
+source = "git+https://github.com/dcc-mcp/dcc-cua.git?rev=770a8e071f4113b09c0fd827f868157ac86c7d73#770a8e071f4113b09c0fd827f868157ac86c7d73"
 dependencies = [
  "bytemuck",
  "camino",
@@ -2121,7 +2124,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2356,7 +2359,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2704,6 +2707,12 @@ name = "futures-task"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
+
+[[package]]
+name = "futures-timer"
+version = "3.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af43fadb8a98512d547e37b4e92e0ced13e205c061b87b4623eff01d918d6968"
 
 [[package]]
 name = "futures-util"
@@ -3074,7 +3083,7 @@ dependencies = [
 [[package]]
 name = "guidekit"
 version = "0.2.0"
-source = "git+https://github.com/dcc-mcp/guidekit.git?rev=be1533585e33c4a2071bce8e882aee2c3e7c55e8#be1533585e33c4a2071bce8e882aee2c3e7c55e8"
+source = "git+https://github.com/dcc-mcp/guidekit.git?rev=205cd874cb50d44727dce40215e2c351b4e37356#205cd874cb50d44727dce40215e2c351b4e37356"
 dependencies = [
  "serde",
  "serde_json",
@@ -3083,7 +3092,7 @@ dependencies = [
 [[package]]
 name = "guidekit-client"
 version = "0.1.0"
-source = "git+https://github.com/dcc-mcp/guidekit.git?rev=be1533585e33c4a2071bce8e882aee2c3e7c55e8#be1533585e33c4a2071bce8e882aee2c3e7c55e8"
+source = "git+https://github.com/dcc-mcp/guidekit.git?rev=205cd874cb50d44727dce40215e2c351b4e37356#205cd874cb50d44727dce40215e2c351b4e37356"
 dependencies = [
  "guidekit",
  "ipckit",
@@ -3094,7 +3103,7 @@ dependencies = [
 [[package]]
 name = "guidekit-overlay"
 version = "0.1.0"
-source = "git+https://github.com/dcc-mcp/guidekit.git?rev=be1533585e33c4a2071bce8e882aee2c3e7c55e8#be1533585e33c4a2071bce8e882aee2c3e7c55e8"
+source = "git+https://github.com/dcc-mcp/guidekit.git?rev=205cd874cb50d44727dce40215e2c351b4e37356#205cd874cb50d44727dce40215e2c351b4e37356"
 dependencies = [
  "guidekit",
  "guidekit-client",
@@ -4292,7 +4301,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
 dependencies = [
- "proc-macro-crate 1.3.1",
+ "proc-macro-crate 3.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4781,7 +4790,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -5495,7 +5504,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5508,7 +5517,7 @@ dependencies = [
  "libc",
  "log",
  "socket2",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5758,6 +5767,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "relative-path"
+version = "1.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
+
+[[package]]
 name = "rend"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5930,6 +5945,35 @@ checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
 dependencies = [
  "hashbrown 0.16.1",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rstest"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5a3193c063baaa2a95a33f03035c8a72b83d97a54916055ba22d35ed3839d49"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "rstest_macros",
+]
+
+[[package]]
+name = "rstest_macros"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c845311f0ff7951c5506121a9ad75aec44d083c31583b2ea5a30bcb0b0abba0"
+dependencies = [
+ "cfg-if",
+ "glob",
+ "proc-macro-crate 3.5.0",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "relative-path",
+ "rustc_version",
+ "syn 2.0.119",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -6245,7 +6289,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6304,7 +6348,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7090,7 +7134,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8340,7 +8384,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9381,7 +9425,7 @@ dependencies = [
  "sha1 0.11.0",
  "time",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zopfli",
  "zstd 0.14.5",

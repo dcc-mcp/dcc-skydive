@@ -43,9 +43,20 @@ use std::{
 use tokio::sync::watch;
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+const GEMINI_LIVE_WS_URL: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 const OPENAI_REALTIME_CALLS_URL: &str = "https://api.openai.com/v1/realtime/calls";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-live-1";
 const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-realtime-1.5";
+
+/// Encode mono f32 PCM samples (`-1.0..=1.0`) into little-endian 16-bit PCM bytes.
+fn encode_pcm16_le(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let clamped = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&clamped.to_le_bytes());
+    }
+    out
+}
 
 /// WebRTC live video streaming defaults to **enabled** (zero-config).
 /// Set `DCC_BUDDY_WEBRTC_VIDEO=0` only to explicitly opt back into audio-only.
@@ -887,6 +898,30 @@ pub async fn run_live_video_session(
         device,
         initial_prompt,
     } = call;
+
+    // For Gemini Live, prefer direct bidirectional Live Interactions WebSocket
+    // (`WSS /v1beta/interactions/live`) which streams continuous adaptive 2 FPS
+    // video (`input.video.append`) + 16 kHz PCM audio (app loopback + mic) +
+    // sub-second `function_call` tools over standard TLS port 443 with zero
+    // UDP/ICE NAT traversal failures.
+    if let RealtimeProvider::GeminiLive {
+        ref api_key,
+        ref model,
+    } = provider
+    {
+        return run_gemini_live_ws_session(
+            api_key.clone(),
+            model.clone(),
+            target,
+            device,
+            initial_prompt,
+            mode,
+            emit,
+            output_muted,
+        )
+        .await;
+    }
+
     let host = &host;
     let mut lease = Lease::start(target.clone(), Scope::Computer).await?;
     let peer_cfg = match &provider {
@@ -978,6 +1013,7 @@ pub async fn run_live_video_session(
     }
 
     let mut capture = Capture::open(&device).ok();
+    let speaker_focus = crate::voice::shared_speaker_focus();
     let mut speaker = Speaker::open(output_muted.clone()).ok();
     let mut encoder = ScreenH264Encoder::new(ScreenVideoConfig::default())?;
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -996,7 +1032,8 @@ pub async fn run_live_video_session(
                 biased;
                 change = mode.changed() => {
                     if change.is_err() { break; }
-                    match *mode.borrow_and_update() {
+                    let next_mode = *mode.borrow_and_update();
+                    match next_mode {
                         Mode::Stop | Mode::Hangup => break,
                         Mode::Mute => muted = true,
                         Mode::Listen => {
@@ -1079,7 +1116,8 @@ pub async fn run_live_video_session(
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Some(pcm) = pcm && !muted && pcm.len() == FRAME {
+                    if let Some(mut pcm) = pcm && !muted && pcm.len() == FRAME {
+                        let _ = speaker_focus.gate_live_frame(&mut pcm, crate::webrtc_peer::RATE);
                         let _ = peer.send(&pcm).await;
                     }
                 }
@@ -1125,6 +1163,496 @@ pub async fn run_live_video_session(
     if let Some((client, cid)) = cuemesh_cleanup {
         let _ = client.end_call(&cid, false).await;
     }
+    result
+}
+
+/// True continuous bidirectional video + audio + function-calling Computer Use
+/// over Gemini Live Interactions WebSocket (`WSS /v1beta/interactions/live`).
+///
+/// Streams live WGC window frames (`input.video.append` at adaptive 2 FPS) and
+/// continuous 16 kHz PCM audio (WASAPI app loopback + Speaker-Focus-gated mic)
+/// while dispatching incoming `function_call` actions directly in-process via
+/// `dcc-cua-sdk` + 60 fps `GuideKit` overlay with sub-second reaction latency.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_gemini_live_ws_session(
+    api_key: String,
+    model: String,
+    target: Target,
+    device: String,
+    initial_prompt: Option<String>,
+    mut mode: watch::Receiver<Mode>,
+    emit: &Emit,
+    output_muted: Arc<AtomicBool>,
+) -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+    };
+
+    let mut lease = Lease::start(target.clone(), Scope::Computer).await?;
+    let sys_prompt = live_cua_system_instruction(&target);
+    let tools = cua_tool_declarations();
+    let is_duplex = model.contains("duplex");
+    let thinking_level = "low";
+    #[cfg(windows)]
+    const WS_JPEG_MAX_BYTES: usize = 110 * 1024;
+
+    emit(json!({
+        "op": "status",
+        "message": format!("Live Video Stream ({model}) connecting…")
+    }));
+
+    // Create the Live Interaction over REST first (proven reliable across
+    // Windows system proxies), then attach over WSS with `interaction.connect`.
+    let http = http_client()?;
+    let create_body = json!({
+        "model": model,
+        "store": false,
+        "system_instruction": sys_prompt,
+        "tools": tools,
+        "generation_config": {
+            "thinking_level": thinking_level,
+            "audio_config": {
+                "input_stream": "audio/pcm;rate=16000"
+            },
+            "speech_config": [{ "voice": "Fola", "language": "zh-CN" }],
+        }
+    });
+    let create_resp = http
+        .post(format!("{GEMINI_API_BASE}/interactions"))
+        .header("x-goog-api-key", &api_key)
+        .json(&create_body)
+        .send()
+        .await
+        .context("POST Gemini Live /v1beta/interactions")?;
+    let create_status = create_resp.status();
+    let create_text = create_resp.text().await.unwrap_or_default();
+    ensure!(
+        create_status.is_success(),
+        "Gemini Live interactions.create failed ({create_status}): {}",
+        crate::diag::preview(&create_text, 240)
+    );
+    let created: Value =
+        serde_json::from_str(&create_text).context("parse Gemini Live interaction receipt")?;
+    let interaction_id = created["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("Gemini Live response missing interaction `id`")?
+        .to_owned();
+
+    let mut req = GEMINI_LIVE_WS_URL
+        .into_client_request()
+        .context("build Gemini Live WebSocket request")?;
+    req.headers_mut().insert(
+        "x-goog-api-key",
+        HeaderValue::from_str(&api_key).context("invalid GEMINI_API_KEY header")?,
+    );
+
+    let (ws_stream, _) = match connect_async(req).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            crate::diag::record(
+                "realtime_cua.ws_connect_failed",
+                json!({"error": err.to_string(), "model": model}),
+            );
+            return Err(err).context("connect Gemini Live Interactions WebSocket");
+        }
+    };
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+    let connect_msg = json!({
+        "event_type": "interaction.connect",
+        "id": interaction_id,
+    });
+    ws_tx
+        .send(Message::Text(connect_msg.to_string().into()))
+        .await
+        .context("send Gemini Live interaction.connect")?;
+
+    // Helper to extract UTF-8 JSON from either Text or Binary WebSocket frames
+    // (Gemini Live commonly sends JSON server events inside Binary WS frames).
+    let ws_json_text = |msg: Message| -> Option<String> {
+        match msg {
+            Message::Text(txt) => Some(txt.to_string()),
+            Message::Binary(bin) => String::from_utf8(bin.to_vec()).ok(),
+            _ => None,
+        }
+    };
+
+    // Wait briefly for `interaction.connected` / `interaction.created` before streaming media.
+    let handshake_deadline = Instant::now() + Duration::from_secs(12);
+    let mut connected = false;
+    while Instant::now() < handshake_deadline {
+        let remaining = handshake_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, ws_rx.next()).await {
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                crate::diag::record(
+                    "realtime_cua.ws_error",
+                    json!({"stage": "handshake_close", "frame": format!("{frame:?}")}),
+                );
+                bail!("Gemini Live WS closed during handshake: {frame:?}");
+            }
+            Ok(Some(Ok(msg))) => {
+                if let Some(txt) = ws_json_text(msg)
+                    && let Ok(evt) = serde_json::from_str::<Value>(&txt)
+                {
+                    match evt["event_type"].as_str() {
+                        Some("interaction.created" | "interaction.connected") => {
+                            connected = true;
+                            break;
+                        }
+                        Some("error") => {
+                            let msg = evt["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Gemini Live handshake error");
+                            crate::diag::record(
+                                "realtime_cua.ws_error",
+                                json!({"stage": "handshake", "raw": crate::diag::preview(&txt, 240)}),
+                            );
+                            bail!("Gemini Live WS error: {msg}");
+                        }
+                        other => {
+                            crate::diag::record(
+                                "realtime_cua.ws_handshake_event",
+                                json!({"event_type": other, "raw": crate::diag::preview(&txt, 200)}),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                bail!("Gemini Live WS closed during handshake");
+            }
+            Ok(Some(Err(err))) => {
+                crate::diag::record(
+                    "realtime_cua.ws_error",
+                    json!({"stage": "handshake_err", "error": err.to_string()}),
+                );
+                bail!("Gemini Live WS handshake failed: {err}");
+            }
+            Err(_) => {
+                crate::diag::record(
+                    "realtime_cua.ws_error",
+                    json!({"stage": "handshake_timeout"}),
+                );
+                bail!("Gemini Live WS handshake timed out");
+            }
+        }
+    }
+    ensure!(connected, "Gemini Live WS did not acknowledge connection");
+
+    crate::diag::record(
+        "realtime_cua.ws_connected",
+        json!({"model": model, "thinking_level": thinking_level, "app": target.app_name}),
+    );
+    emit(json!({
+        "op": "status",
+        "message": format!("Live Video + Audio Stream active ({model})")
+    }));
+
+    // Capture initial WGC frame immediately and send it ahead of the opening directive
+    // so the model already sees frame 0 before reasoning on the prompt.
+    let mut encoder = ScreenH264Encoder::new(ScreenVideoConfig::default())?;
+    #[allow(unused_mut)]
+    let mut last_fence = FrameFence::default();
+    #[allow(unused_mut, unused_variables)]
+    let mut last_frame_hash: Option<u64> = None;
+    #[cfg(windows)]
+    if let Ok(frame) = lease.grab_native_frame_passive(160).await
+        && let Ok(jpg) =
+            encode_datachannel_jpeg(&frame.bgra, frame.width, frame.height, WS_JPEG_MAX_BYTES)
+    {
+        last_frame_hash = Some(crate::webrtc_video::fast_frame_hash(
+            &frame.bgra,
+            frame.width as usize,
+            frame.height as usize,
+        ));
+        last_fence = FrameFence {
+            frame_id: 1,
+            captured_at_ms: 0,
+            bounds: frame.bounds,
+            width: frame.width,
+            height: frame.height,
+        };
+        let _ = ws_tx
+            .send(Message::Text(
+                json!({
+                    "event_type": "input.video.append",
+                    "mime_type": "image/jpeg",
+                    "data": STANDARD.encode(&jpg),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+    }
+
+    if let Some(prompt) = initial_prompt.filter(|s| !s.trim().is_empty())
+        && !is_duplex
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = ws_tx
+            .send(Message::Text(
+                json!({
+                    "event_type": "input",
+                    "content": [{ "type": "text", "text": prompt }],
+                    "mode": "immediate",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+    }
+
+    // Start app loopback 16 kHz PCM tap (so Gemini hears melodies/speech natively!)
+    // plus optional microphone capture gated by SpeakerFocusEngine.
+    let (lb_tx, mut lb_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(64);
+    let _loopback = crate::loopback_audio::AppAudioListener::start_with_pcm_tap(
+        Arc::new(AtomicBool::new(false)),
+        Instant::now(),
+        Some(lb_tx),
+    );
+    let mut capture = if device.is_empty() && crate::audio_io::disabled() {
+        None
+    } else {
+        Capture::open(&device).ok()
+    };
+    let speaker_focus = crate::voice::shared_speaker_focus();
+    let _ = output_muted;
+    let mut audio_batch: Vec<f32> = Vec::with_capacity(3200);
+    let mut video_tick = tokio::time::interval(Duration::from_millis(280));
+    video_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    #[allow(unused_mut, unused_variables)]
+    let mut last_video_sent = Instant::now();
+    let mut muted = matches!(*mode.borrow(), Mode::Mute);
+    let mut actions_total = 0usize;
+    let mut logged_ws_events = 0usize;
+    let session_started = Instant::now();
+    let max_session = Duration::from_secs(180);
+    lease.reset_human_interrupt();
+
+    let result: Result<()> = async {
+        loop {
+            if session_started.elapsed() >= max_session {
+                break;
+            }
+            tokio::select! {
+                biased;
+                change = mode.changed() => {
+                    if change.is_err() { break; }
+                    let next_mode = *mode.borrow_and_update();
+                    match next_mode {
+                        Mode::Stop | Mode::Hangup => break,
+                        Mode::Mute => muted = true,
+                        Mode::Listen => muted = false,
+                        _ => {}
+                    }
+                }
+                _ = video_tick.tick() => {
+                    if lease.human_interrupted() {
+                        emit(json!({"op":"status","message":"Paused: human mouse/Esc takeover detected"}));
+                        break;
+                    }
+                    #[cfg(windows)]
+                    if let Ok(frame) = lease.grab_native_frame_passive(60).await {
+                        let hash = crate::webrtc_video::fast_frame_hash(
+                            &frame.bgra,
+                            frame.width as usize,
+                            frame.height as usize,
+                        );
+                        let changed = last_frame_hash != Some(hash);
+                        if (changed || last_video_sent.elapsed() >= Duration::from_secs(1))
+                            && let Ok(jpg) = encode_datachannel_jpeg(
+                                &frame.bgra,
+                                frame.width,
+                                frame.height,
+                                WS_JPEG_MAX_BYTES,
+                            )
+                        {
+                            last_frame_hash = Some(hash);
+                            last_fence.frame_id = last_fence.frame_id.saturating_add(1);
+                            last_fence.bounds = frame.bounds;
+                            last_fence.width = frame.width;
+                            last_fence.height = frame.height;
+                            let _ = ws_tx
+                                .send(Message::Text(
+                                    json!({
+                                        "event_type": "input.video.append",
+                                        "mime_type": "image/jpeg",
+                                        "data": STANDARD.encode(&jpg),
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            last_video_sent = Instant::now();
+                        }
+                    }
+                }
+                lb_chunk = lb_rx.recv() => {
+                    if let Some(chunk) = lb_chunk {
+                        audio_batch.extend_from_slice(&chunk);
+                        if audio_batch.len() >= 1600 {
+                            let rms = (audio_batch.iter().map(|&s| s * s).sum::<f32>()
+                                / audio_batch.len().max(1) as f32)
+                                .sqrt();
+                            if is_duplex || rms >= 0.0025 {
+                                let pcm_bytes = encode_pcm16_le(&audio_batch);
+                                let _ = ws_tx
+                                    .send(Message::Text(
+                                        json!({
+                                            "event_type": "input.audio.append",
+                                            "data": STANDARD.encode(&pcm_bytes),
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                            audio_batch.clear();
+                        }
+                    }
+                }
+                mic_chunk = async {
+                    match &mut capture {
+                        Some(cap) => cap.frames.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(mut pcm) = mic_chunk && !muted && pcm.len() == FRAME {
+                        let _ = speaker_focus.gate_live_frame(&mut pcm, crate::webrtc_peer::RATE);
+                        let pcm16k = crate::voice::speaker_focus::resample_to_16k(&pcm, crate::webrtc_peer::RATE);
+                        audio_batch.extend_from_slice(&pcm16k);
+                        if audio_batch.len() >= 1600 {
+                            let pcm_bytes = encode_pcm16_le(&audio_batch);
+                            audio_batch.clear();
+                            let _ = ws_tx
+                                .send(Message::Text(
+                                    json!({
+                                        "event_type": "input.audio.append",
+                                        "data": STANDARD.encode(&pcm_bytes),
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+                incoming = ws_rx.next() => {
+                    let Some(frame_res) = incoming else { break; };
+                    match frame_res {
+                        Ok(Message::Ping(payload)) => {
+                            let _ = ws_tx.send(Message::Pong(payload)).await;
+                        }
+                        Ok(Message::Close(_)) => break,
+                        Ok(msg) => {
+                            let Some(txt) = ws_json_text(msg) else { continue; };
+                            let Ok(evt) = serde_json::from_str::<Value>(&txt) else { continue; };
+                            let ev_kind = evt["event_type"].as_str();
+                            if logged_ws_events < 25 && ev_kind != Some("output.audio.append") {
+                                logged_ws_events += 1;
+                                crate::diag::record(
+                                    "realtime_cua.ws_event",
+                                    json!({
+                                        "event_type": ev_kind,
+                                        "raw": crate::diag::preview(&txt, 220),
+                                    }),
+                                );
+                            }
+                            match ev_kind {
+                                Some("function_call") => {
+                                    let call_id = evt["call_id"].as_str().unwrap_or_default();
+                                    let name = evt["name"].as_str().unwrap_or_default();
+                                    let args = &evt["arguments"];
+                                    let (is_error, payload, finished) = execute_tool_call(
+                                        name,
+                                        args,
+                                        &mut lease,
+                                        &last_fence,
+                                        emit,
+                                    )
+                                    .await;
+                                    actions_total += 1;
+                                    encoder.force_next_keyframe();
+                                    // Immediately push fresh post-action frame before function_result
+                                    // so the model sees the exact live state on the next token!
+                                    #[cfg(windows)]
+                                    if let Ok(post) = lease.grab_native_frame_passive(60).await
+                                        && let Ok(jpg) = encode_datachannel_jpeg(
+                                            &post.bgra,
+                                            post.width,
+                                            post.height,
+                                            WS_JPEG_MAX_BYTES,
+                                        )
+                                    {
+                                        last_fence.frame_id = last_fence.frame_id.saturating_add(1);
+                                        last_fence.bounds = post.bounds;
+                                        let _ = ws_tx
+                                            .send(Message::Text(
+                                                json!({
+                                                    "event_type": "input.video.append",
+                                                    "mime_type": "image/jpeg",
+                                                    "data": STANDARD.encode(&jpg),
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await;
+                                        last_video_sent = Instant::now();
+                                    }
+                                    let reply = gemini_function_result_event(
+                                        call_id,
+                                        name,
+                                        is_error,
+                                        payload,
+                                    );
+                                    let _ = ws_tx.send(Message::Text(reply.to_string().into())).await;
+                                    if finished {
+                                        break;
+                                    }
+                                }
+                                Some("output.transcript.delta" | "output.transcript.stop") => {
+                                    if let Some(text) = evt["text"].as_str().filter(|s| !s.is_empty()) {
+                                        let source = evt["source"].as_str().unwrap_or("model");
+                                        emit(json!({
+                                            "op": if source == "user" { "transcript" } else { "assistant" },
+                                            "message": text,
+                                        }));
+                                    }
+                                }
+                                Some("error") => {
+                                    let msg = evt["error"]["message"].as_str().unwrap_or("unknown");
+                                    crate::diag::record("realtime_cua.ws_error", json!({"error": msg}));
+                                    emit(json!({"op":"warning","message":format!("Live stream error: {msg}")}));
+                                }
+                                Some("interaction.completed" | "interaction.cancelled") => break,
+                                _ => {}
+                            }
+                        }
+                        Err(err) => bail!("Gemini Live WS read error: {err}"),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = ws_tx
+        .send(Message::Text(
+            json!({ "event_type": "interaction.complete" })
+                .to_string()
+                .into(),
+        ))
+        .await;
+    let _ = ws_tx.close().await;
+    let _ = lease.stop().await;
+    crate::diag::record(
+        "realtime_cua.ws_ended",
+        json!({"actions": actions_total, "elapsed_ms": session_started.elapsed().as_millis()}),
+    );
     result
 }
 
