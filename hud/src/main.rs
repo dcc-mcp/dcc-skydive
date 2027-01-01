@@ -309,7 +309,8 @@ enum Lane {
     Plan(u64),
     Undo(u64),
     Duplex(u64),
-    Schedule(u64),
+    Schedule,
+    Goal(u64),
 }
 enum EventMsg {
     Ui(Command),
@@ -502,7 +503,7 @@ impl App {
             None,
             Some(6),
         );
-        let emit = self.callback(Lane::Schedule(self.goal_epoch));
+        let emit = self.callback(Lane::Schedule);
         let query_owned = app_query;
         tokio::spawn(async move {
             match cua::close_app_windows(&query_owned).await {
@@ -710,7 +711,7 @@ impl App {
                         None,
                         Some(6),
                     );
-                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                    let emit = self.callback(Lane::Schedule);
                     let host = self.agent.host.clone();
                     tokio::spawn(async move {
                         match cua::launch_app_detached(&app_label).await {
@@ -808,7 +809,7 @@ impl App {
                     .cloned();
                 if let Some(item) = target {
                     let host = self.agent.host.clone();
-                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                    let emit = self.callback(Lane::Schedule);
                     let confirm_msg = tr!("app.schedule.cancelled", title = item.title);
                     tokio::spawn(async move {
                         let result = async {
@@ -871,7 +872,7 @@ impl App {
                     one_shot: None,
                 };
                 let host = self.agent.host.clone();
-                let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                let emit = self.callback(Lane::Schedule);
                 let display_title =
                     title.unwrap_or_else(|| prompt.chars().take(28).collect::<String>());
                 let delay = intent.delay_seconds;
@@ -948,7 +949,7 @@ impl App {
         }
         self.schedule_listener_started = true;
         let host = self.agent.host.clone();
-        let emit = self.callback(Lane::Schedule(self.goal_epoch));
+        let emit = self.callback(Lane::Schedule);
         let stagger = self.prefs.computer || self.prefs.controls_call() || self.prefs.share_text;
         tokio::spawn(async move {
             if stagger {
@@ -1150,9 +1151,6 @@ impl App {
         self.plan_epoch += 1;
         self.window_epoch += 1;
         self.undo_epoch += 1;
-        self.goal_epoch += 1;
-        self.goal_aliases = Default::default();
-        self.goal_submitted_hints = Default::default();
         if let Some(cancel) = self.undo_cancel.take() {
             let _ = cancel.send(true);
         }
@@ -2443,7 +2441,7 @@ impl App {
                     self.warn(&tr!("app.schedule.offline"));
                 } else {
                     let host = self.agent.host.clone();
-                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2472,7 +2470,7 @@ impl App {
                     self.warn(&tr!("app.schedule.offline"));
                 } else {
                     let host = self.agent.host.clone();
-                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2509,7 +2507,7 @@ impl App {
                     let agent_id = self.agent.choice.agent.clone();
                     let goal_aliases = Arc::clone(&self.goal_aliases);
                     let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
-                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
                     tokio::spawn(async move {
                         let observed_goal_id = goal_id.clone();
                         let known_aliases =
@@ -2600,7 +2598,7 @@ impl App {
                 } else {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
-                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2641,7 +2639,7 @@ impl App {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
                     let goal_submitted_hints = Arc::clone(&self.goal_submitted_hints);
-                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -2686,7 +2684,7 @@ impl App {
                 } else {
                     let host = self.agent.host.clone();
                     let agent_id = self.agent.choice.agent.clone();
-                    let emit = self.callback(Lane::Schedule(self.goal_epoch));
+                    let emit = self.callback(Lane::Goal(self.goal_epoch));
                     tokio::spawn(async move {
                         let result = async {
                             let client = host.connect().await?;
@@ -3007,7 +3005,7 @@ impl App {
                 return Ok(());
             }
             Lane::Duplex(id) if !self.duplex.is_live(id) => return Ok(()),
-            Lane::Schedule(id) if id != self.goal_epoch => return Ok(()),
+            Lane::Goal(id) if id != self.goal_epoch => return Ok(()),
             _ => (),
         }
         match op {

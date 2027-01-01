@@ -237,10 +237,10 @@ pub struct CachedHint {
     goal_id: Option<String>,
     target_id: Option<String>,
     hint: UserTaskHint,
-    /// Live attempts sharing this claim; eviction only after all are definitively
-    /// rejected so an accepted but unanswered replay keeps its original hint.
+    /// Live attempts sharing this claim; eviction only when no attempt is in
+    /// flight and none may have been accepted upstream.
     pending: usize,
-    definitively_rejected: usize,
+    may_have_accepted: bool,
 }
 
 /// In-session cache of pre-dispatch hint claims shared by HUD goal commands.
@@ -290,8 +290,8 @@ fn lookup_cached_hint(
 }
 
 /// Account for one attempt's outcome on a cached claim. The entry is evicted only
-/// when every attempt sharing the key was definitively rejected, never while any
-/// attempt is still in flight or was accepted upstream.
+/// when no attempt is in flight and no attempt may have been accepted upstream
+/// (i.e. every attempt was definitively rejected).
 fn release_cached_hint(hints: &HintCache, idempotency_key: &str, definitively_rejected: bool) {
     if idempotency_key.is_empty() {
         return;
@@ -303,10 +303,10 @@ fn release_cached_hint(hints: &HintCache, idempotency_key: &str, definitively_re
         return;
     };
     entry.pending = entry.pending.saturating_sub(1);
-    if definitively_rejected {
-        entry.definitively_rejected += 1;
+    if !definitively_rejected {
+        entry.may_have_accepted = true;
     }
-    if entry.pending == 0 && entry.definitively_rejected > 0 {
+    if entry.pending == 0 && !entry.may_have_accepted {
         entries.remove(idempotency_key);
     }
 }
@@ -964,7 +964,7 @@ fn claim_or_replay_hint(
                 target_id: expected_target_id.map(str::to_string),
                 hint: hint.clone(),
                 pending: 1,
-                definitively_rejected: 0,
+                may_have_accepted: false,
             },
         );
         return Ok((Some(hint), idempotency_key.to_string()));
@@ -1718,7 +1718,7 @@ mod tests {
                 target_id: None,
                 hint: first_hint.clone(),
                 pending: 0,
-                definitively_rejected: 0,
+                may_have_accepted: false,
             },
         );
         let (retry_receipt, replayed_hint) = auth_b
@@ -1822,7 +1822,7 @@ mod tests {
                 goal_id: None,
                 target_id: Some("ut-1".into()),
                 pending: 0,
-                definitively_rejected: 0,
+                may_have_accepted: false,
                 hint: UserTaskHint {
                     intent: UserTaskIntent::Reopen,
                     alias: Some("daily".into()),
@@ -2052,10 +2052,9 @@ mod tests {
             .find_map(|r| r.as_ref().ok())
             .expect("the other overlapping attempt must be accepted");
         assert_eq!(accepted.1.intent, UserTaskIntent::Reopen);
-        assert_eq!(
-            overlap_hints.lock().unwrap()[overlap_key].definitively_rejected,
-            0,
-            "accepted attempts must never mark the shared hint as rejected"
+        assert!(
+            overlap_hints.lock().unwrap()[overlap_key].may_have_accepted,
+            "accepted attempts must keep the shared hint alive"
         );
         let overlapping_receipt = accepted.0.clone();
         // A fresh key with no cached claim lets us exercise the lost-response path
@@ -2095,6 +2094,88 @@ mod tests {
             .unwrap();
         assert_eq!(recovered_hint.intent, UserTaskIntent::Reopen);
         assert_eq!(recovered.user_task_id, overlapping_receipt.user_task_id);
+
+        // 5b-11. A definitive rejection (401) followed by an accepted replay under the
+        //        same key must keep the cached hint; only all-definitive-rejection evicts.
+        let mixed_key = "idem-definitive-rejection-plus-accepted-replay";
+        let mixed_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        state.lock().unwrap().ut1_status = "completed".into();
+        {
+            // Another attempt sharing this claim is still in flight.
+            let mut entries = mixed_hints.lock().unwrap();
+            entries.insert(
+                mixed_key.to_string(),
+                CachedHint {
+                    operation: HintOperation::ResumeOrReopen,
+                    goal_id: None,
+                    target_id: Some("ut-1".into()),
+                    hint: UserTaskHint {
+                        intent: UserTaskIntent::Reopen,
+                        alias: Some("daily".into()),
+                        target_id: Some("ut-1".into()),
+                        summary: None,
+                    },
+                    pending: 1,
+                    may_have_accepted: false,
+                },
+            );
+        }
+        state.lock().unwrap().unauthorized_next_run = true;
+        let definitive = auth_b
+            .resume_or_reopen_with_hints(
+                None,
+                "reopen mixed".into(),
+                mixed_key.into(),
+                "ut-1".into(),
+                "completed",
+                Some("daily".into()),
+                &mixed_hints,
+            )
+            .await;
+        assert!(matches!(
+            definitive,
+            Err(GoalError::Upstream(ServiceError::Unauthorized { .. }))
+        ));
+        assert!(
+            mixed_hints.lock().unwrap().contains_key(mixed_key),
+            "definitive rejection must not evict while another attempt is pending"
+        );
+        assert_eq!(mixed_hints.lock().unwrap()[mixed_key].pending, 1);
+        release_cached_hint(&mixed_hints, mixed_key, false);
+        assert!(
+            mixed_hints.lock().unwrap()[mixed_key].may_have_accepted,
+            "accepted/lost-response outcome must keep the shared hint"
+        );
+        release_cached_hint(&mixed_hints, mixed_key, true);
+        assert!(
+            mixed_hints.lock().unwrap().contains_key(mixed_key),
+            "a single definitive rejection must never evict an accepted claim"
+        );
+
+        // All attempts definitively rejected -> cache entry evicted.
+        let all_reject_key = "idem-all-definitive-rejections";
+        let all_reject_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        state.lock().unwrap().unauthorized_next_run = true;
+        assert!(matches!(
+            auth_b
+                .resume_or_reopen_with_hints(
+                    None,
+                    "reopen rejected".into(),
+                    all_reject_key.into(),
+                    "ut-1".into(),
+                    "completed",
+                    Some("daily".into()),
+                    &all_reject_hints,
+                )
+                .await,
+            Err(GoalError::Upstream(ServiceError::Unauthorized { .. }))
+        ));
+        assert!(
+            !all_reject_hints
+                .lock()
+                .unwrap()
+                .contains_key(all_reject_key)
+        );
 
         // 5c. Explicit cancel + reopen generates a new run_id.
         let cancelled = auth_b
