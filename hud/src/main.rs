@@ -390,11 +390,7 @@ struct App {
     schedule_listener_started: bool,
     goal_aliases:
         Arc<std::sync::Mutex<std::collections::HashMap<String, personal_goal::ObservedAlias>>>,
-    goal_submitted_hints: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, personal_agent_core::http_adapter::UserTaskHint>,
-        >,
-    >,
+    goal_submitted_hints: personal_goal::HintCache,
     desktop_guide: Option<guide_overlay::DesktopGuideWriter>,
     desktop_guide_clear_at: Option<Instant>,
     screen_note_until: Option<Instant>,

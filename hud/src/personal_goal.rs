@@ -218,6 +218,60 @@ pub struct ObservedAlias {
     pub goal_id: String,
 }
 
+/// Operation that owns a cached pre-dispatch `UserTaskHint`. An idempotency key
+/// must never replay a hint across different operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HintOperation {
+    Submit,
+    ResumeOrReopen,
+}
+
+/// Pre-dispatch hint claim owned by a single operation and target task.
+#[derive(Clone, Debug)]
+pub struct CachedHint {
+    operation: HintOperation,
+    target_id: Option<String>,
+    hint: UserTaskHint,
+}
+
+/// In-session cache of pre-dispatch hint claims shared by HUD goal commands.
+pub type HintCache = std::sync::Arc<std::sync::Mutex<HashMap<String, CachedHint>>>;
+
+fn cached_hint_matches(
+    entry: &CachedHint,
+    operation: HintOperation,
+    expected_target_id: Option<&str>,
+) -> bool {
+    entry.operation == operation
+        && match expected_target_id {
+            Some(target) => entry.target_id.as_deref() == Some(target),
+            None => true,
+        }
+}
+
+fn cached_hint_conflict(idempotency_key: &str) -> GoalError {
+    GoalError::Upstream(ServiceError::Conflict {
+        reason: format!(
+            "idempotency key `{idempotency_key}` is already bound to a different operation or task"
+        ),
+    })
+}
+
+fn lookup_cached_hint(
+    hints: &HashMap<String, CachedHint>,
+    idempotency_key: &str,
+    operation: HintOperation,
+    expected_target_id: Option<&str>,
+) -> Result<Option<UserTaskHint>, GoalError> {
+    match hints.get(idempotency_key) {
+        Some(entry) if cached_hint_matches(entry, operation, expected_target_id) => {
+            Ok(Some(entry.hint.clone()))
+        }
+        Some(_) => Err(cached_hint_conflict(idempotency_key)),
+        None => Ok(None),
+    }
+}
+
 /// Thin async-safe adapter over `personal_agent_core::http_adapter::CueMeshHttpAuthority`
 /// reusing SkyDive's authenticated loopback `Client`.
 #[derive(Clone)]
@@ -316,12 +370,18 @@ impl GoalAuthority {
         idempotency_key: &str,
         requested: Option<&UserTaskHint>,
         known_aliases: &HashMap<String, ObservedAlias>,
-        submitted_hints: &HashMap<String, UserTaskHint>,
+        submitted_hints: &HintCache,
     ) -> Result<Option<UserTaskHint>, GoalError> {
         // Replay the exact hint used for a previous submission under the same key
         // before running state-dependent alias/intent normalization.
-        if let Some(original) = submitted_hints.get(idempotency_key) {
-            return Ok(Some(original.clone()));
+        let original = {
+            let snapshot = submitted_hints
+                .lock()
+                .map_err(|_| GoalError::Runtime("submitted hint cache lock poisoned".into()))?;
+            lookup_cached_hint(&snapshot, idempotency_key, HintOperation::Submit, None)?
+        };
+        if let Some(original) = original {
+            return Ok(Some(original));
         }
         let Some(hint) = requested else {
             return Ok(None);
@@ -417,7 +477,7 @@ impl GoalAuthority {
         &self,
         req: GoalSubmitRequest,
         known_aliases: &HashMap<String, ObservedAlias>,
-        submitted_hints: &std::sync::Arc<std::sync::Mutex<HashMap<String, UserTaskHint>>>,
+        submitted_hints: &HintCache,
     ) -> Result<(GoalReceipt, Option<UserTaskHint>), GoalError> {
         let outcome = evaluate_goal_policy(&req.goal, &req.trigger);
         if outcome.decision != Decision::ProposeDelegation {
@@ -425,24 +485,22 @@ impl GoalAuthority {
                 reason: outcome.reason,
             });
         }
-        let snapshot = submitted_hints
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let expected_target_id = req.user_task.as_ref().and_then(|h| h.target_id.as_deref());
         let user_task = self
             .resolve_submit_hint(
                 &req.goal.id,
                 &req.trigger.idempotency_key,
                 req.user_task.as_ref(),
                 known_aliases,
-                &snapshot,
+                submitted_hints,
             )
             .await?;
         let (user_task, inserted_key) = claim_or_replay_hint(
             submitted_hints,
             &req.trigger.idempotency_key,
+            HintOperation::Submit,
+            expected_target_id,
             user_task,
-            req.user_task.as_ref().and_then(|h| h.target_id.as_deref()),
         )?;
         let hint_for_caller = user_task.clone();
         let this = self.clone();
@@ -689,12 +747,19 @@ impl GoalAuthority {
         user_task_id: String,
         existing_status: &str,
         alias: Option<String>,
-        submitted_hints: &std::sync::Arc<std::sync::Mutex<HashMap<String, UserTaskHint>>>,
+        submitted_hints: &HintCache,
     ) -> Result<(GoalReceipt, UserTaskHint), GoalError> {
-        let cached_hint = submitted_hints
-            .lock()
-            .ok()
-            .and_then(|hints| hints.get(&idempotency_key).cloned());
+        let cached_hint = {
+            let hints = submitted_hints
+                .lock()
+                .map_err(|_| GoalError::Runtime("submitted hint cache lock poisoned".into()))?;
+            lookup_cached_hint(
+                &hints,
+                &idempotency_key,
+                HintOperation::ResumeOrReopen,
+                Some(&user_task_id),
+            )?
+        };
         let candidate_hint = if let Some(original) = cached_hint {
             original
         } else {
@@ -735,8 +800,9 @@ impl GoalAuthority {
         let (selected, inserted_key) = claim_or_replay_hint(
             submitted_hints,
             &idempotency_key,
-            Some(candidate_hint),
+            HintOperation::ResumeOrReopen,
             Some(user_task_id.as_str()),
+            Some(candidate_hint),
         )?;
         let hint = selected.ok_or_else(|| {
             GoalError::Runtime("resume_or_reopen requires a resolved user task hint".into())
@@ -824,13 +890,14 @@ impl GoalAuthority {
 }
 
 /// Atomically select an existing cached hint or insert `candidate` right before
-/// dispatch. When `expected_target_id` is supplied, rejects replaying a cached
-/// entry bound to a different task.
+/// dispatch. A key is bound to its operation and, when known, its target task;
+/// replay across different operations or targets fails closed.
 fn claim_or_replay_hint(
-    submitted_hints: &std::sync::Arc<std::sync::Mutex<HashMap<String, UserTaskHint>>>,
+    submitted_hints: &HintCache,
     idempotency_key: &str,
-    candidate: Option<UserTaskHint>,
+    operation: HintOperation,
     expected_target_id: Option<&str>,
+    candidate: Option<UserTaskHint>,
 ) -> Result<(Option<UserTaskHint>, Option<String>), GoalError> {
     if idempotency_key.is_empty() {
         return Ok((candidate, None));
@@ -839,19 +906,20 @@ fn claim_or_replay_hint(
         .lock()
         .map_err(|_| GoalError::Runtime("submitted hint cache lock poisoned".into()))?;
     if let Some(existing) = hints.get(idempotency_key) {
-        if let Some(expected_target) = expected_target_id
-            && existing.target_id.as_deref() != Some(expected_target)
-        {
-            return Err(GoalError::Upstream(ServiceError::Conflict {
-                reason: format!(
-                    "idempotency key `{idempotency_key}` is already bound to a different task"
-                ),
-            }));
+        if !cached_hint_matches(existing, operation, expected_target_id) {
+            return Err(cached_hint_conflict(idempotency_key));
         }
-        return Ok((Some(existing.clone()), None));
+        return Ok((Some(existing.hint.clone()), None));
     }
     if let Some(hint) = candidate {
-        hints.insert(idempotency_key.to_string(), hint.clone());
+        hints.insert(
+            idempotency_key.to_string(),
+            CachedHint {
+                operation,
+                target_id: expected_target_id.map(str::to_string),
+                hint: hint.clone(),
+            },
+        );
         return Ok((Some(hint), Some(idempotency_key.to_string())));
     }
     Ok((None, None))
@@ -1078,6 +1146,7 @@ mod tests {
             refuse_next_stop: bool,
             conflict_next_stop: bool,
             drop_next_run_response: bool,
+            unauthorized_next_run: bool,
             ut1_status: String,
             fallback_cancels: usize,
             runs: std::collections::HashMap<String, (String, String)>,
@@ -1186,38 +1255,46 @@ mod tests {
                                     )
                                 }
                             } else {
-                                st.run_seq += 1;
-                                let run_id = format!("run-{}", st.run_seq);
-                                let intent = parsed["user_task"]["intent"]
-                                    .as_str()
-                                    .unwrap_or("new")
-                                    .to_string();
-                                if intent == "reopen" {
-                                    st.ut1_status = "queued".into();
+                                if st.unauthorized_next_run {
+                                    st.unauthorized_next_run = false;
+                                    (
+                                        "401 Unauthorized",
+                                        serde_json::json!({"error":"unauthorized"}),
+                                    )
+                                } else {
+                                    st.run_seq += 1;
+                                    let run_id = format!("run-{}", st.run_seq);
+                                    let intent = parsed["user_task"]["intent"]
+                                        .as_str()
+                                        .unwrap_or("new")
+                                        .to_string();
+                                    if intent == "reopen" {
+                                        st.ut1_status = "queued".into();
+                                    }
+                                    let silent = parsed["notification"].as_str() == Some("silent");
+                                    if !silent {
+                                        st.inbox += 1;
+                                    }
+                                    st.runs.insert(run_id.clone(), (intent, "completed".into()));
+                                    if !idem_key.is_empty() {
+                                        st.idem.insert(idem_key, (run_id.clone(), req_ut));
+                                    }
+                                    if st.drop_next_run_response {
+                                        st.drop_next_run_response = false;
+                                        // Simulate accepted request whose HTTP response is lost in transit.
+                                        drop(stream);
+                                        continue;
+                                    }
+                                    (
+                                        "200 OK",
+                                        serde_json::json!({
+                                            "run_id": run_id,
+                                            "user_task_id": "ut-1",
+                                            "session_id": "sess-1",
+                                            "status": "completed"
+                                        }),
+                                    )
                                 }
-                                let silent = parsed["notification"].as_str() == Some("silent");
-                                if !silent {
-                                    st.inbox += 1;
-                                }
-                                st.runs.insert(run_id.clone(), (intent, "completed".into()));
-                                if !idem_key.is_empty() {
-                                    st.idem.insert(idem_key, (run_id.clone(), req_ut));
-                                }
-                                if st.drop_next_run_response {
-                                    st.drop_next_run_response = false;
-                                    // Simulate accepted request whose HTTP response is lost in transit.
-                                    drop(stream);
-                                    continue;
-                                }
-                                (
-                                    "200 OK",
-                                    serde_json::json!({
-                                        "run_id": run_id,
-                                        "user_task_id": "ut-1",
-                                        "session_id": "sess-1",
-                                        "status": "completed"
-                                    }),
-                                )
                             }
                         }
                         ("GET", p) if p.starts_with("/api/v1/runs/") => {
@@ -1575,10 +1652,14 @@ mod tests {
             summary: None,
         };
         let submitted_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
-        submitted_hints
-            .lock()
-            .unwrap()
-            .insert(retry_trigger.idempotency_key.clone(), first_hint.clone());
+        submitted_hints.lock().unwrap().insert(
+            retry_trigger.idempotency_key.clone(),
+            CachedHint {
+                operation: HintOperation::Submit,
+                target_id: None,
+                hint: first_hint.clone(),
+            },
+        );
         let (retry_receipt, replayed_hint) = auth_b
             .submit_goal_checked_with_hints(
                 GoalSubmitRequest {
@@ -1672,11 +1753,15 @@ mod tests {
         let race_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
         race_hints.lock().unwrap().insert(
             "idem-reopen-hint".into(),
-            UserTaskHint {
-                intent: UserTaskIntent::Reopen,
-                alias: Some("daily".into()),
+            CachedHint {
+                operation: HintOperation::ResumeOrReopen,
                 target_id: Some("ut-1".into()),
-                summary: None,
+                hint: UserTaskHint {
+                    intent: UserTaskIntent::Reopen,
+                    alias: Some("daily".into()),
+                    target_id: Some("ut-1".into()),
+                    summary: None,
+                },
             },
         );
         let (race_receipt, race_hint) = auth_b
@@ -1692,6 +1777,117 @@ mod tests {
             .unwrap();
         assert_eq!(race_hint.intent, UserTaskIntent::Reopen);
         assert_eq!(race_receipt.run_id, reopen_retry.run_id);
+
+        // 5b-7. A definitive rejection can evict a cached key, so a subsequent
+        //       resume for a different task with the same key must refuse to replay
+        //       the evicted task's Hint (cross-task race after cache eviction).
+        let evictable_key = "idem-evict-then-cross-task";
+        let evictable_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        state.lock().unwrap().ut1_status = "completed".into();
+        state.lock().unwrap().unauthorized_next_run = true;
+        let saved_ut1_status = state.lock().unwrap().ut1_status.clone();
+        let rejected = auth_b
+            .resume_or_reopen_with_hints(
+                "reopen task".into(),
+                evictable_key.into(),
+                "ut-1".into(),
+                "completed",
+                Some("daily".into()),
+                &evictable_hints,
+            )
+            .await;
+        assert!(matches!(
+            rejected,
+            Err(GoalError::Upstream(ServiceError::Unauthorized { .. }))
+        ));
+        assert!(!evictable_hints.lock().unwrap().contains_key(evictable_key));
+        let cross_task_after_eviction = auth_b
+            .resume_or_reopen_with_hints(
+                "reopen other task".into(),
+                evictable_key.into(),
+                "ut-2".into(),
+                "completed",
+                Some("daily".into()),
+                &evictable_hints,
+            )
+            .await;
+        assert!(cross_task_after_eviction.is_ok());
+        state.lock().unwrap().ut1_status = saved_ut1_status;
+
+        // 5b-8. Reusing a GoalSubmit key for GoalResume (and vice versa) fails closed,
+        //       even when both operations target the same task.
+        let mut shared_trigger = sample_trigger();
+        shared_trigger.idempotency_key = "idem-shared-across-operations".into();
+        let shared_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let resubmit_hint = UserTaskHint {
+            intent: UserTaskIntent::New,
+            alias: None,
+            target_id: Some("ut-1".into()),
+            summary: None,
+        };
+        let (_, submitted_hint) = auth_b
+            .submit_goal_checked_with_hints(
+                GoalSubmitRequest {
+                    goal: sample_goal(),
+                    trigger: shared_trigger.clone(),
+                    content: "submit task".into(),
+                    notification: NotificationMode::Silent,
+                    user_task: Some(resubmit_hint),
+                },
+                &HashMap::new(),
+                &shared_hints,
+            )
+            .await
+            .unwrap();
+        assert_eq!(submitted_hint.as_ref().unwrap().intent, UserTaskIntent::New);
+        let resume_on_submit_key = auth_b
+            .resume_or_reopen_with_hints(
+                "reopen task".into(),
+                shared_trigger.idempotency_key.clone(),
+                "ut-1".into(),
+                "completed",
+                None,
+                &shared_hints,
+            )
+            .await;
+        assert!(matches!(
+            resume_on_submit_key,
+            Err(GoalError::Upstream(ServiceError::Conflict { .. }))
+        ));
+        let resume_hints = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (_, resume_cached) = auth_b
+            .resume_or_reopen_with_hints(
+                "reopen task".into(),
+                "idem-resume-only".into(),
+                "ut-1".into(),
+                "completed",
+                None,
+                &resume_hints,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resume_cached.intent, UserTaskIntent::Reopen);
+        let resume_entry = resume_hints.lock().unwrap()["idem-resume-only"].clone();
+        let submit_on_resume_key = auth_b
+            .submit_goal_checked_with_hints(
+                GoalSubmitRequest {
+                    goal: sample_goal(),
+                    trigger: shared_trigger.clone(),
+                    content: "submit task".into(),
+                    notification: NotificationMode::Silent,
+                    user_task: None,
+                },
+                &HashMap::new(),
+                &std::sync::Arc::new(std::sync::Mutex::new(HashMap::from([(
+                    shared_trigger.idempotency_key.clone(),
+                    resume_entry,
+                )]))),
+            )
+            .await;
+        assert!(matches!(
+            submit_on_resume_key,
+            Err(GoalError::Upstream(ServiceError::Conflict { .. }))
+        ));
 
         // 5c. Explicit cancel + reopen generates a new run_id.
         let cancelled = auth_b
