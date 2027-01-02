@@ -26,13 +26,13 @@ use std::fmt;
 
 use dcc_skydive::cuemesh::Client;
 use personal_agent_core::http_adapter::{
-    CueMeshHttpAuthority, HttpAdapterConfig, NotificationMode, RunReceipt, ScheduleRecord,
-    ScheduleRequest, ScheduleRunReceipt, UserTaskHint, UserTaskIntent,
+    CueMeshHttpAuthority, HttpAdapterConfig, NotificationMode, RunReceipt, ScheduleEnableReceipt,
+    ScheduleRecord, ScheduleRequest, ScheduleRunReceipt, UserTaskHint, UserTaskIntent,
 };
 use personal_agent_core::policy::{self, Decision, Goal, PolicyOutcome, Trigger};
 use personal_agent_core::service::ServiceError;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Errors surfaced by the durable goal bridge.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -350,52 +350,6 @@ impl GoalAuthority {
         CueMeshHttpAuthority::new(self.config.clone()).map_err(GoalError::from)
     }
 
-    fn schedules_path(&self) -> String {
-        let base = self.config.agent_id.trim();
-        format!(
-            "/api/v1/personal/{}/schedules",
-            percent_encode_segment(base)
-        )
-    }
-
-    async fn resolve_schedule_target_dcc(
-        &self,
-        schedule_id: &str,
-    ) -> Result<Option<String>, GoalError> {
-        let path = self.schedules_path();
-        let value: Value = self
-            .client
-            .get(&path)
-            .await
-            .map_err(|e| GoalError::Runtime(e.to_string()))?;
-        let target = value["schedules"].as_array().and_then(|items| {
-            items.iter().find_map(|item| {
-                if item["id"].as_str() == Some(schedule_id) {
-                    item["target_dcc"].as_str().map(str::to_string)
-                } else {
-                    None
-                }
-            })
-        });
-        Ok(target)
-    }
-
-    async fn ensure_schedule_revision_capability(&self) -> Result<(), GoalError> {
-        let runtime: Value = self
-            .client
-            .get("/api/v1/runtime")
-            .await
-            .map_err(|e| GoalError::Runtime(e.to_string()))?;
-        match runtime["features"]["schedule_expected_revision"].as_bool() {
-            Some(true) => Ok(()),
-            Some(false) | None => Err(GoalError::Upstream(ServiceError::UnsupportedCapability {
-                capability: "schedule_expected_revision",
-                reason: "authority does not advertise schedule_expected_revision".into(),
-                applied_id: None,
-            })),
-        }
-    }
-
     /// In-session alias ownership guard paired with idempotent retry hint replay.
     ///
     /// On pinned CueMesh `aad6388d`, `GET /api/v1/user-tasks` omits `alias` and
@@ -617,6 +571,7 @@ impl GoalAuthority {
 
     /// Create (unconditional `expected_revision = None`) or conditionally update a
     /// durable 5-field cron schedule.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn save_schedule(
         &self,
         schedule: ScheduleRequest,
@@ -639,84 +594,25 @@ impl GoalAuthority {
         .map_err(|e| GoalError::Runtime(e.to_string()))?
     }
 
-    /// Explicitly pause an authorized durable schedule using optimistic concurrency
-    /// while preserving any existing `target_dcc` metadata that the pinned
-    /// `personal-agent-core` `ScheduleRequest` omits.
+    /// Change only the enabled state of an existing durable schedule.
+    /// The SDK checks the expected revision and preserves the authority's
+    /// actual configuration, including a nullable DCC target.
     /// Call hangup / local stop never invokes this.
-    pub async fn pause_schedule(
+    pub async fn set_schedule_enabled(
         &self,
-        mut schedule: ScheduleRequest,
+        schedule_id: String,
         expected_revision: u64,
-    ) -> Result<ScheduleRecord, GoalError> {
-        let expr = validate_cron_5_fields(&schedule.schedule_expr)?.to_string();
-        let expected = resolve_expected_revision(false, Some(expected_revision))?
-            .ok_or(GoalError::MissingExpectedRevision)?;
-        schedule.schedule_expr = expr;
-        schedule.enabled = false;
-
-        let existing_target_dcc = self.resolve_schedule_target_dcc(&schedule.id).await?;
-        if existing_target_dcc.is_none() {
-            return self.save_schedule(schedule, false, Some(expected)).await;
-        }
-
-        // Preserve `target_dcc` while keeping CueMesh's `expected_revision` guard
-        // and fail-closed capability preflight.
-        self.ensure_schedule_revision_capability().await?;
-        let url = format!(
-            "{}{}",
-            self.config.base_url.trim_end_matches('/'),
-            self.schedules_path()
-        );
-        let body = json!({
-            "id": schedule.id,
-            "name": schedule.name,
-            "schedule_expr": schedule.schedule_expr,
-            "prompt": schedule.prompt,
-            "enabled": false,
-            "expected_revision": expected,
-            "target_dcc": existing_target_dcc,
-        });
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(self.config.timeout)
-            .build()
-            .map_err(|e| GoalError::Runtime(e.to_string()))?;
-        let resp = http
-            .post(&url)
-            .bearer_auth(&self.config.bearer_token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| GoalError::Runtime(e.to_string()))?;
-        let status = resp.status();
-        let payload: Value = resp.json().await.unwrap_or(Value::Null);
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(GoalError::Upstream(ServiceError::Unauthorized {
-                reason: payload["error"]
-                    .as_str()
-                    .unwrap_or("unauthorized")
-                    .to_string(),
-            }));
-        }
-        if status == reqwest::StatusCode::CONFLICT {
-            let current = payload["revision"].as_u64().unwrap_or(0);
-            let reason = payload["error"]
-                .as_str()
-                .unwrap_or("revision conflict")
-                .to_string();
-            return Err(GoalError::Upstream(ServiceError::RevisionConflict {
-                expected,
-                current,
-                reason,
-            }));
-        }
-        if !status.is_success() {
-            return Err(GoalError::Runtime(format!(
-                "schedule pause failed with HTTP {status}"
-            )));
-        }
-        parse_schedule_record(&payload, &schedule.id)
+        enabled: bool,
+    ) -> Result<ScheduleEnableReceipt, GoalError> {
+        resolve_expected_revision(false, Some(expected_revision))?;
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let auth = this.authority()?;
+            auth.set_schedule_enabled_checked(&schedule_id, expected_revision, enabled)
+                .map_err(GoalError::from)
+        })
+        .await
+        .map_err(|e| GoalError::Runtime(e.to_string()))?
     }
 
     /// Manually trigger a durable schedule with an explicit `expected_revision`.
@@ -1008,30 +904,6 @@ fn percent_encode_segment(segment: &str) -> String {
     out
 }
 
-fn parse_schedule_record(payload: &Value, schedule_id: &str) -> Result<ScheduleRecord, GoalError> {
-    let item = payload["schedules"]
-        .as_array()
-        .and_then(|items| items.iter().find(|i| i["id"].as_str() == Some(schedule_id)))
-        .ok_or_else(|| {
-            GoalError::Runtime(format!(
-                "paused schedule `{schedule_id}` missing from response"
-            ))
-        })?;
-    Ok(ScheduleRecord {
-        id: item["id"].as_str().unwrap_or(schedule_id).to_string(),
-        name: item["name"].as_str().unwrap_or_default().to_string(),
-        schedule_expr: item["schedule_expr"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        prompt: item["prompt"].as_str().unwrap_or_default().to_string(),
-        enabled: item["enabled"].as_bool().unwrap_or(false),
-        revision: item["revision"].as_u64(),
-        last_run_id: item["last_run_id"].as_str().map(str::to_string),
-        run_count: item["run_count"].as_u64(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,6 +1060,9 @@ mod tests {
             revision: u64,
             enabled: bool,
             target_dcc: Option<String>,
+            schedule_posts: usize,
+            revision_capability: Option<bool>,
+            drop_next_schedule_response: bool,
             run_seq: u64,
             inbox: usize,
             refuse_next_stop: bool,
@@ -1273,7 +1148,7 @@ mod tests {
                                 "product": "CueMesh",
                                 "version": "0.19.0",
                                 "api_version": "v1",
-                                "features": { "schedule_expected_revision": true }
+                                "features": st.revision_capability.map(|enabled| serde_json::json!({"schedule_expected_revision": enabled})).unwrap_or_else(|| serde_json::json!({}))
                             }),
                         ),
                         ("GET", "/api/v1/inbox") => {
@@ -1468,6 +1343,7 @@ mod tests {
                             ("200 OK", serde_json::json!({"schedules": list}))
                         }
                         ("POST", "/api/v1/personal/codex/schedules") => {
+                            st.schedule_posts += 1;
                             if let Some(expected) = parsed["expected_revision"].as_u64()
                                 && expected != st.revision
                             {
@@ -1483,9 +1359,15 @@ mod tests {
                                 st.enabled = parsed["enabled"].as_bool().unwrap_or(true);
                                 // Match CueMesh aad6388d: omitted target_dcc clears stored value.
                                 st.target_dcc = parsed["target_dcc"].as_str().map(str::to_string);
+                                if st.drop_next_schedule_response {
+                                    st.drop_next_schedule_response = false;
+                                    drop(stream);
+                                    continue;
+                                }
                                 (
                                     "200 OK",
                                     serde_json::json!({
+                                        "ok": true,
                                         "schedules": [{
                                             "id": "sched-1",
                                             "name": parsed["name"],
@@ -1612,13 +1494,21 @@ mod tests {
         assert_eq!(created.revision, Some(1));
         // Seed target_dcc directly on the server (simulating an existing DCC-bound schedule).
         state.lock().unwrap().target_dcc = Some("blender".into());
-        let paused = auth_a.pause_schedule(sched.clone(), 1).await.unwrap();
-        assert_eq!(paused.revision, Some(2));
-        assert!(!paused.enabled);
+        let paused = auth_a
+            .set_schedule_enabled("sched-1".into(), 1, false)
+            .await
+            .unwrap();
+        assert_eq!(paused.schedule.revision, Some(2));
+        assert!(!paused.schedule.enabled);
+        assert_eq!(paused.schedule.name, sched.name);
+        assert_eq!(paused.schedule.schedule_expr, sched.schedule_expr);
+        assert_eq!(paused.schedule.prompt, sched.prompt);
+        assert_eq!(paused.target_dcc.as_deref(), Some("blender"));
+        assert_eq!(state.lock().unwrap().schedule_posts, 2);
         assert_eq!(
             state.lock().unwrap().target_dcc.as_deref(),
             Some("blender"),
-            "pause_schedule must preserve existing target_dcc"
+            "checked pause must preserve existing target_dcc"
         );
 
         assert!(matches!(
@@ -1637,6 +1527,77 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].revision, Some(2));
         assert!(!list[0].enabled);
+
+        // Toggle through the same SDK method using the second authenticated client.
+        // The old authority does not advertise the feature; its numeric revision
+        // proves conditional support. A no-op must not write or advance revision.
+        let before = state.lock().unwrap().schedule_posts;
+        assert_eq!(
+            auth_b
+                .set_schedule_enabled("sched-1".into(), 2, false)
+                .await
+                .unwrap(),
+            paused
+        );
+        assert_eq!(state.lock().unwrap().schedule_posts, before);
+        assert!(matches!(
+            auth_b.set_schedule_enabled("sched-1".into(), 1, true).await,
+            Err(GoalError::Upstream(ServiceError::RevisionConflict { .. }))
+        ));
+        let wrong = Client::new(&url, "wrong-token").unwrap();
+        let wrong_auth = GoalAuthority::from_client(&wrong, "codex").unwrap();
+        assert!(matches!(
+            wrong_auth
+                .set_schedule_enabled("sched-1".into(), 2, true)
+                .await,
+            Err(GoalError::Upstream(ServiceError::Unauthorized { .. }))
+        ));
+        state.lock().unwrap().revision_capability = Some(false);
+        assert!(matches!(
+            auth_b.set_schedule_enabled("sched-1".into(), 2, true).await,
+            Err(GoalError::Upstream(ServiceError::UnsupportedCapability {
+                applied_id: None,
+                ..
+            }))
+        ));
+        assert_eq!(state.lock().unwrap().schedule_posts, before);
+        state.lock().unwrap().revision_capability = None;
+        let enabled = auth_b
+            .set_schedule_enabled("sched-1".into(), 2, true)
+            .await
+            .unwrap();
+        assert_eq!(enabled.schedule.revision, Some(3));
+        assert!(enabled.schedule.enabled);
+        assert_eq!(enabled.target_dcc, paused.target_dcc);
+
+        // Explicit null target is preserved too; simulate an independent authority
+        // edit before the next revisioned toggle, not a local scheduler.
+        {
+            let mut st = state.lock().unwrap();
+            st.target_dcc = None;
+            st.revision = 4;
+            st.drop_next_schedule_response = true;
+        }
+        let before = state.lock().unwrap().schedule_posts;
+        assert!(matches!(
+            auth_a
+                .set_schedule_enabled("sched-1".into(), 4, false)
+                .await,
+            Err(GoalError::Upstream(ServiceError::Transport { .. }))
+        ));
+        // Accepted request with lost response must not retry or report success.
+        assert_eq!(state.lock().unwrap().schedule_posts, before + 1);
+        let actual = auth_b.list_schedules().await.unwrap();
+        assert_eq!(actual[0].revision, Some(5));
+        assert!(!actual[0].enabled);
+        assert_eq!(state.lock().unwrap().target_dcc, None);
+        let resumed = auth_b
+            .set_schedule_enabled("sched-1".into(), 5, true)
+            .await
+            .unwrap();
+        assert_eq!(resumed.schedule.revision, Some(6));
+        assert!(resumed.schedule.enabled);
+        assert_eq!(resumed.target_dcc, None);
 
         // 5a. Refused stop returns Conflict error with reason and never falls back to cancel_run.
         state.lock().unwrap().refuse_next_stop = true;

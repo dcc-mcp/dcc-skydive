@@ -285,9 +285,8 @@ enum Command {
     },
     GoalPause {
         schedule_id: String,
-        name: String,
-        schedule_expr: String,
-        prompt: String,
+        // Older payloads may include name, schedule_expr and prompt. Serde
+        // ignores those fields; a pause must never edit schedule configuration.
         expected_revision: u64,
     },
     QuickModel {
@@ -1427,6 +1426,28 @@ mod tests {
         app_plan::{allow_in_call_typing, queued_task_goal},
         app_schedule::parse_schedule_sse_event,
     };
+
+    #[test]
+    fn goal_pause_uses_only_schedule_identity_and_expected_revision() {
+        for payload in [
+            json!({"op": "goal_pause", "schedule_id": "sched-1", "expected_revision": 2}),
+            json!({
+                "op": "goal_pause", "schedule_id": "sched-1", "expected_revision": 2,
+                "name": "stale name", "schedule_expr": "stale expression", "prompt": "stale prompt"
+            }),
+        ] {
+            assert!(matches!(
+                serde_json::from_value::<Command>(payload).unwrap(),
+                Command::GoalPause { schedule_id, expected_revision: 2 } if schedule_id == "sched-1"
+            ));
+        }
+        assert!(
+            serde_json::from_value::<Command>(
+                json!({"op": "goal_pause", "schedule_id": "sched-1"})
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn build_info_includes_version_commit_and_display() {

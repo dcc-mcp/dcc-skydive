@@ -722,9 +722,6 @@ impl App {
             }
             Command::GoalPause {
                 schedule_id,
-                name,
-                schedule_expr,
-                prompt,
                 expected_revision,
             } => {
                 if self.consent.locked() {
@@ -739,16 +736,7 @@ impl App {
                             let authority =
                                 personal_goal::GoalAuthority::from_client(&client, &agent_id)?;
                             authority
-                                .pause_schedule(
-                                    personal_agent_core::http_adapter::ScheduleRequest {
-                                        id: schedule_id,
-                                        name,
-                                        schedule_expr,
-                                        prompt,
-                                        enabled: false,
-                                    },
-                                    expected_revision,
-                                )
+                                .set_schedule_enabled(schedule_id, expected_revision, false)
                                 .await
                                 .map_err(anyhow::Error::from)
                         }
@@ -757,9 +745,9 @@ impl App {
                             Ok(record) => emit(json!({
                                 "op": "goal_receipt",
                                 "receipt": {
-                                    "schedule_id": record.id,
-                                    "schedule_revision": record.revision,
-                                    "enabled": record.enabled,
+                                    "schedule_id": record.schedule.id,
+                                    "schedule_revision": record.schedule.revision,
+                                    "enabled": record.schedule.enabled,
                                 },
                             })),
                             Err(err) => emit(json!({
