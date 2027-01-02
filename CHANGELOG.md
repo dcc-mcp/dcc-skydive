@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.7](https://github.com/dcc-mcp/dcc-skydive/compare/v0.1.6...v0.1.7) (2027-01-02)
+
+
+### Features
+
+* **hud:** candidate slice embedding personal-agent-core for durable goals ([#43](https://github.com/dcc-mcp/dcc-skydive/issues/43)) ([4ddf1f6](https://github.com/dcc-mcp/dcc-skydive/commit/4ddf1f6b154818067e41cc2a6f95d70250986215))
+* **hud:** zero-hardcoding general CUA, modal auto-follow, native reflex, SRP split, and rstest suite ([#46](https://github.com/dcc-mcp/dcc-skydive/issues/46)) ([63588f3](https://github.com/dcc-mcp/dcc-skydive/commit/63588f37d1c45608adda1d9ca3fce4f50a00c9f4))
+
 ## [0.1.6](https://github.com/dcc-mcp/dcc-skydive/compare/v0.1.5...v0.1.6) (2026-12-31)
 
 
