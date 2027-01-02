@@ -115,6 +115,53 @@ class ReleaseConfigTests(unittest.TestCase):
                 text = (REPO_ROOT / filename).read_text(encoding="utf-8")
                 self.assertIn(revision, text)
 
+    def test_native_mac_cache_matches_each_actual_build_target(self) -> None:
+        import posixpath
+        import re
+
+        workflow = (REPO_ROOT / ".github/workflows/native-mac.yml").read_text(encoding="utf-8")
+        script = (REPO_ROOT / "scripts/macos.sh").read_text(encoding="utf-8")
+        # rust-cache resolves each target relative to its workspace root and
+        # prunes that path using the workspace's dependency set.
+        block = re.search(r"^          workspaces: \|\n((?: {12}[^\n]+\n)+)", workflow, re.MULTILINE)
+        self.assertIsNotNone(block)
+        pairs = [line.strip().split(" -> ") for line in block.group(1).splitlines()]
+        actual = {workspace: posixpath.normpath(posixpath.join(workspace, target))
+                  for workspace, target in pairs}
+        self.assertEqual(len(pairs), len(actual))
+        self.assertEqual(len(set(actual.values())), len(actual), "target must not be pruned twice")
+
+        core = re.search(r"^      CARGO_TARGET_DIR: \$\{\{ github\.workspace \}\}/([^\n]+)$",
+                         workflow, re.MULTILINE)
+        hud = re.search(r'^export CARGO_TARGET_DIR="\$PWD/([^"]+)"$', script, re.MULTILINE)
+        helper = re.search(r'--manifest-path (\S+)/Cargo\.toml --target-dir "\$PWD/([^"]+)"', script)
+        self.assertIsNotNone(core)
+        self.assertIsNotNone(hud)
+        self.assertIsNotNone(helper)
+        self.assertEqual(actual, {".": core.group(1), "hud": hud.group(1),
+                                  helper.group(1): helper.group(2)})
+        for target in actual.values():
+            self.assertFalse(posixpath.isabs(target))
+            self.assertFalse(target.startswith("../"))
+        for workspace in (".", "hud"):
+            self.assertTrue((REPO_ROOT / workspace / "Cargo.lock").is_file())
+        self.assertIn(f"path: {helper.group(1)}", workflow)
+        self.assertIn('test "$(git -C .work/cuemesh-source rev-parse HEAD)" = "$mesh_rev"', script)
+        self.assertIn('--locked --release --bin cuemesh', script)
+
+    def test_native_mac_cache_uses_installed_toolchain_and_architecture_namespace(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/native-mac.yml").read_text(encoding="utf-8")
+        self.assertIn("RUSTUP_TOOLCHAIN: stable", workflow)
+        self.assertLess(workflow.index("rustup toolchain install stable"),
+                        workflow.index("uses: Swatinem/rust-cache@"))
+        self.assertIn("shared-key: voice-mac-targets-v2-${{ inputs.arch }}", workflow)
+        self.assertIn("inputs.arch == 'arm64' && 'macos-26' || 'macos-26-intel'", workflow)
+        # Keep the pinned action's default environment/lock hashing and dependency pruning.
+        self.assertNotIn("add-rust-environment-hash-key: false", workflow)
+        self.assertNotIn("cache-workspace-crates: true", workflow)
+        self.assertIn("timeout-minutes: 90", workflow)
+        self.assertIn("run: bash scripts/macos.sh", workflow)
+
     def test_publish_workflow_uses_release_inputs_not_workflow_call_event_name(self) -> None:
         checks = (REPO_ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
         self.assertNotIn("github.event_name == 'workflow_call'", checks)

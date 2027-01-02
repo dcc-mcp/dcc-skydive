@@ -26,6 +26,10 @@ jobs:
     runs-on: ${{ inputs.arch == 'arm64' && 'macos-26' || 'macos-26-intel' }}
     env:
       EXPECTED_ARCH: ${{ inputs.arch }}
+      RUSTUP_TOOLCHAIN: stable
+      # Keep root checks separate from the HUD target: rust-cache prunes
+      # dependencies for each configured workspace independently.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.work/core-target
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -38,11 +42,17 @@ jobs:
           ref: 631f2ccc83cd1057639a06d11aceb548bc458797
           path: .work/cuemesh-source
           persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      # Hash the installed compiler and the three distinct locked workspaces.
+      # macos.sh overrides CARGO_TARGET_DIR for the HUD and explicitly selects
+      # the pinned CueMesh helper target. Do not prune a shared path twice.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: voice-mac-${{ inputs.arch }}
-          workspaces: hud -> target
-      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          shared-key: voice-mac-targets-v2-${{ inputs.arch }}
+          workspaces: |
+            . -> .work/core-target
+            hud -> ../target
+            .work/cuemesh-source -> ../cuemesh-target
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable test --locked
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
