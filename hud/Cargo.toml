@@ -38,7 +38,7 @@ guidekit = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "205cd874cb5
 guidekit-client = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "205cd874cb50d44727dce40215e2c351b4e37356" }
 guidekit-overlay = { git = "https://github.com/dcc-mcp/guidekit.git", rev = "205cd874cb50d44727dce40215e2c351b4e37356" }
 cuemesh-sdk = { git = "https://github.com/dcc-mcp/cuemesh.git", rev = "540757794446e4a11c8a2730ef56b5acbb106511" }
-personal-agent-core = { git = "https://github.com/dcc-mcp/personal-agent.git", rev = "7c1e2d4181be4139f2e1b6c78b5182dbac7633ec", default-features = false, features = ["voice", "http-adapter"] }
+personal-agent-core = { git = "https://github.com/dcc-mcp/personal-agent.git", rev = "1db101c61d45a3bb6d3876d31af311ee15be6355", default-features = false, features = ["voice", "http-adapter"] }
 
 [build-dependencies]
 winresource = "0.1"
